@@ -56,6 +56,35 @@ pub(super) const DONATION_REFUSALS: u32 = 8;
 /// sets the pool's first difficulty: 1 TH/s, about one Bitaxe. Pools then
 /// adjust it from the shares.
 const REMOTE_NOMINAL_HASHRATE: f32 = 1e12;
+
+/// The nominal hashrate a channel declares at a remote pool: the start
+/// difficulty, in hashes a second, or 1 TH/s without one configured.
+// What: a pool turns a declared rate into its first difficulty with
+// `rate / (2^32 * TARGET_DRR)` (0.3) rounded to an integer, so the rate
+// meaning `difficulty` is `difficulty * 2^32 * 0.3`. It is built here
+// exactly, in integers (`* 12_884_901_888 / 10`, rounded up), and cast to
+// the f32 the wire carries with one upward step when the cast landed below
+// it: a rate under the exact one makes the pool's own rounding land under
+// the start difficulty.
+// Why: the 1 TH/s every channel used would start a device needing a far
+// harder share than the configured difficulty asks for.
+// Look here if: translated devices start at a difficulty other than the
+// configured one; the pool's own minimum and maximum still apply, and the
+// channel's open clamps the granted target as well.
+fn nominal_hashrate(start_difficulty: Option<u64>) -> f32 {
+    let Some(difficulty) = start_difficulty else {
+        return REMOTE_NOMINAL_HASHRATE;
+    };
+    let hashes = (u128::from(difficulty) * 12_884_901_888u128).div_ceil(10);
+    let rate = hashes as f32;
+    // The cast rounds to nearest: one step up when it landed below the
+    // exact rate (a step is then at least the half ULP it fell short by).
+    if (rate as u128) < hashes {
+        rate.next_up()
+    } else {
+        rate
+    }
+}
 /// At a remote pool the adapter owns the device's extranonce: extranonce1 is
 /// four bytes it picks and extranonce2 the next four the device rolls,
 /// together the channel's eight miner bytes, while the pool's channel prefix
@@ -212,6 +241,11 @@ pub struct Upstream {
     /// own P2Pool node): devices leave it, and skip it, once it has served
     /// no work for the grace (`Preferred::down`).
     pub serving: Option<Arc<Preferred>>,
+    /// The difficulty translated devices start at, when one is
+    /// configured (`--start-difficulty`): the rate each channel declares
+    /// derives from it, and the granted target is clamped to it once, at
+    /// the channel's open. `None` keeps the pool's own first difficulty.
+    pub start_difficulty: Option<u64>,
 }
 
 // One upstream channel per miner identity
@@ -312,6 +346,7 @@ impl Upstream {
             fixed_version: false,
             miners: None,
             serving: None,
+            start_difficulty: None,
         }
     }
 
@@ -564,6 +599,7 @@ fn open(upstream: &Upstream) -> Result<Opened, String> {
         };
         return Ok(Opened {
             bridge: bridge
+                .with_start_difficulty(upstream.start_difficulty)
                 .with_fixed_version(upstream.fixed_version)
                 .with_merge(merge),
             send,
@@ -609,7 +645,7 @@ fn open(upstream: &Upstream) -> Result<Opened, String> {
             1,
             identity.clone(),
             if upstream.remote {
-                REMOTE_NOMINAL_HASHRATE
+                nominal_hashrate(upstream.start_difficulty)
             } else {
                 1.0
             },
@@ -656,7 +692,7 @@ fn open(upstream: &Upstream) -> Result<Opened, String> {
         .as_ref()
         .map(|route| donation_route(route, upstream, &identity, zero));
     Ok(Opened {
-        bridge: Bridge::new(opened, upstream.remote, donation)?
+        bridge: Bridge::new(opened, upstream.remote, donation, upstream.start_difficulty)?
             .with_fixed_version(upstream.fixed_version)
             .with_merge(merge),
         send,
@@ -964,17 +1000,36 @@ struct Lane {
 }
 
 impl Lane {
-    fn new(open: &OpenExtendedMiningChannelSuccess<'_>) -> Result<Self, String> {
+    // The pool's granted target, clamped to the start difficulty once, at
+    // the channel's open: the harder (smaller) of the two wins, so a pool
+    // that ignores the declared rate, floors its rounding or applies a
+    // minimum never starts a device below the configured difficulty.
+    // Look here if: a translated device starts easier than asked; a pool
+    // granting a harder target is kept as it is, and `SetTarget` later
+    // passes the pool's own adjustments through untouched.
+    fn new(
+        open: &OpenExtendedMiningChannelSuccess<'_>,
+        start_difficulty: Option<u64>,
+    ) -> Result<Self, String> {
+        let granted: [u8; 32] = open
+            .target
+            .as_ref()
+            .try_into()
+            .map_err(|_| "invalid target")?;
+        let target = match start_difficulty
+            .map(super::command::difficulty_target)
+            .transpose()?
+        {
+            None => granted,
+            Some(wanted) if wanted.iter().rev().cmp(granted.iter().rev()).is_lt() => wanted,
+            Some(_) => granted,
+        };
         Ok(Self {
             channel: open.channel_id,
             group: open.group_channel_id,
             prefix: open.extranonce_prefix.as_ref().to_vec(),
             extra_size: open.extranonce_size as usize,
-            target: open
-                .target
-                .as_ref()
-                .try_into()
-                .map_err(|_| "invalid target")?,
+            target,
             future: BTreeMap::new(),
             active: BTreeMap::new(),
             previous_hash: None,
@@ -1103,6 +1158,9 @@ struct Bridge {
     /// The identity asked for once more if the pool
     /// refuses the one with `,pickaxe-donation=0`.
     retry_identity: Option<String>,
+    /// The start difficulty the device's channel is
+    /// clamped to at its open (`Upstream::start_difficulty`), or `None`.
+    start_difficulty: Option<u64>,
 }
 
 /// A public pool's channel for a device: opened at authorize, under the
@@ -1143,13 +1201,14 @@ impl Bridge {
         open: OpenExtendedMiningChannelSuccess<'_>,
         remote: bool,
         route: Option<DonationRoute>,
+        start_difficulty: Option<u64>,
     ) -> Result<Self, String> {
         let size = open.extranonce_size as usize;
         let compact = !remote && size == super::jd::COMPACT_DEVICE_EXTRANONCE;
         if open.request_id != 1 || size != 8 && !(remote && size > 8) && !compact {
             return Err("unexpected SV2 extranonce allocation".into());
         }
-        let user = Lane::new(&open)?;
+        let user = Lane::new(&open, start_difficulty)?;
         let (extranonce1, extranonce2_size) = if remote {
             (
                 rand::random::<[u8; POOL_EXTRANONCE1]>().to_vec(),
@@ -1184,12 +1243,20 @@ impl Bridge {
             miners: None,
             chosen: None,
             retry_identity: None,
+            start_difficulty,
         })
     }
 
     /// See `Upstream::fixed_version`.
     fn with_fixed_version(mut self, fixed: bool) -> Self {
         self.fixed = fixed;
+        self
+    }
+
+    /// The start difficulty the device's channel is clamped to when it
+    /// opens (`Upstream::start_difficulty`); `None` keeps the pool's grant.
+    fn with_start_difficulty(mut self, start: Option<u64>) -> Self {
+        self.start_difficulty = start;
         self
     }
 
@@ -1292,6 +1359,9 @@ impl Bridge {
             miners: None,
             chosen: None,
             retry_identity: None,
+            // A public pool's channel clamps only when the setup
+            // configured one (set by `Bridge::miners` below when joining).
+            start_difficulty: None,
         }
     }
 
@@ -1322,7 +1392,7 @@ impl Bridge {
             1,
             identity,
             if self.remote {
-                REMOTE_NOMINAL_HASHRATE
+                nominal_hashrate(self.start_difficulty)
             } else {
                 1.0
             },
@@ -1860,7 +1930,7 @@ impl Bridge {
                 {
                     return Err("unexpected SV2 extranonce allocation".into());
                 }
-                self.user = Lane::new(&opened)?;
+                self.user = Lane::new(&opened, self.start_difficulty)?;
                 self.worker = Some(name);
                 self.retry_identity = None;
                 out.push(json!({"id":authorize,"result":true,"error":null}));
@@ -1926,7 +1996,9 @@ impl Bridge {
                 {
                     out.extend(self.drop_donation("the pool's donation channel cannot be used")?);
                 } else {
-                    self.donation = Donation::Open(Box::new(Lane::new(&opened)?));
+                    // The donation channel keeps the pool's own grant: its
+                    // rate is its own (1 TH/s), never the start difficulty.
+                    self.donation = Donation::Open(Box::new(Lane::new(&opened, None)?));
                 }
             }
             MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR if self.remote => {
@@ -2332,6 +2404,7 @@ mod tests {
             },
             remote,
             None,
+            None,
         )
         .unwrap()
     }
@@ -2411,6 +2484,7 @@ mod tests {
             },
             true,
             donation,
+            None,
         )
         .unwrap();
         bridge
@@ -2575,6 +2649,7 @@ mod tests {
                     rate: Arc::new(RwLock::new(rate)),
                     fallback: None,
                 }),
+                None,
             )
             .unwrap();
             bridge
@@ -2756,6 +2831,7 @@ mod tests {
                 rate: rate.clone(),
                 fallback: None,
             }),
+            None,
         )
         .unwrap();
         // The device's extranonce is the adapter's: four bytes, four to roll.
@@ -2888,7 +2964,9 @@ mod tests {
                 .unwrap()
                 .0
         };
-        let mut bridge = Bridge::new(open(), false, None).unwrap().with_merge(true);
+        let mut bridge = Bridge::new(open(), false, None, None)
+            .unwrap()
+            .with_merge(true);
         let answer = configure(&mut bridge);
         assert_eq!(answer[0]["result"]["pickaxe-merge"], true);
         let out = bridge.upstream(leaves(3)).unwrap().0;
@@ -2911,9 +2989,11 @@ mod tests {
         assert_eq!(out[0]["params"][2], hex::encode([2; 10]));
         assert_eq!(out[0]["params"][3], "");
         // Firmware that did not ask, and a server without the extension.
-        let mut quiet = Bridge::new(open(), false, None).unwrap().with_merge(true);
+        let mut quiet = Bridge::new(open(), false, None, None)
+            .unwrap()
+            .with_merge(true);
         assert!(quiet.upstream(leaves(3)).unwrap().0.is_empty());
-        let mut without = Bridge::new(open(), false, None).unwrap();
+        let mut without = Bridge::new(open(), false, None, None).unwrap();
         assert_eq!(configure(&mut without)[0]["result"]["pickaxe-merge"], false);
         assert!(without.upstream(leaves(3)).unwrap().0.is_empty());
     }
@@ -3044,6 +3124,7 @@ mod tests {
                 rate,
                 fallback: None,
             }),
+            None,
         )
         .unwrap();
         bridge
@@ -3133,6 +3214,7 @@ mod tests {
                 rate: Arc::new(RwLock::new(BchDonation::default())),
                 fallback: Some("donation".into()),
             }),
+            None,
         )
         .unwrap();
         bridge
@@ -3228,6 +3310,115 @@ mod tests {
             bridge.request(share).unwrap();
             assert_eq!(bridge.user.pending[&((id - 70) as u32)].target, expected);
         }
+    }
+
+    // What: the rate a translated channel declares must land the pool's own
+    // first difficulty on the configured start difficulty: p2poolv2 settles
+    // on `round(rate / (2^32 * TARGET_DRR))` from the declared f32, so the
+    // rate meaning `difficulty` is `difficulty * 2^32 * 0.3`, rounded up
+    // here and never down, or the pool starts the device easier than asked.
+    // Why: the declaration is the pool's only input for its first difficulty.
+    // Look here if: translated devices start at a difficulty other than the
+    // configured one at a pool that sets it from the declared rate.
+    #[test]
+    fn the_declared_hashrate_lands_the_pools_first_difficulty_on_the_start() {
+        /// p2poolv2's `initial_difficulty` up to its minimum and maximum.
+        fn pool_first_difficulty(rate: f32) -> u64 {
+            let shares_per_second = f64::from(rate) / 4_294_967_296.0;
+            (shares_per_second / 0.3).round() as u64
+        }
+        assert_eq!(nominal_hashrate(None), REMOTE_NOMINAL_HASHRATE);
+        for start in [
+            1u64,
+            4096,
+            65_536,
+            200_000,
+            1_000_003,
+            4_000_000_000,
+            1 << 32,
+            1 << 40,
+            (1 << 48) - 1,
+        ] {
+            let rate = nominal_hashrate(Some(start));
+            assert!(
+                pool_first_difficulty(rate) >= start,
+                "start {start}, declared {rate} hashes a second, the pool gives {}",
+                pool_first_difficulty(rate)
+            );
+        }
+    }
+
+    /// A ready bridge at a remote pool whose channel granted `target`,
+    /// clamped to `start` at its open.
+    fn started_bridge(target: [u8; 32], start: Option<u64>) -> Bridge {
+        let mut bridge = Bridge::new(
+            OpenExtendedMiningChannelSuccess {
+                request_id: 1,
+                channel_id: 3,
+                group_channel_id: 0,
+                target: (&target).into(),
+                extranonce_size: 8,
+                extranonce_prefix: [7u8; 4].as_slice().try_into().unwrap(),
+            },
+            true,
+            None,
+            start,
+        )
+        .unwrap();
+        bridge
+            .request(json!({"id":1,"method":"mining.subscribe","params":[]}))
+            .unwrap();
+        bridge
+            .request(json!({"id":2,"method":"mining.authorize","params":["worker", "unused"]}))
+            .unwrap();
+        bridge
+            .user
+            .active
+            .insert(4, (0x20000000, bridge.user.target));
+        bridge
+    }
+
+    // What: a start difficulty is where a translated device starts, not a
+    // floor: the pool's first target is clamped to it once, at the channel's
+    // open (a harder grant is kept), and the pool's later SetTarget, which
+    // moves difficulty in either direction, passes through untouched.
+    // Why: pools adjust difficulty from the shares, including lowering it;
+    // only the first set is this configuration's.
+    // Look here if: a translated device starts easier than --start-difficulty,
+    // or a pool cannot move its difficulty after the start.
+    #[test]
+    fn a_start_difficulty_clamps_the_open_target_and_later_adjustments_pass() {
+        let start = 200_000;
+        let wanted = super::super::command::difficulty_target(start).unwrap();
+        // A pool whose first target is far easier than the start difficulty:
+        // clamped to it, so the device never starts easier than asked.
+        let clamped = started_bridge([255; 32], Some(start));
+        assert_eq!(clamped.user.target, wanted, "the granted target is clamped");
+        // A pool granting a harder target than the start difficulty keeps it.
+        let harder = super::super::command::difficulty_target(400_000).unwrap();
+        let kept = started_bridge(harder, Some(start));
+        assert_eq!(kept.user.target, harder, "a harder grant passes");
+        // Without one configured the pool's grant is untouched.
+        let free = started_bridge([255; 32], None);
+        assert_eq!(free.user.target, [255; 32]);
+        // The pool lowers the difficulty later: it passes through, so the
+        // device is not held at its start difficulty.
+        let mut bridge = started_bridge([255; 32], Some(start));
+        let easier = super::super::command::difficulty_target(100).unwrap();
+        let set = encoded(
+            SetTarget {
+                channel_id: 3,
+                target: (&easier).into(),
+            },
+            MESSAGE_TYPE_SET_TARGET,
+            true,
+        )
+        .unwrap();
+        assert!(bridge.upstream(set).unwrap().0.is_empty());
+        assert_eq!(
+            bridge.user.target, easier,
+            "a later SetTarget passes through"
+        );
     }
 
     #[test]
