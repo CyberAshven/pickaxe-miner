@@ -355,7 +355,12 @@ pub fn asic_serve_command(
         pool_fee_mode,
         pool_fee_address,
         pool_tag,
-        start_difficulty: options.start_difficulty.filter(|_| !joining),
+        // The start difficulty is where a device's difficulty starts: at a
+        // joined pool it becomes the pool's first difficulty for translated
+        // devices, and a P2Pool node (yours or one you join) sets its own.
+        start_difficulty: options
+            .start_difficulty
+            .filter(|_| !own_p2pool && !matches!(server, ServerSetup::JoinP2Pool { .. })),
         merge_test_token: None,
         // The setup never offers tSAFA.
         safa_deployment: None,
@@ -2586,10 +2591,16 @@ impl SetupFlow {
                 .into_iter()
                 .chain(self.job_declaration.map(|_| SettingsRow::Node))
                 .collect(),
+                // The start difficulty is where translated devices start at
+                // the pool: the declared hashrate derives from it.
                 [SettingsRow::Backups, SettingsRow::PoolUser]
                     .into_iter()
                     .chain(self.job_declaration.map(|_| SettingsRow::NodeZmq))
-                    .chain([SettingsRow::Donation, SettingsRow::Sv1Port])
+                    .chain([
+                        SettingsRow::Donation,
+                        SettingsRow::StartDifficulty,
+                        SettingsRow::Sv1Port,
+                    ])
                     .collect(),
             ),
             MiningMode::Asic => self.with_advanced(

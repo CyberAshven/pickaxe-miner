@@ -642,6 +642,7 @@ mod tests {
                 fixed_version: false,
                 miners,
                 serving: None,
+                start_difficulty: None,
             }
         }
     }
