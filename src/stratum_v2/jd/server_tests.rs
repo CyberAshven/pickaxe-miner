@@ -147,7 +147,7 @@ fn ids(nonces: impl IntoIterator<Item = u32>) -> Vec<Hash> {
 }
 
 /// The coinbase prefix and suffix of a declaration at `height` paying the
-/// pool's rule: miner 304,734,375, fee 3,078,125, donation 4,687,500.
+/// pool's rule: miner 306,281,250, fee 3,093,750, donation 3,125,000.
 fn coinbase_parts(height: u32, scripts: &[Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
     let mut head = height_script(height);
     head.extend(b"jd");
@@ -159,7 +159,7 @@ fn coinbase_parts(height: u32, scripts: &[Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
     prefix.extend(&head);
     let mut suffix = u32::MAX.to_le_bytes().to_vec();
     suffix.extend(serialize_outputs(
-        &[304_734_375, 3_078_125, 4_687_500]
+        &[306_281_250, 3_093_750, 3_125_000]
             .into_iter()
             .zip(scripts.iter().cloned())
             .collect::<Vec<_>>(),
@@ -1177,7 +1177,7 @@ fn a_jd_session_grants_payout_outputs_and_large_templates() {
 // What: a 0x5052 exchange. RequestPayoutOutputs for an allocated token on
 // the pool's template is answered with EXACT_OUTPUTS, version 2, sequence
 // 0xffffffff and lock time 0, and the token's rule's outputs (miner
-// 304,734,375, fee 3,078,125, donation 4,687,500 at 1.5% and 1%) in the
+// 306,281,250, fee 3,093,750, donation 3,125,000 at 1% and 1%) in the
 // allocation's order and size. A Full-Template declaration built from them
 // is accepted, and a Coinbase-only token's rule accepts them. Another
 // height, parent or bits is stale-payout-outputs; an unknown or another
@@ -1230,7 +1230,7 @@ fn requested_payout_outputs_pass_the_pools_own_check() {
     assert_eq!(success.outputs.len(), reservation);
     assert_eq!(
         parse_outputs(&success.outputs).unwrap(),
-        [304_734_375, 3_078_125, 4_687_500]
+        [306_281_250, 3_093_750, 3_125_000]
             .into_iter()
             .zip(scripts.iter().cloned())
             .collect::<Vec<_>>()

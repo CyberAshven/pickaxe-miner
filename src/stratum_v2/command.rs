@@ -417,7 +417,9 @@ fn serve(
         }
         Some(_) => return Err("--pool-tag must be 1 to 20 printable characters".into()),
     };
-    let donation = Arc::new(RwLock::new(donation.unwrap_or(config.bch_donation)));
+    let donation = Arc::new(RwLock::new(
+        donation.unwrap_or(config.bch_donation).for_this_build(),
+    ));
     // A public pool that accepts miners' own templates; with
     // Full-Template, its first node checks the declared ones
     // (validateblocktemplate).
@@ -1616,7 +1618,7 @@ fn step_donation(
     let current = *donation
         .read()
         .map_err(|_| "donation setting unavailable")?;
-    let next = current.adjusted(up);
+    let next = current.adjusted(up).for_this_build();
     if next != current {
         match save_donation(config_path, profile, next) {
             Ok(()) => {
@@ -1839,13 +1841,18 @@ fn advanced_text(donation: BchDonation, pool: bool) -> String {
              the whole {donation} as mining work instead."
         )
     };
+    let range = if cfg!(pickaxe_release_donation_floor) {
+        "This build accepts 1% to 100%, in 0.5% steps."
+    } else {
+        "Any setting from 0% to 100% works, in 0.5% steps."
+    };
     format!(
-        "{split}\nThe default is 1.50%; any setting from 0% to 100% works, in 0.5% steps. \
-         Changes apply to new jobs and are saved."
+        "{split}\nThe default is {}; {range} Changes apply to new jobs and are saved.",
+        BchDonation::default()
     )
 }
 
-/// Advanced settings: the donation, adjustable from 0% to 100%.
+/// Advanced settings: the donation, in 0.5% steps.
 fn render_advanced(
     frame: &mut Frame<'_>,
     donation: BchDonation,
@@ -5035,7 +5042,7 @@ mod tests {
             "chipnet",
             "Node Ready (Bitcoin Cash Node 29.1.0)",
             "Height 326930",
-            "0.50% of work",
+            "0.34% of work",
             "Live",
             "1 of 1 workers",
             "Best share 5.00K by rig1 #1",
@@ -5084,7 +5091,7 @@ mod tests {
         .unwrap();
         let header = pool.header(pool.updated);
         assert!(
-            header.contains("rejected · Donation 1.50% · 1.50% of work so far"),
+            header.contains("rejected · Donation 1.00% · 1.50% of work so far"),
             "{header}"
         );
         // Job Declaration's lines, as the client and as a pool.
@@ -5161,7 +5168,7 @@ mod tests {
         use ratatui::{backend::TestBackend, Terminal};
         assert_eq!(
             donation_summary(BchDonation::default()),
-            "1.50% (0.50% of work · 1.00% of block rewards and token wins)"
+            "1.00% (0.34% of work · 0.67% of block rewards and token wins)"
         );
         let two: BchDonation = "2".parse().unwrap();
         assert_eq!(
@@ -5208,8 +5215,8 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(text.contains("Advanced settings"));
-        assert!(text.contains("Donation  1.50%"));
-        assert!(text.contains("0.50% of mining work and 1.00% of each block reward"));
+        assert!(text.contains("Donation  1.00%"));
+        assert!(text.contains("0.34% of mining work and 0.67% of each block reward"));
         assert!(text.contains("from 0% to 100%"));
         assert!(text.contains("Could not save donation"));
         // The start values, read-only, never an address.

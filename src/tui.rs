@@ -4020,7 +4020,8 @@ impl SetupFlow {
                     // The Advanced section.
                     SettingsRow::Advanced => self.toggle_advanced(),
                     SettingsRow::Donation => {
-                        self.config.bch_donation = self.config.bch_donation.adjusted(forward)
+                        self.config.bch_donation =
+                            self.config.bch_donation.adjusted(forward).for_this_build()
                     }
                     SettingsRow::StartDifficulty => {
                         self.start_difficulty = step_difficulty(self.start_difficulty, forward)
@@ -7492,7 +7493,11 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
                          {work} of work)",
                     state.config.bch_donation
                 )),
-                "< >  0% to 100%",
+                if cfg!(pickaxe_release_donation_floor) {
+                    "< >  1% to 100%"
+                } else {
+                    "< >  0% to 100%"
+                },
             )
         }
         SettingsRow::StartDifficulty => (
@@ -10125,7 +10130,7 @@ mod tests {
         let screen = setup_text(&setup);
         assert!(
             screen.contains(
-                "1.50% of BCH and merge-mined CashTokens (1.00% of rewards and wins · 0.50% of \
+                "1.00% of BCH and merge-mined CashTokens (0.67% of rewards and wins · 0.34% of \
                  work)"
             ),
             "{screen}"

@@ -1340,7 +1340,7 @@ impl SavedConfig {
     /// Applies saved configuration values to a running miner.
     pub fn apply_to_runtime(&self, cfg: &mut RuntimeConfig) -> Result<(), String> {
         if let Some(donation) = self.bch_donation_bps {
-            cfg.bch_donation = donation;
+            cfg.bch_donation = donation.for_this_build();
         }
         if let Some(donation) = self.token_donation_bps {
             cfg.token_donation = Some(donation);
@@ -2560,6 +2560,28 @@ mod tests {
                 assert!(cfg.ensure_mining_supported().is_ok());
             }
         }
+    }
+
+    #[test]
+    fn a_saved_bch_donation_follows_this_builds_floor() {
+        use crate::donation::bch::BchDonation;
+        let mut cfg = RuntimeConfig::default();
+        assert_eq!(u16::from(cfg.bch_donation), 100);
+        let saved = SavedConfig {
+            bch_donation_bps: Some(BchDonation::try_from(0).unwrap()),
+            ..SavedConfig::default()
+        };
+        saved.apply_to_runtime(&mut cfg).unwrap();
+        assert_eq!(
+            cfg.bch_donation,
+            BchDonation::try_from(0).unwrap().for_this_build()
+        );
+        let kept = SavedConfig {
+            bch_donation_bps: Some(BchDonation::try_from(150).unwrap()),
+            ..SavedConfig::default()
+        };
+        kept.apply_to_runtime(&mut cfg).unwrap();
+        assert_eq!(u16::from(cfg.bch_donation), 150);
     }
 
     #[test]

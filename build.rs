@@ -4,6 +4,14 @@ use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    // Shipped release binaries set this. They do not mine a BCH donation
+    // below 1%. A source build leaves it unset.
+    println!("cargo:rustc-check-cfg=cfg(pickaxe_release_donation_floor)");
+    println!("cargo:rerun-if-env-changed=PICKAXE_RELEASE_DONATION_FLOOR");
+    if env::var("PICKAXE_RELEASE_DONATION_FLOOR").ok().as_deref() == Some("1") {
+        println!("cargo:rustc-cfg=pickaxe_release_donation_floor");
+    }
+
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SHARED_RUST_T2");
     if env::var_os("CARGO_FEATURE_SHARED_RUST_T2").is_none() {
         return;

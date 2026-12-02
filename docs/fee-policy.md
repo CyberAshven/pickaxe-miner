@@ -19,8 +19,9 @@ default is more of the work for the project's donation address; below it,
 the project's and the collaborator's shares shrink in proportion, to none at
 0% (`TokenDonation::work_shares`, `fee_policy_at`). A change applies to every
 GPU at its next batch and to every rig of a coordinator at once. BCH and its
-merge-mined tokens keep their own policy (`donation/bch.rs`), which a miner
-can also set down to 0%.
+merge-mined tokens keep their own policy (`donation/bch.rs`): 1% by default,
+one third mining work and two thirds the block reward. A precompiled release
+does not go below 1%.
 Addresses are validated before mining; each network may use different recipients.
 Do not edit the historical address/percentage constants used by legacy recovery.
 

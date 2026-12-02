@@ -461,7 +461,7 @@ pub enum StratumV2Command {
         /// Optional plain SV1 endpoint for ASIC firmware on a trusted LAN.
         #[arg(long)]
         sv1_listen: Option<std::net::SocketAddr>,
-        /// BCH donation percentage, 0 to 100 (default 1.5). Defaults to the saved setting.
+        /// Pickaxe's BCH donation percentage (default 1). Defaults to the saved setting.
         #[arg(long)]
         donation: Option<crate::donation::bch::BchDonation>,
         /// Mine at a remote SV2 pool instead of your own node: HOST:PORT of

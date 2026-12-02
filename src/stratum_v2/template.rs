@@ -921,7 +921,7 @@ impl BchTemplate {
         let scripts = super::payout::scripts(network, payout, operator)?;
         // The donation's split
         // What: a miner job's split leaves pay the miner with the donation
-        // setting's block-reward share (1% at the 1.5% default) in the
+        // setting's block-reward share (66 basis points at the 1% default) in the
         // donation slot; a BCH donation-work job's leaves pay the donation
         // with ext 0, the setting's work share. Tokens without split support
         // pay the job's plain token payout with ext 0.

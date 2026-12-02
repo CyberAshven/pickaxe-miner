@@ -69,7 +69,7 @@ impl WorkAllocation {
     // A token without split support donates in work
     // What: a job that merge-mines a token of this server's own whose
     // covenant verifies no split has that token's leaves pay the donation
-    // on the whole setting's share of work (1.5% at the default), not BCH's
+    // on the whole setting's share of work (1% at the default), not BCH's
     // work third: every BCH donation-work job, and enough other jobs to make
     // up the rest. Without accepted shares it is the first `rate` of each
     // 10-minute cycle (which holds BCH's donation window); with them, a
@@ -276,8 +276,10 @@ mod tests {
                 allocation.update(start + Duration::from_secs(n * 17), n % 7 != 0);
                 assert_eq!(allocation.donation_work(rate), choice);
             }
-            assert!((donated / total - 0.005).abs() < 0.00005);
-            assert!((charged / total - 0.995 * 0.01).abs() < 0.00005);
+            let work_fraction = f64::from(u16::from(rate)) / 30_000.0;
+            assert!((donated / total - work_fraction).abs() < 0.00005);
+            let fee_work = 300.0 / 30_000.0;
+            assert!((charged / total - (1.0 - work_fraction) * fee_work).abs() < 0.00005);
         }
     }
 
@@ -328,9 +330,13 @@ mod tests {
         // Within one settled share of each policy's whole-session work.
         let donated = donated / f64::from(phases);
         let charged = charged / f64::from(phases);
-        assert!((donated - 0.005 * total).abs() < 1.0, "donated {donated}");
+        let work_fraction = f64::from(u16::from(rate)) / 30_000.0;
         assert!(
-            (charged - 0.995 * 0.01 * total).abs() < 1.0,
+            (donated - work_fraction * total).abs() < 1.0,
+            "donated {donated}"
+        );
+        assert!(
+            (charged - (1.0 - work_fraction) * 0.01 * total).abs() < 1.0,
             "charged {charged}"
         );
     }
@@ -345,8 +351,8 @@ mod tests {
     // A token without split support pays the fee in
     // work
     // What: on a public pool with a 2% fee (coinbase mode), such a token's
-    // leaves pay the operator on the whole fee's share of what its 1.5%
-    // donation leaves, while its donation work stays the whole 1.5%.
+    // leaves pay the operator on the whole fee's share of what its 1%
+    // donation leaves, while its donation work stays the whole 1%.
     // Look here if: `merge_token_fee_work` or the token fee balance changes.
     #[test]
     fn a_public_pool_fee_reaches_tokens_without_split_support_as_work() {
@@ -381,12 +387,13 @@ mod tests {
             }
             allocation.accepted(&target, payout);
         }
+        let whole = f64::from(u16::from(rate)) / 10_000.0;
         assert!(
-            (donated / total - 0.015).abs() < 0.0001,
+            (donated / total - whole).abs() < 0.0001,
             "{}",
             donated / total
         );
-        let fee_share = (1.0 - 0.015) * 0.02;
+        let fee_share = (1.0 - whole) * 0.02;
         assert!(
             (charged / total - fee_share).abs() < 0.0001,
             "{}",
@@ -462,7 +469,10 @@ mod tests {
         assert!(allocation.donation_work(rate));
         // A late share from the old personal job is still personal work.
         allocation.accepted(&[255; 32], personal);
-        assert!((allocation.balance.as_ref().unwrap().donation - 0.01).abs() < 1e-12);
+        let owed =
+            2.0 * super::super::telemetry::expected_hashes(&[255; 32]) * f64::from(u16::from(rate))
+                / 30_000.0;
+        assert!((allocation.balance.as_ref().unwrap().donation - owed).abs() < 1e-12);
         allocation.accepted(
             &[255; 32],
             BchPayout {
@@ -504,15 +514,15 @@ mod tests {
         let mut allocation = WorkAllocation::new(0);
         allocation.update(now, true);
         assert!(allocation.donation_work(rate));
-        allocation.update(now + Duration::from_millis(2999), true);
+        allocation.update(now + Duration::from_millis(1999), true);
         assert!(allocation.donation_work(rate));
-        allocation.update(now + Duration::from_secs(3), true);
+        allocation.update(now + Duration::from_secs(2), true);
         assert!(!allocation.donation_work(rate));
         let position = allocation.position;
         assert!(allocation.donation_work("2".parse().unwrap()));
         assert_eq!(allocation.position, position);
-        allocation.update(now + Duration::from_secs(3), false);
-        allocation.update(now + Duration::from_secs(3603), true);
+        allocation.update(now + Duration::from_secs(2), false);
+        allocation.update(now + Duration::from_secs(3602), true);
         assert_eq!(allocation.position, position);
         allocation.update(now + Duration::from_secs(4200), true);
         assert_eq!(allocation.position, 0);

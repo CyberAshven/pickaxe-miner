@@ -2247,7 +2247,7 @@ mod tests {
                 .unwrap()
                 .encode()
                 .to_vec();
-            let amounts = [304_734_375, 3_078_125, 4_687_500];
+            let amounts = [306_281_250, 3_093_750, 3_125_000];
             let outputs: Vec<(u64, Vec<u8>)> = allocated
                 .into_iter()
                 .zip(amounts)

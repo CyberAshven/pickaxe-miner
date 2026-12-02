@@ -298,14 +298,14 @@ fn asic_board() -> AsicBoard {
         )],
         donation: crate::donation::bch::BchDonation::default(),
         setting_error: None,
-        header: "chipnet · Node Ready (Bitcoin Cash Node 29.1.0) · Height 298114 · Donation 1.50% \
-                 (0.50% of work · 1.00% of block rewards and token wins)\n2 of 3 workers online · \
+        header: "chipnet · Node Ready (Bitcoin Cash Node 29.1.0) · Height 298114 · Donation 1.00% \
+                 (0.34% of work · 0.67% of block rewards and token wins)\n2 of 3 workers online · \
                  7.30 TH/s · Shares 2568 accepted / 6 rejected · Blocks 1 accepted / 1 pending\n\
                  Point devices at: SV1 stratum+tcp://192.168.1.20:3333 · SV2 192.168.1.20:3336"
             .into(),
         overview:
-            "chipnet · Node Ready (Bitcoin Cash Node 29.1.0) · Height 298114 · Donation 1.50% \
-                   (0.50% of work · 1.00% of block rewards and token wins)\nDevices 2 · Sessions 5 \
+            "chipnet · Node Ready (Bitcoin Cash Node 29.1.0) · Height 298114 · Donation 1.00% \
+                   (0.34% of work · 0.67% of block rewards and token wins)\nDevices 2 · Sessions 5 \
                    · Shares 2568 accepted / 6 rejected (0 at SV1 adapter)\nValidated work: \
                    donation 0.51% · fee 0.00%\nBlocks 1 accepted / 1 pending / 0 rejected · \
                    Retries 0 · Last accepted\nConnection errors: SV2 0 / SV1 1\nTemplate errors 0 \
@@ -313,9 +313,9 @@ fn asic_board() -> AsicBoard {
                    9fXpAuthorityKeyExampleOnly2kq\nBest share 2.50M by rig1 #1 · Recent blocks \
                    #298113 rig1 #1 accepted 12m ago"
                 .into(),
-        advanced: "0.50% of mining work and 1.00% of each block reward and merge-mined token win \
+        advanced: "0.34% of mining work and 0.67% of each block reward and merge-mined token win \
                    go to the Pickaxe donation address. A token whose covenant takes no split \
-                   gives the whole 1.50% as mining work instead.\nThe default is 1.50%; any \
+                   gives the whole 1.00% as mining work instead.\nThe default is 1.00%; any \
                    setting from 0% to 100% works, in 0.5% steps. Changes apply to new jobs and \
                    are saved."
             .into(),
