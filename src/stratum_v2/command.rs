@@ -1841,11 +1841,7 @@ fn advanced_text(donation: BchDonation, pool: bool) -> String {
              the whole {donation} as mining work instead."
         )
     };
-    let range = if cfg!(pickaxe_release_donation_floor) {
-        "This build accepts 1% to 100%, in 0.5% steps."
-    } else {
-        "Any setting from 0% to 100% works, in 0.5% steps."
-    };
+    let range = "Any setting from 0% to 100% works, in 0.5% steps.";
     format!(
         "{split}\nThe default is {}; {range} Changes apply to new jobs and are saved.",
         BchDonation::default()
@@ -5657,16 +5653,16 @@ mod tests {
             .url
             .starts_with("stratum+tcp://127.0.0.1:"));
         assert!(first.connect.notes.contains("Password: anything"));
-        // The step was saved before the next frame showed it.
-        let two: BchDonation = "2".parse().unwrap();
-        assert_eq!(frames[1].donation, two);
+        // One step up from the 1% default, saved before the next frame showed it.
+        let stepped: BchDonation = "1.5".parse().unwrap();
+        assert_eq!(frames[1].donation, stepped);
         assert!(frames[1].setting_error.is_none());
         assert!(frames[1]
             .advanced
-            .starts_with("2.00% of each device's mining work"));
+            .starts_with("1.50% of each device's mining work"));
         assert_eq!(
             config::SavedConfig::load(&path).unwrap().bch_donation_bps,
-            Some(two)
+            Some(stepped)
         );
         assert!(frames.iter().all(|frame| frame.panel.is_none()));
         // The status file is written as without a view; no frame holds the

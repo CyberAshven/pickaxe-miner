@@ -287,7 +287,7 @@ fn coinbase_only_is_offered_and_full_template_is_refused_until_enabled() {
         binary_sv2::from_bytes(reply.frames[0].payload()).unwrap();
     assert_eq!(success.request_id, 9);
     let token = PxToken::decode(success.mining_job_token.as_ref()).unwrap();
-    assert_eq!((token.rates.donation_bps, token.rates.fee_bps), (150, 100));
+    assert_eq!((token.rates.donation_bps, token.rates.fee_bps), (100, 100));
     assert!(!token.full_template);
     // The miner's own donation choice is in the
     // token's donation rate; the fee stays. A malformed choice is refused.
@@ -706,11 +706,11 @@ fn a_declaration_with_a_wrong_fee_slot_is_refused() {
         recent: &[],
     };
     let (mut session, _, scripts) = full_session(&declarator, now);
-    // The pool's outputs: the miner, the fee (1%) and the donation (1.5%).
+    // The pool's outputs: the miner, the fee (1%) and the donation (1%).
     let declare = |session: &mut DeclaratorSession, fee_bps: u16, leaves: bool| {
         let (token, _) = new_token(session, &declarator, now);
         let split = Split::new(
-            Slot::new(150, &scripts[2]).unwrap(),
+            Slot::new(100, &scripts[2]).unwrap(),
             Slot::new(fee_bps, &scripts[1]).unwrap(),
         );
         let job = AuxJob::build(

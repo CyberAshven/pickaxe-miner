@@ -7493,11 +7493,7 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
                          {work} of work)",
                     state.config.bch_donation
                 )),
-                if cfg!(pickaxe_release_donation_floor) {
-                    "< >  1% to 100%"
-                } else {
-                    "< >  0% to 100%"
-                },
+                "< >  0% to 100%",
             )
         }
         SettingsRow::StartDifficulty => (

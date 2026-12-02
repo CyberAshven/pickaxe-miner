@@ -1,11 +1,7 @@
 //! Pickaxe's BCH donation: 1% by default (100 basis points). One third of the
 //! configured total is mining work and two thirds is the block reward.
 //! Integer ratios stay exact until the payout boundary; other assets retain
-//! their own policies.
-//!
-//! A precompiled release binary does not go below 1%. A build from this
-//! source can set a lower rate. Stored payouts keep the rate they were mined
-//! at.
+//! their own policies. Stored payouts keep the rate they were mined at.
 
 use crate::config::MiningNetwork;
 use serde::{Deserialize, Serialize};
@@ -14,11 +10,8 @@ use std::{fmt, str::FromStr};
 /// Pickaxe's BCH donation when no flag or saved rate is set: 1% (100 basis points).
 pub const DEFAULT_BPS: u16 = 100;
 
-/// The lowest BCH donation a precompiled release binary will mine.
 pub const RELEASE_MINIMUM_BPS: u16 = DEFAULT_BPS;
 
-/// The lowest rate this build will mine. A source build is 0; a precompiled
-/// release binary is [`RELEASE_MINIMUM_BPS`].
 pub const fn minimum_bps() -> u16 {
     if cfg!(pickaxe_release_donation_floor) {
         RELEASE_MINIMUM_BPS
@@ -117,8 +110,8 @@ impl fmt::Display for BchDonation {
 const STEP_BPS: u16 = 50;
 
 impl BchDonation {
-    /// Raises a rate below 1% to 1% when `release_binary` is set. Parsing and
-    /// stored payouts stay at the rate they were given.
+    /// The rate a live setting uses. Parsing and stored payouts stay at the
+    /// rate they were given.
     pub(crate) const fn for_build(self, release_binary: bool) -> Self {
         let floor = if release_binary {
             RELEASE_MINIMUM_BPS
@@ -133,7 +126,7 @@ impl BchDonation {
         self.for_build(cfg!(pickaxe_release_donation_floor))
     }
 
-    /// The next 0.5% step up or down, between this build's floor and 100%.
+    /// The next 0.5% step up or down, up to 100%.
     pub fn adjusted(self, increase: bool) -> Self {
         let next = if increase {
             (self.0 / STEP_BPS + 1).saturating_mul(STEP_BPS).min(10_000)
