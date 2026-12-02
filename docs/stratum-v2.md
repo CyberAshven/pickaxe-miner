@@ -457,7 +457,7 @@ the pool's channel prefix into the coinbase part the device receives.
 
 The donation applies in pool mode too, as mining work: since the pool builds
 the blocks, Pickaxe cannot add a coinbase output, so the whole BCH donation
-setting (1.5% by default, 0% to 100% in Advanced settings or `--donation`) is
+setting (1% by default, in Advanced settings or `--donation`) is
 that share of each device's accepted work, mined at the same pool under the
 donation address on a second channel. Shares are weighted by their submission
 target, not counted equally across difficulties; a switch sends the channel's
@@ -847,10 +847,10 @@ shared dashboard totals; separate adapter/native connection error fields can
 both describe the same disconnected session. Template Distribution, distributed
 rigs and pool routing are implemented; the evidence matrix lists the remaining
 hardware and independent-provider checks.
-BCH uses an adjustable donation, defaulting to 1.5%: one third of it is mining
-work and two thirds is the block reward (0.5% and 1% at the default). The
-dashboard shows the total and both parts, each rounded up to two decimals; the
-combined effect of the two parts is slightly below the total (1.495% at 1.5%).
+BCH uses an adjustable donation, defaulting to 1%: one third of it is mining
+work and two thirds is the block reward (shown as 0.34% and 0.67% at the
+default). The dashboard shows the total and both parts, each rounded up to
+two decimals; fractional satoshis stay with the miner.
 In the setup, ASIC mining and Join a pool keep their server options under
 **Advanced** on the settings page (Enter on its header opens it): the
 donation, the start difficulty, the SV1 and SV2 ports, for solo mining the
@@ -863,7 +863,7 @@ saved profile keeps them. ASIC mining can also mine an ASIC-exclusive token
 instead of BCH, once one is registered (see [asic-tokens.md](asic-tokens.md#in-the-setup)).
 
 `--donation 2` selects 2%; the dashboard's Advanced settings (`a`) change the
-saved setting in 0.5% steps from 0% to 100%. Merge-mined tokens share this
+saved setting in 0.5% steps. Merge-mined tokens share this
 setting: two thirds as a split in each token claim, and one third through the
 same donation work. GPU token policies remain separate.
 Mainnet and Chipnet each donate to their own built-in address
@@ -889,8 +889,9 @@ difficulty, the donation and fee jobs come as often as the settled share
 size implies. Once shares arrive, idle time, template
 refreshes and hashrate changes cannot themselves accrue donation work. A
 connection starts a new balance; short sessions and in-flight shares affect
-convergence. Firmware does not expose every hash, so this targets 0.5% of
-validated, difficulty-weighted work at the default setting, not an exact
+convergence. Firmware does not expose every hash, so this targets a third
+of the setting of validated, difficulty-weighted work (shown as 0.34% at the
+default 1%), not an exact
 hardware hash count or guaranteed fraction of rewards. ASIC-exclusive tokens
 retain their own time-based policy. Fractional satoshis stay with the miner;
 coinbase amounts and the node's subsidy-plus-fees budget are unchanged.
@@ -899,7 +900,8 @@ The server also tallies validated work by the payout of the job it was mined
 on (personal, donation or a public pool's fee), apart from the scheduler's
 balance. The status file (`<config>.sv2-status.json`) carries this server's
 own jobs as `work` (solo or a public pool, compared with the donation's work
-share, 0.5% at the default 1.5%), and shares remote pools acknowledged as
+share, a third of the setting, shown as 0.34% at the default 1%), and shares
+remote pools acknowledged as
 `pool_work` (pool mode and fallback pools, compared with the whole setting),
 each with `donation_fraction` and `fee_fraction`. `work` is null for an
 ASIC-exclusive token and as a Job Declaration client, whose donations are

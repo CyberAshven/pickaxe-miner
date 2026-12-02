@@ -178,8 +178,8 @@ JSON start line (`--no-tui`) lists the same addresses under `connect`.
 
 ## Fees
 
-- **Order**: the Pickaxe donation comes off first, in full: your rate (1.5%
-  by default; Advanced settings or `--donation`, 0% to 100%) or the miner's
+- **Order**: the Pickaxe donation comes off first, in full: your rate (1%
+  by default; Advanced settings or `--donation`) or the miner's
   own `,donation=` when it is higher, never both added. Your pool fee comes
   off what is left, and the miner keeps the rest.
 - **Paid once**: a miner whose own Pickaxe joins your Public Solo Endpoint
@@ -210,10 +210,10 @@ JSON start line (`--no-tui`) lists the same addresses under `connect`.
   a multisig, with a 20-byte or 32-byte hash) address; by default your payout
   address.
 
-For example, with the default 1.5% donation and a 2% coinbase fee, a block
-paying 3.125 BCH pays the donation 0.03125 BCH (its coinbase part; its work
-part is separate mining work), your fee address 0.061875 BCH, and the miner
-3.031875 BCH.
+For example, with the default 1% donation and a 2% coinbase fee, a block
+paying 3.125 BCH pays the donation 0.02083333 BCH (its coinbase part; its work
+part is separate mining work), your fee address 0.06208333 BCH, and the miner
+3.04208334 BCH.
 
 The dashboard header, in the terminal and the window, names the mode and its
 fee: `Public Solo Endpoint, fee 2.00% from coinbase` (or `Non-custodial

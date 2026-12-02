@@ -1067,6 +1067,7 @@ mod tests {
     use super::super::template::compact_target;
     use super::super::template_tests::{payout, rpc_template, transaction};
     use super::*;
+    use crate::donation::bch::BchDonation;
     use stratum_core::bitcoin::{consensus, Block, Transaction};
     fn channel(id: u32, kind: ChannelKind) -> Channel {
         channel_on(
@@ -1127,7 +1128,6 @@ mod tests {
 
     #[test]
     fn retained_jobs_keep_exact_payouts_across_rate_and_work_rotations() {
-        use crate::donation::bch::BchDonation;
         // Merge-mined tokens in each job
         // With tokens, each retained job also keeps its own commitment (worth
         // 0, leading): a payout rotation changes what the leaves bind.
@@ -1176,7 +1176,7 @@ mod tests {
                     .map(|o| o.value.to_sat())
                     .collect::<Vec<_>>();
                 let payouts = [
-                    vec![309_375_000, 3_125_000],
+                    vec![310_416_667, 2_083_333],
                     vec![308_333_334, 4_166_666],
                     vec![312_500_000],
                 ][index]
@@ -1619,8 +1619,10 @@ mod tests {
             state_hash: STATE,
             payout: &scripts[0],
             target_bits: TOKEN_BITS,
-            // 1% of each win to the donation.
-            ext: Split::donation(100, &scripts[1]).unwrap().ext(),
+            // The 1% default's reward share of each win.
+            ext: Split::donation(BchDonation::default().reward_bps(), &scripts[1])
+                .unwrap()
+                .ext(),
             max_aux_height: TEST_TOKEN.max_aux_height,
         }
     }
@@ -1866,7 +1868,11 @@ mod tests {
                         (&scripts[2], Split::NONE)
                     } else {
                         // Work mode: the fee is work, so no fee slot.
-                        (&scripts[0], Split::donation(100, &scripts[1]).unwrap())
+                        (
+                            &scripts[0],
+                            Split::donation(BchDonation::default().reward_bps(), &scripts[1])
+                                .unwrap(),
+                        )
                     };
                     assert_eq!(entry.leaf.payout_hash, double_sha256(beneficiary));
                     assert_eq!(entry.split, split);
@@ -1965,12 +1971,11 @@ mod tests {
             let leaf = entry.leaf;
             assert_eq!(leaf.payout_hash, double_sha256(beneficiary));
             // A miner job's leaf carries the donation's
-            // block-reward share (1%) in its split; a donation-work job's,
-            // none.
+            // block-reward share in its split; a donation-work job's, none.
             let split = if policy.donation_work {
                 Split::NONE
             } else {
-                Split::donation(100, &scripts[1]).unwrap()
+                Split::donation(BchDonation::default().reward_bps(), &scripts[1]).unwrap()
             };
             assert_eq!(entry.split, split);
             assert_eq!(leaf.ext, split.ext());
