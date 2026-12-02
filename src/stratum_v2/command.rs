@@ -115,11 +115,14 @@ fn serve(
     // Pool mode: SV1 devices mine at a remote SV2 pool through the adapter,
     // and no local node or SV2 server runs.
     let pools = match (&action, &own_p2pool) {
+        // Your own P2Pool takes the difficulty of its own shares: devices
+        // there never see the start difficulty.
         (_, Some(own)) => pool_upstreams(
             config,
             std::slice::from_ref(&own.url),
             &[],
             Some(&own.identity),
+            None,
         )?
         .into_iter()
         .map(|pool| super::sv1::Upstream {
@@ -132,12 +135,17 @@ fn serve(
                 upstream,
                 upstream_key,
                 upstream_user,
+                start_difficulty,
                 ..
             },
             None,
-        ) if !upstream.is_empty() => {
-            pool_upstreams(config, upstream, upstream_key, upstream_user.as_deref())?
-        }
+        ) if !upstream.is_empty() => pool_upstreams(
+            config,
+            upstream,
+            upstream_key,
+            upstream_user.as_deref(),
+            *start_difficulty,
+        )?,
         _ => Vec::new(),
     };
     // Solo mining's fallback pools.
@@ -600,6 +608,7 @@ fn serve(
         sv1: sv1_bound,
         templates: tp_bound,
         start_difficulty: start_difficulty.unwrap_or(4096),
+        join_start_difficulty: pools.first().and_then(|pool| pool.start_difficulty),
         pool_tag: String::from_utf8_lossy(&pool_tag).into_owned(),
         pools: pool_address.clone(),
         custom_user,
@@ -1456,6 +1465,7 @@ fn pool_upstreams(
     addresses: &[String],
     keys: &[String],
     user: Option<&str>,
+    start_difficulty: Option<u64>,
 ) -> Result<Vec<super::sv1::Upstream>, String> {
     if !keys.is_empty() && keys.len() != addresses.len() {
         return Err(
@@ -1513,6 +1523,7 @@ fn pool_upstreams(
                 fixed_version: false,
                 miners: None,
                 serving: None,
+                start_difficulty,
             })
         })
         .collect()
@@ -1554,6 +1565,11 @@ fn fallback_upstreams(
                 fixed_version: false,
                 miners: None,
                 serving: None,
+                // Solo mining's fallbacks are pools of last resort while
+                // the node is away: they keep the pool's own first
+                // difficulty, as they did before the start difficulty
+                // could be given.
+                start_difficulty: None,
             })
         })
         .collect()
@@ -1645,6 +1661,10 @@ struct Started {
     /// Where templates are served, if they are.
     templates: Option<std::net::SocketAddr>,
     start_difficulty: u64,
+    /// The configured start difficulty when joining a pool (`pools` is
+    /// `Some`): devices there take their first difficulty from the pool,
+    /// set by the rate this server declares. `None` when unconfigured.
+    join_start_difficulty: Option<u64>,
     pool_tag: String,
     /// The pools in failover order, when joining.
     pools: Option<String>,
@@ -1666,6 +1686,19 @@ struct Started {
         crate::donation::TokenDonation,
         crate::donation::TokenDonation,
     )>,
+}
+
+/// Thousands separators in a difficulty for the start lines: 200,000.
+fn grouped(difficulty: u64) -> String {
+    let digits = difficulty.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 /// What: the server's start values for its Advanced page: listening
@@ -1695,26 +1728,31 @@ fn started_text(started: &Started) -> String {
         text.push_str(&format!("Listening  {}\n", listeners.join(" · ")));
     }
     match &started.pools {
-        Some(pools) => text.push_str(&format!(
-            "Pools  {pools} (in failover order), username: {}\n",
-            if started.custom_user {
-                "your own"
-            } else {
-                "your payout address"
-            }
-        )),
-        None => {
-            let digits = started.start_difficulty.to_string();
-            let mut grouped = String::new();
-            for (index, digit) in digits.chars().enumerate() {
-                if index > 0 && (digits.len() - index).is_multiple_of(3) {
-                    grouped.push(',');
-                }
-                grouped.push(digit);
-            }
+        Some(pools) => {
             text.push_str(&format!(
-                "Start difficulty  {grouped}; vardiff then moves each device toward 20 shares a \
-                 minute\n"
+                "Pools  {pools} (in failover order), username: {}\n",
+                if started.custom_user {
+                    "your own"
+                } else {
+                    "your payout address"
+                }
+            ));
+            // The pool sets each device's first difficulty from the
+            // hashrate this server declares for it: the start difficulty
+            // when one is configured, else the pool's own default.
+            if let Some(difficulty) = started.join_start_difficulty {
+                text.push_str(&format!(
+                    "Start difficulty  {}; the pool then moves each device toward 20 shares a \
+                     minute\n",
+                    grouped(difficulty)
+                ));
+            }
+        }
+        None => {
+            text.push_str(&format!(
+                "Start difficulty  {}; vardiff then moves each device toward 20 shares a \
+                 minute\n",
+                grouped(started.start_difficulty)
             ));
         }
     }
@@ -3380,7 +3418,8 @@ fn public_pool_suffix(public: Option<&super::payout::PublicPool>, mode: &str) ->
 
 /// The share target of a pool difficulty: difficulty 1 is the target of
 /// compact bits 0x1d00ffff, so 4096 is the default start (0x1b0ffff0).
-fn difficulty_target(difficulty: u64) -> Result<super::template::Hash, String> {
+/// Also the SV1 adapter's start-difficulty clamp (`sv1::Lane::new`).
+pub(super) fn difficulty_target(difficulty: u64) -> Result<super::template::Hash, String> {
     if difficulty == 0 || difficulty > 1 << 48 {
         return Err("--start-difficulty must be from 1 to 2^48".into());
     }
@@ -4831,8 +4870,14 @@ mod tests {
         encoded.extend([7u8; 32]);
         let key = stratum_core::bitcoin::base58::encode_check(&encoded);
         let one = |address: &str, key: &str, user: Option<&str>| {
-            pool_upstreams(&config, &[address.to_owned()], &[key.to_owned()], user)
-                .map(|mut pools| pools.remove(0))
+            pool_upstreams(
+                &config,
+                &[address.to_owned()],
+                &[key.to_owned()],
+                user,
+                None,
+            )
+            .map(|mut pools| pools.remove(0))
         };
         // A worker name for an account pool.
         let pool = one(" pool.example:3336 ", &key, Some("me.rig1")).unwrap();
@@ -4840,13 +4885,20 @@ mod tests {
         assert_eq!(pool.authority, [7u8; 32]);
         assert_eq!(pool.identity, "me.rig1");
         assert!(pool.remote);
+        assert_eq!(pool.start_difficulty, None);
         // Without one, a solo pool's identity is the payout address, which
         // must be valid for the network.
         assert!(one("pool.example:3336", &key, None).is_err());
         config.payout_address = "bchtest:qrzq5f9ltv70u4su7d40agd4nlnp8qlgqcma6x2tvp".into();
         let one = |address: &str, key: &str, user: Option<&str>| {
-            pool_upstreams(&config, &[address.to_owned()], &[key.to_owned()], user)
-                .map(|mut pools| pools.remove(0))
+            pool_upstreams(
+                &config,
+                &[address.to_owned()],
+                &[key.to_owned()],
+                user,
+                None,
+            )
+            .map(|mut pools| pools.remove(0))
         };
         assert_eq!(
             one("pool.example:3336", &key, None).unwrap().identity,
@@ -4866,6 +4918,7 @@ mod tests {
             &[format!("stratum2+tcp://pool.example:3336/{key}")],
             &[],
             None,
+            None,
         )
         .unwrap();
         assert_eq!(embedded[0].address, "pool.example:3336");
@@ -4876,17 +4929,20 @@ mod tests {
             &config,
             &[format!("pool.example:3336/{key}")],
             std::slice::from_ref(&wrong),
+            None,
             None
         )
         .is_err());
-        assert!(pool_upstreams(&config, &["pool.example:3336".into()], &[], None).is_err());
+        assert!(pool_upstreams(&config, &["pool.example:3336".into()], &[], None, None).is_err());
         assert!(one("stratum+tcp://pool.example:3333", &key, None).is_err());
-        // Backups: one key per pool, in order, sharing the identity.
+        // Backups: one key per pool, in order, sharing the identity, each
+        // with the same start difficulty for translated devices.
         let pools = pool_upstreams(
             &config,
             &["a.example:3336".into(), "b.example:3336".into()],
             &[key.clone(), key.clone()],
             Some("me"),
+            Some(200_000),
         )
         .unwrap();
         assert_eq!(
@@ -4897,11 +4953,15 @@ mod tests {
             ["a.example:3336", "b.example:3336"]
         );
         assert!(pools.iter().all(|pool| pool.identity == "me"));
+        assert!(pools
+            .iter()
+            .all(|pool| pool.start_difficulty == Some(200_000)));
         assert!(pool_upstreams(
             &config,
             &["a.example:3336".into(), "b.example:3336".into()],
             &[key],
             Some("me"),
+            None,
         )
         .is_err());
     }
@@ -5121,6 +5181,7 @@ mod tests {
                         sv1: Some("0.0.0.0:3338".parse().unwrap()),
                         templates: Some("0.0.0.0:48442".parse().unwrap()),
                         start_difficulty: 65_536,
+                        join_start_difficulty: None,
                         pool_tag: "/MyPool/".into(),
                         pools: None,
                         custom_user: false,
@@ -5169,6 +5230,7 @@ mod tests {
             sv1: Some("0.0.0.0:3333".parse().unwrap()),
             templates: None,
             start_difficulty: 4096,
+            join_start_difficulty: None,
             pool_tag: String::new(),
             pools: Some("pool.example:3336 → b1.example:3336".into()),
             custom_user: true,
@@ -5181,6 +5243,32 @@ mod tests {
         assert!(joined.contains("pool.example:3336 → b1.example:3336 (in failover order)"));
         assert!(joined.contains("username: your own"));
         assert!(!joined.contains("Start difficulty"));
+        // A configured start difficulty is the difficulty translated devices
+        // start at: the rate this server declares derives from it and the
+        // pool's first target is clamped to it, then the pool varies it.
+        let started = started_text(&Started {
+            join_start_difficulty: Some(200_000),
+            ..Started {
+                sv2: None,
+                sv1: Some("0.0.0.0:3333".parse().unwrap()),
+                templates: None,
+                start_difficulty: 4096,
+                join_start_difficulty: None,
+                pool_tag: String::new(),
+                pools: Some("pool.example:3336 → b1.example:3336".into()),
+                custom_user: true,
+                fee: None,
+                job_declaration: None,
+                fallbacks: None,
+                declaring: None,
+                token: None,
+            }
+        });
+        assert!(
+            started.contains("Start difficulty  200,000; the pool then moves each device"),
+            "{started}"
+        );
+        assert!(started.contains("pool.example:3336 → b1.example:3336 (in failover order)"));
         // Join a pool with the node's own templates says so.
         assert!(joined.contains(
             "Your templates  Coinbase-only Job Declaration at the first pool, from your node"
@@ -5191,6 +5279,7 @@ mod tests {
             sv1: Some("0.0.0.0:3333".parse().unwrap()),
             templates: None,
             start_difficulty: 4096,
+            join_start_difficulty: None,
             pool_tag: String::new(),
             pools: None,
             custom_user: false,
