@@ -425,8 +425,13 @@ connection to the pool, pinned to the pool's key, and an extended channel opened
 with `--upstream-user`: an account or worker name, or for a solo pool your
 payout address with an optional `.worker` suffix. Without `--upstream-user` it
 is the configured payout address. The identity is never printed or saved in
-the status file. The channel declares 1 TH/s, and pools set their first
-difficulty from that.
+the status file. The channel declares the hashrate a start difficulty means
+(`--start-difficulty`, in whole hashes a second, rounded up so the pool's own
+rounding lands on at least that difficulty), or 1 TH/s without one, and pools set
+their first difficulty from that. With a start difficulty the granted target is
+clamped to it once, at the channel's open, so a pool that ignores the declared
+rate never starts a device easier than asked; later adjustments, including
+lowering the difficulty, pass through unchanged.
 
 #### At a BCH P2Pool node, the login decides who owns the shares. A
 node with no share address of its own refuses a bare payout login

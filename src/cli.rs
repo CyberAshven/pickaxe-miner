@@ -515,8 +515,11 @@ pub enum StratumV2Command {
         #[arg(long, value_name = "TEXT", conflicts_with = "upstream")]
         pool_tag: Option<String>,
         /// The share difficulty every device starts at (default 4096), for
-        /// farms of fast ASICs; vardiff moves each device from there.
-        #[arg(long, value_name = "DIFFICULTY", conflicts_with = "upstream")]
+        /// farms of fast ASICs; vardiff moves each device from there. With
+        /// --upstream it is the difficulty translated devices start at:
+        /// the declared hashrate derives from it and the pool's first
+        /// target is clamped to it once, at the channel's open.
+        #[arg(long, value_name = "DIFFICULTY")]
         start_difficulty: Option<u64>,
         /// Merge-mines the Chipnet test token at this share difficulty, to
         /// try merge mining with real devices before any token exists;
@@ -1329,6 +1332,38 @@ mod tests {
             "0.0.0.0:3333",
         ])
         .is_err());
+    }
+
+    // What: --start-difficulty with --upstream starts translated devices at
+    // that difficulty at the pool, so the two parse together.
+    // Look here if: the Serve flags change.
+    #[test]
+    fn start_difficulty_parses_with_upstream() {
+        let cli = Cli::try_parse_from([
+            "pickaxe",
+            "stratum-v2",
+            "serve",
+            "--upstream",
+            "stratum2+tcp://pool.example:3336/KEY",
+            "--sv1-listen",
+            "0.0.0.0:3333",
+            "--start-difficulty",
+            "200000",
+        ])
+        .unwrap();
+        let Some(Commands::StratumV2 {
+            command:
+                StratumV2Command::Serve {
+                    start_difficulty,
+                    upstream,
+                    ..
+                },
+        }) = cli.command
+        else {
+            panic!("serve options missing")
+        };
+        assert_eq!(start_difficulty, Some(200_000));
+        assert_eq!(upstream, ["stratum2+tcp://pool.example:3336/KEY"]);
     }
 
     // What: --accept-job-declaration needs --public and alone means both;
