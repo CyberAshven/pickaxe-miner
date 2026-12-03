@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -2724,11 +2724,16 @@ fn probe_submission_journal(journal_path: &Path) -> Result<(), String> {
         )
     })?;
 
+    // Several probes share this parent directory and can read the same
+    // clock tick. A repeated name lets one probe delete the other's file
+    // before its rename.
+    static PREFLIGHT_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PREFLIGHT_SEQ.fetch_add(1, Ordering::Relaxed);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| format!("submission journal clock error: {error}"))?
         .as_nanos();
-    let stem = format!(".pickaxe-preflight-{}-{stamp}", std::process::id());
+    let stem = format!(".pickaxe-preflight-{}-{stamp}-{seq}", std::process::id());
     let temporary = parent.join(format!("{stem}.tmp"));
     let committed = parent.join(format!("{stem}.ok"));
 
@@ -7760,6 +7765,29 @@ mod tests {
             assert!(error.contains("below required"));
         }
         assert!(!journal.exists());
+    }
+
+    #[test]
+    /// Checks that parallel probes in one process each keep their own preflight file.
+    fn parallel_submission_journal_preflights_keep_their_own_files() {
+        let parent = std::env::temp_dir();
+        let handles: Vec<_> = (0..4)
+            .map(|worker| {
+                let parent = parent.clone();
+                std::thread::spawn(move || {
+                    for n in 0..8 {
+                        let journal = parent.join(format!(
+                            "pickaxe-preflight-race-{}-{worker}-{n}.json",
+                            std::process::id()
+                        ));
+                        super::probe_submission_journal(&journal).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 
     #[test]
