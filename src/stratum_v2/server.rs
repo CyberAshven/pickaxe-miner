@@ -2917,9 +2917,10 @@ mod retry_tests {
     // A token without split support donates in work
     // What: on a solo template with such a token, a job pays its donation
     // in BCH's donation window, then on its own (BCH pays the miner, the
-    // leaves the donation) until the whole 1.5% of the cycle, then neither;
-    // a split token's jobs take only BCH's work third, with 1% of each win
-    // in their split; a public pool's job takes no token donation work.
+    // leaves the donation) until the whole 1% of the cycle, then neither;
+    // a split token's jobs take only BCH's work third, with the default's
+    // reward share of each win in their split; a public pool's job takes no
+    // token donation work.
     // Look here if: `token_donation_work` or `merge_token_donation_work`
     // changes.
     #[test]
@@ -2964,7 +2965,7 @@ mod retry_tests {
         };
         let mut mining = session();
         let mut availability = JobAvailability::new(0);
-        // 1.5% of the 10-minute cycle is 9 s; BCH's third of it, 3 s.
+        // 1% of the 10-minute cycle is 6 s; BCH's third of it, 2 s.
         for (seconds, bch, token, leaf) in [
             (0, true, true, &scripts[1]),
             (5, false, true, &scripts[1]),
@@ -2995,7 +2996,7 @@ mod retry_tests {
             let first_payout = if bch { &scripts[1] } else { &scripts[0] };
             assert_eq!(tx.output[1].script_pubkey.as_bytes(), &first_payout[..]);
         }
-        // A split token: only BCH's donation work, 1% of each win otherwise.
+        // A split token: only BCH's donation work, the reward share otherwise.
         let split_job = published(test_set());
         let mut mining = session();
         let mut availability = JobAvailability::new(0);
@@ -3017,7 +3018,10 @@ mod retry_tests {
             let (payout, split) = if bch {
                 (&scripts[1], Split::NONE)
             } else {
-                (&scripts[0], Split::donation(100, &scripts[1]).unwrap())
+                (
+                    &scripts[0],
+                    Split::donation(BchDonation::default().reward_bps(), &scripts[1]).unwrap(),
+                )
             };
             assert_eq!(
                 entry.leaf.payout_hash,

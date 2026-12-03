@@ -254,12 +254,12 @@ const GOLDEN_HEAD: &str = concat!(
     "07070707070707070707070707070707070707070707070707070707",
     "ffffffff"
 );
-/// The miner's 99% and the donation's 1% of 3.125 BCH.
+/// The miner's share and the donation's two thirds of the 1% default, of 3.125 BCH.
 const GOLDEN_PAYOUTS: &str = concat!(
-    "18b0701200000000",
+    "1b95801200000000",
     "19",
     "76a914121212121212121212121212121212121212121288ac",
-    "08af2f0000000000",
+    "05ca1f0000000000",
     "19",
     "{donation}"
 );
@@ -450,9 +450,9 @@ fn golden_extended_coinbase_with_a_token() {
 }
 
 /// The test token's root on the test template's
-/// miner job (its leaf binds the miner's script, with 1% of each win to the
-/// donation in its split).
-const GOLDEN_TOKEN_ROOT: &str = "a022c34ac234c2ac6a7b3b76a31eb0aad9612cfd83d662de94e3f231c6da4057";
+/// miner job (its leaf binds the miner's script, with the 1% default's reward
+/// share of each win in its split).
+const GOLDEN_TOKEN_ROOT: &str = "99ef3cbb9b8f415273eaa41821ed37c5c1d0d5b15c4620b2379f4078e90b67c6";
 
 #[test]
 fn extended_coinbase_parts_preserve_nonempty_odd_and_even_merkle_trees() {

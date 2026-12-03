@@ -286,16 +286,17 @@ and leaves BCH mining unaffected.
 
 ## Donation
 
-Merge-mined tokens follow the one BCH ASIC donation setting (default 1.5%,
-anything from 0% to 100% in Advanced settings; on a public pool, the rate
-the miner's jobs carry, see [The login option](#the-login-option)), split
-as BCH's is:
+Merge-mined tokens follow the one BCH ASIC donation setting (default 1%; on a
+public pool, the rate the miner's jobs carry, see
+[The login option](#the-login-option)), split as BCH's is:
 
-- **Two thirds from each win:** the reward share (1% at 1.5%,
-  `BchDonation::reward_bps`) is the donation slot's rate on every leaf of the
-  miner's own jobs, as a block's donation output takes it from the reward.
-- **One third as work:** BCH's donation-work jobs (0.5% of the work at 1.5%)
-  have leaves that pay the donation whole, with `ext = 0`.
+- **Two thirds from each win:** the reward share (66 basis points at the
+  default 1%, shown as 0.67%, `BchDonation::reward_bps`) is the donation
+  slot's rate on every leaf of the miner's own jobs, as a block's donation
+  output takes it from the reward.
+- **One third as work:** BCH's donation-work jobs (a third of the setting,
+  shown as 0.34% at the default 1%) have leaves that pay the donation whole,
+  with `ext = 0`.
 - A setting of 0% means no donation: no slot and no work.
 
 Under Job Declaration no donation work runs (every local job shares the
@@ -303,7 +304,8 @@ declared coinbase), so the leaves carry the token's whole donation rate (at
 a Pickaxe pool, the higher of its setting and the miner's) and the pool's
 whole fee in the split, as
 the declared coinbase pays BCH's. A token whose covenant verifies no split
-takes its whole donation (1.5%) as work instead: every BCH donation-work job,
+takes its whole donation (the whole setting, 1% at the default) as work
+instead: every BCH donation-work job,
 and enough other jobs to make up the rest, whose BCH still pays the miner. On
 a public pool such a token takes the operator's whole fee as work too, after
 the donation (see Pool and role rules); under Job Declaration it is refused.

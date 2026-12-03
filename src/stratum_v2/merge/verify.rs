@@ -248,11 +248,13 @@ pub(crate) mod tests {
             state_hash: state.state_hash,
             payout: &scripts[0],
             target_bits: state.target_bits,
-            // The miner job's split, 1% of each win to
-            // the donation.
-            ext: crate::stratum_v2::merge::split::Split::donation(100, &scripts[1])
-                .unwrap()
-                .ext(),
+            // The miner job's split: the 1% default's reward share.
+            ext: crate::stratum_v2::merge::split::Split::donation(
+                crate::donation::bch::BchDonation::default().reward_bps(),
+                &scripts[1],
+            )
+            .unwrap()
+            .ext(),
             max_aux_height: TEST_TOKEN.max_aux_height,
         }
     }

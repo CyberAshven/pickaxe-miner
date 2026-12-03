@@ -89,12 +89,13 @@ candidate hashes mine for your wallet; each win pays its selected recipient
 directly. The donation is based on work, not guaranteed rewards, so short
 sessions can have different outcomes because wins are random.
 
-The BCH ASIC server has its own **1.5% donation** by default: 0.5% of mining
-work and 1% of each block reward. Set it anywhere from 0% to 100%, in 0.5%
-steps, with `stratum-v2 serve --donation <percent>` or in the dashboard's
-**Advanced settings** (`a`); changes are saved. Shown percentages are rounded
-up to two decimals. Other assets keep their own donation policies. Actual
-rewards depend on which work wins.
+The BCH ASIC server has its own **1% donation** by default: one third is
+mining work and two thirds is each block reward (shown as 0.34% and 0.67%,
+rounded up). Leave the flag unset to keep that default, or set another rate
+in 0.5% steps with `stratum-v2 serve --donation <percent>` or in the
+dashboard's **Advanced settings** (`a`); changes are saved. Shown percentages
+are rounded up to two decimals. Other assets keep their own donation
+policies. Actual rewards depend on which work wins.
 
 ## ASICs and pools
 

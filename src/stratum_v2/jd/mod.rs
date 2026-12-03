@@ -39,17 +39,26 @@ pub const ALLOCATIONS_PER_MINUTE: usize = 20;
 /// Declarations one client connection may make per minute; more are
 /// refused.
 pub const DECLARATIONS_PER_MINUTE: usize = 30;
-/// Transactions one declaration may list: SV2 counts them in 16 bits.
+/// Transactions one DeclareMiningJob may list: SV2 counts them in 16 bits.
+/// BCH large templates (0x4C54) page the rest ahead of it.
 pub const MAX_DECLARED_TXS: usize = 65_535;
-/// Transactions a declaration paged with BCH large templates (0x4C54) may
-/// list at most: 64 MiB of ids.
-pub const MAX_PAGED_TXS: usize = 2 * 1024 * 1024;
-/// Missing transactions the pool asks for in one round.
+/// Bytes of BCH's smallest transaction since Upgrade 9 (BCHN
+/// `MIN_TX_SIZE_UPGRADE9`): a block of `size_limit` bytes holds at most
+/// `size_limit / 65` of them, which bounds a declaration's list.
+pub const MIN_TX_SIZE: u64 = 65;
+/// Missing transactions the pool asks a client without BCH large templates
+/// for at once: its reply must carry all of them in one 16 MiB frame. A
+/// client with large templates may answer a prefix, so it is asked for up to
+/// 65,535 at once.
 pub const MISSING_PER_ROUND: usize = 2_048;
-/// Rounds of missing transactions one declaration may take.
-pub const MAX_MISSING_ROUNDS: u8 = 16;
-/// How long a declaration may wait for its missing transactions.
+/// How long a request for missing transactions waits for its reply.
 pub const PENDING_EXPIRY: Duration = Duration::from_secs(30);
+/// Declared transaction memory the pool allows at least: twice the 32 MB
+/// floor of BCH's block size limit, to the next MiB power.
+pub const DECLARED_BYTES_FLOOR: usize = 64 * 1024 * 1024;
+/// Blocks' worth of declared transactions the pool holds at the published
+/// template's size limit, when that is above the floor.
+pub const DECLARED_BLOCKS: usize = 2;
 /// How often the pool's node checks a connection's declarations on one
 /// parent, at most (a provided transaction is always checked).
 pub const FULL_CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -59,8 +68,6 @@ pub const VALIDATIONS_IN_FLIGHT: usize = 4;
 pub const VALIDATION_WAIT: Duration = Duration::from_secs(20);
 /// Declared jobs a connection keeps for PushSolution.
 pub const DECLARED_KEPT: usize = 8;
-/// Bytes of transactions clients provided that the pool keeps.
-pub const PROVIDED_BYTES: usize = 128 * 1024 * 1024;
 /// Custom job ids carry this bit, so they never meet the pool's own.
 pub const CUSTOM_JOB_BIT: u32 = 0x8000_0000;
 

@@ -190,9 +190,9 @@ keep it private ([ELECTRIC](electric-token.md)).
 - **GPU tokens**: a share of the mining work goes to the Pickaxe project, 4%
   by default for PHOTON and ELECTRIC. Change it under **Advanced**, down to
   0%, in 0.5% steps.
-- **ASICs** (BCH and merge-mined tokens): one setting, 1.5% by default
-  (0.5% of the work, and 1% of block rewards and token wins), from 0% under
-  **Advanced**.
+- **ASICs** (BCH and merge-mined tokens): one setting, 1% by default
+  (0.34% of the work and 0.67% of block rewards and token wins, shown
+  rounded up), under **Advanced**.
 - **Pools**: your **pool fee** as an operator is separate, and so is
   **P2Pool's donation** to the P2Pool project (1% by default). At a pool run
   with Pickaxe, the higher of the pool's and the miner's Pickaxe donation

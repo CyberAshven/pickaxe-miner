@@ -2247,7 +2247,7 @@ mod tests {
                 .unwrap()
                 .encode()
                 .to_vec();
-            let amounts = [304_734_375, 3_078_125, 4_687_500];
+            let amounts = [306_281_250, 3_093_750, 3_125_000];
             let outputs: Vec<(u64, Vec<u8>)> = allocated
                 .into_iter()
                 .zip(amounts)
@@ -3045,11 +3045,22 @@ mod tests {
         let job = server.channels[&channel].job().unwrap();
         assert_eq!(leaves.job, job.id);
         assert_eq!(leaves.output, job.aux.as_ref().unwrap().output);
-        // Every share wins at this target: the win's proof follows the
-        // acknowledgement.
-        let mut responses = server
-            .receive(submit_share(&device, ChannelKind::Extended, 0, 0), NOW)
-            .unwrap();
+        // The coinbase binds the donation, so which nonce meets the token
+        // target follows that binding. The win's proof follows the acknowledgement.
+        let mut responses = None;
+        for nonce in 0..64 {
+            let response = server
+                .receive(
+                    submit_share(&device, ChannelKind::Extended, nonce, nonce),
+                    NOW,
+                )
+                .unwrap();
+            if !response.token_wins.is_empty() {
+                responses = Some(response);
+                break;
+            }
+        }
+        let mut responses = responses.expect("a share under the token target");
         assert_eq!(responses.token_wins.len(), 1);
         let proof = responses
             .frames
@@ -3097,9 +3108,8 @@ mod tests {
     // What: on a public pool a login's `,donation=` is fixed per
     // connection: a later channel choosing otherwise is refused
     // (donation-mismatch), and a malformed choice is refused
-    // (invalid-donation). #### one donation, the higher rate: a typed 0
-    // no longer lowers the pool's 1.5%: the coinbase still pays the
-    // donation.
+    // (invalid-donation). One donation, the higher rate: a typed 0
+    // leaves the pool's rate, and the coinbase still pays the donation.
     // Look here if: login options or `donation_choice` change.
     #[test]
     fn a_public_pool_login_chooses_its_donation_per_connection() {
@@ -3125,7 +3135,7 @@ mod tests {
             open_extended(&mut server, &format!("{miner}.rig1,donation=0")).unwrap();
         assert_eq!(server.donation_choice(), Some("0".parse().unwrap()));
         let job = server.channels[&channel].job().unwrap();
-        assert_eq!(u16::from(job.payout.donation), 150);
+        assert_eq!(u16::from(job.payout.donation), 100);
         let tx: stratum_core::bitcoin::Transaction =
             stratum_core::bitcoin::consensus::deserialize(&job.standard_coinbase.bytes).unwrap();
         assert!(tx

@@ -500,6 +500,8 @@ jobs:
           ./tools/build-rust-kernels.ps1 -Architecture sm_120
 
       - name: Build release
+        env:
+          PICKAXE_RELEASE_DONATION_FLOOR: "1"
         run: cargo build --locked --release
 
       - name: Verify interactive TUI binary
@@ -521,6 +523,8 @@ jobs:
 
       - name: Build desktop GUI executable
         shell: bash
+        env:
+          PICKAXE_RELEASE_DONATION_FLOOR: "1"
         run: |
           set -euo pipefail
           if [[ "${RUNNER_OS}" == "Windows" ]]; then bin=target/release/pickaxe_miner.exe; gui=target/release/pickaxe_gui.exe; saved=target/release/pickaxe_cli.exe; else bin=target/release/pickaxe_miner; gui=target/release/pickaxe_gui; saved=target/release/pickaxe_cli; fi
@@ -805,6 +809,8 @@ jobs:
 
       - name: Build release binaries for older Linux
         shell: bash
+        env:
+          PICKAXE_RELEASE_DONATION_FLOOR: "1"
         run: |
           set -euo pipefail
           cargo build --locked --release

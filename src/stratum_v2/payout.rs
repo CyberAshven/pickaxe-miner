@@ -400,10 +400,13 @@ mod tests {
         };
         let donation = |bps| Slot::new(bps, &scripts[1]).unwrap();
         let operator_slot = |bps| Slot::new(bps, &scripts[2]).unwrap();
-        // The default donation, no fee: 1% to the donation.
+        // The default donation, no fee: its reward share to the donation.
         let terms = leaf_terms(&scripts, BchPayout::default()).unwrap();
         assert_eq!(terms.payout, &scripts[0][..]);
-        assert_eq!(terms.split, Split::new(donation(100), Slot::EMPTY));
+        assert_eq!(
+            terms.split,
+            Split::new(donation(BchDonation::default().reward_bps()), Slot::EMPTY)
+        );
         assert_eq!(terms.plain_payout, &scripts[0][..]);
         // A 2% fee: all of it in coinbase mode, two thirds in both, none in
         // work mode; a miner at 0% donation has the fee slot alone.

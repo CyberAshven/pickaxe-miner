@@ -177,8 +177,8 @@ impl NodeRpc for Rpc {
                     assert!(payouts[0].script_pubkey.as_bytes() == donor);
                 } else {
                     assert_eq!(payouts.len(), 2);
-                    assert_eq!(payouts[0].value.to_sat(), 309_375_000);
-                    assert_eq!(payouts[1].value.to_sat(), 3_125_000);
+                    assert_eq!(payouts[0].value.to_sat(), 310_416_667);
+                    assert_eq!(payouts[1].value.to_sat(), 2_083_333);
                     assert!(payouts[0].script_pubkey.as_bytes() == expected);
                     assert!(payouts[1].script_pubkey.as_bytes() == donor);
                 }
@@ -1007,13 +1007,16 @@ fn a_device_mines_the_test_token_and_each_state_is_proven_once() {
         let entry = &entries[0];
         assert_eq!(entry["status"], "proven");
         assert_eq!(entry["format"], "AuxProof v2");
-        // The split preimage the claim reveals: 1% of
-        // the win to the donation.
+        // The split preimage the claim reveals: the default's reward share.
         let donation = crate::tx::cashaddr_to_p2pkh_locking(crate::donation::bch::address(
             MiningNetwork::Chipnet,
         ))
         .unwrap();
-        let split = super::merge::split::Split::donation(100, &donation).unwrap();
+        let split = super::merge::split::Split::donation(
+            crate::donation::bch::BchDonation::default().reward_bps(),
+            &donation,
+        )
+        .unwrap();
         assert_eq!(entry["split"], hex::encode(split.preimage()));
         assert_eq!(entry["state"], hex::encode(first_state));
         let found = entry["found_at"].as_u64().unwrap();
@@ -1044,7 +1047,7 @@ fn a_device_mines_the_test_token_and_each_state_is_proven_once() {
 // What: a public pool that merge-mines the test token gives each miner a
 // root of their own: a miner finds a block whose output 0 is a non-empty
 // root; their share wins the token, which the claim worker proves and
-// journals with the split preimage of the default donation's 1% and the
+// journals with the split preimage of the default donation's reward share and the
 // operator's 2% coinbase-mode fee. (A job at 0% donation, whose leaves
 // carry the fee slot alone, is in the channel tests.)
 // Look here if: a public pool's miners stop winning tokens, or their split
@@ -1116,7 +1119,11 @@ fn a_public_pools_miners_mine_their_own_roots() {
         crate::tx::cashaddr_to_p2pkh_locking(crate::donation::bch::address(MiningNetwork::Chipnet))
             .unwrap();
     let split = Split::new(
-        Slot::new(100, &donor).unwrap(),
+        Slot::new(
+            crate::donation::bch::BchDonation::default().reward_bps(),
+            &donor,
+        )
+        .unwrap(),
         Slot::new(200, &operator_script).unwrap(),
     );
     assert_eq!(entry["split"], hex::encode(split.preimage()));
@@ -1198,9 +1205,9 @@ fn a_public_pool_pays_each_miner_their_own_address_after_the_donation_and_fee() 
             .map(|output| (output.value.to_sat(), output.script_pubkey.to_bytes()))
             .collect();
         let total: u64 = outputs.iter().map(|(value, _)| value).sum();
-        // The donation comes off first (1% of the reward at 1.5%), then the
-        // operator's 2% of what is left; the miner keeps the rest.
-        let given = total / 100;
+        // The donation's reward share comes off first, then the operator's
+        // 2% of what is left; the miner keeps the rest.
+        let given = crate::donation::bch::BchDonation::default().reward_units(total);
         let taken = (total - given) * 200 / 10_000;
         assert_eq!(
             outputs,
@@ -2719,7 +2726,7 @@ fn public_pool_miners_can_see_their_leaves() {
 // does not read). #### one donation, the higher rate: a Pickaxe pool no
 // longer lowers its rate for that text: with the adapter's own donation at
 // 0% (no donation channel, nothing to credit), the device's block pays the
-// miner, the donation at the pool's 1.5% and the operator's fee.
+// miner, the donation at the pool's 1% and the operator's fee.
 // Look here if: a typed 0 lowers a Pickaxe pool's donation, or the
 // adapter's login options change.
 #[test]
@@ -3137,8 +3144,8 @@ fn a_device_whose_pools_all_fail_still_shows_the_reason() {
 
 // What: a scripted Job Declaration client on loopback opens a JD session and
 // a mining session on the pool's one SV2 port and key, allocates a token,
-// sets a custom job paying [miner 304,734,375, fee 3,078,125, donation
-// 4,687,500] and mines it: the share is accepted, the block is listed as
+// sets a custom job paying [miner 306,281,250, fee 3,093,750, donation
+// 3,125,000] and mines it: the share is accepted, the block is listed as
 // submitted by the miner's node (the pool's node gets nothing), and the JD
 // session is no device on the workers page.
 // Look here if: serve_declarator, the SetCustomMiningJob arm or custom
@@ -3211,7 +3218,7 @@ fn a_scripted_jd_client_sets_a_custom_job_and_mines_it() {
             .map(|(_, script)| script)
             .collect();
     let outputs = super::jd::codec::serialize_outputs(
-        &[304_734_375, 3_078_125, 4_687_500]
+        &[306_281_250, 3_093_750, 3_125_000]
             .into_iter()
             .zip(scripts.clone())
             .collect::<Vec<_>>(),
@@ -3389,8 +3396,8 @@ fn jd_is_refused_when_the_pool_does_not_accept_it() {
 // What: a Pickaxe Job Declaration client (a local server on the miner's node
 // and an uplink) mines at a Pickaxe pool that accepts Coinbase-only Job
 // Declaration, on loopback: an SV2 device mines the local server's job,
-// whose coinbase pays [miner 304,734,375, fee 3,078,125, donation
-// 4,687,500]; the share reaches the pool on the declared custom job and is
+// whose coinbase pays [miner 306,281,250, fee 3,093,750, donation
+// 3,125,000]; the share reaches the pool on the declared custom job and is
 // accepted there; the block goes to the miner's node only, and the pool
 // lists it as submitted by the miner's node.
 // Look here if: the uplink, the nested layout or the plan-gated publishing
@@ -3437,12 +3444,12 @@ fn coinbase_only_pickaxe_jdc_mines_at_a_pickaxe_jds_on_loopback() {
     assert_eq!(
         outputs,
         vec![
-            (304_734_375, p2pkh([0x12; 20])),
+            (306_281_250, p2pkh([0x12; 20])),
             (
-                3_078_125,
+                3_093_750,
                 crate::tx::cashaddr_to_coinbase_locking(&address(0x34)).unwrap()
             ),
-            (4_687_500, donation),
+            (3_125_000, donation),
         ]
     );
     pool.wait(|stats| {
@@ -3474,10 +3481,10 @@ fn coinbase_only_pickaxe_jdc_mines_at_a_pickaxe_jds_on_loopback() {
 
 // The miner's donation at a Pickaxe pool
 // What: a Job Declaration client whose own donation setting is 0% names it
-// (`,pickaxe-donation=0.00`) to a Pickaxe pool whose own setting is 1.5%.
-// The higher rate, the pool's 1.5%,
+// (`,pickaxe-donation=0.00`) to a Pickaxe pool whose own setting is 1%.
+// The higher rate, the pool's 1%,
 // applies: the block pays the miner, the pool's 1% fee (of what the
-// donation leaves) and the donation 1.5%, all in the coinbase.
+// donation leaves) and the donation 1%, all in the coinbase.
 // Look here if: `JdTarget::login` or the pool's login options change.
 #[test]
 fn a_jd_client_names_its_own_donation_to_a_pickaxe_pool() {
@@ -3517,13 +3524,13 @@ fn a_jd_client_names_its_own_donation_to_a_pickaxe_pool() {
     assert_eq!(
         outputs,
         vec![
-            (304_734_375, miner),
+            (306_281_250, miner),
             (
-                3_078_125,
+                3_093_750,
                 crate::tx::cashaddr_to_coinbase_locking(&address(0x34)).unwrap()
             ),
             (
-                4_687_500,
+                3_125_000,
                 crate::tx::cashaddr_to_p2pkh_locking(crate::donation::bch::address(
                     MiningNetwork::Chipnet
                 ))
@@ -3663,6 +3670,54 @@ fn full_template_declares_provides_a_missing_transaction_and_both_nodes_get_the_
     device.sender.close();
 }
 
+// What: a Pickaxe Job Declaration client (Full-Template, with BCH large
+// templates) declares a template of 40,000 transactions at a Pickaxe pool
+// whose node has none of them in its own template: the pool asks for all
+// 40,000 in one request, its node checks the whole block once, and the
+// client sets its custom job on the declared token. No declaration is
+// refused. Before, the pool asked 2,048 at a time and refused the 17th
+// request (missing-txs), since 32,768 missing transactions were its most.
+// Look here if: the missing transactions or the declared transaction
+// memory change on either side.
+#[test]
+fn a_declaration_missing_40000_transactions_is_accepted_over_loopback() {
+    use super::template_tests::transaction;
+    let mut txs: Vec<Value> = (1..=40_000).map(transaction).collect();
+    txs.sort_by_key(|tx| tx["txid"].as_str().unwrap().to_owned());
+    let pool_node = pool_node();
+    // The pool's node takes them in a block, but its template has none.
+    pool_node.lock().unwrap().spendable = txs.clone();
+    let pool = Running::jd_pool_full(
+        pool_node.clone(),
+        super::payout::PublicPool {
+            fee: Some(crate::donation::bch::PoolFee {
+                rate: "1".parse().unwrap(),
+                mode: crate::donation::bch::FeeMode::Work,
+            }),
+            address: address(0x34),
+        },
+    );
+    let miner_node = super::server_tests::pool_node();
+    miner_node.lock().unwrap().transactions = txs;
+    let _client = Running::jd_client(miner_node, &pool, super::jd::JdMode::FullTemplate);
+    pool.wait(|stats| {
+        stats
+            .jd_server
+            .as_ref()
+            .is_some_and(|jd| jd.custom_jobs >= 1 || jd.refused >= 1)
+    });
+    let jd = pool.stats.lock().unwrap().jd_server.clone().unwrap();
+    assert_eq!(
+        (jd.refused, jd.last_refusal),
+        (0, None),
+        "after {} requests for missing transactions",
+        jd.missing_rounds
+    );
+    assert!(jd.declared >= 1 && jd.custom_jobs >= 1);
+    assert_eq!((jd.missing_rounds, jd.validations), (1, 1));
+    assert_eq!(pool_node.lock().unwrap().validations, 1);
+}
+
 // What: a Job Declaration client merge-mines the Chipnet test token at a
 // Pickaxe pool with Full-Template: the pool checks the leaves in the
 // declaration's excess_data and accepts the custom job with the commitment
@@ -3754,7 +3809,7 @@ fn merge_mined_tokens_ride_job_declaration_to_a_pickaxe_pool() {
         };
         assert_eq!(
             payouts.iter().map(|(value, _)| *value).collect::<Vec<_>>(),
-            [304_734_375, 3_078_125, 4_687_500]
+            [306_281_250, 3_093_750, 3_125_000]
         );
         pool.wait(|stats| {
             stats.shares_accepted >= 1 && stats.jd_server.as_ref().is_some_and(|jd| jd.blocks >= 1)
