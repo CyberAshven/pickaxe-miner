@@ -107,9 +107,12 @@ identity, a token or an address.
   sequence. `wtxid_list` holds the transaction ids (BCH has no witnesses) in
   canonical order. `excess_data` is empty, or, when output 0 is a merge-mining
   root, the disclosure of its token leaves (below).
-- A Full-Template session's frames may take 16 MiB each way: a declaration
-  lists up to 65,535 transaction ids, and missing transactions come back in
-  one frame. A Coinbase-only session keeps a device's 1 MiB.
+- A Full-Template session's frames may take 16 MiB each way. Without BCH
+  large templates a declaration lists up to 65,535 transaction ids (SV2
+  counts them in 16 bits), and a reply carries every missing transaction
+  asked for in one frame. With them ([Extensions](#extensions)) only the
+  block size limit bounds a declaration. A Coinbase-only session keeps a
+  device's 1 MiB.
 
 ### What the pool checks on `DeclareMiningJob`
 
@@ -124,15 +127,33 @@ identity, a token or an address.
 | any other height | `invalid-coinbase-tx` |
 | the outputs break the payout rule below | `invalid-coinbase-tx` |
 | a merge-mining root without its leaves in `excess_data`, or leaves that do not make the root, name an unknown token or one without split support, or do not pay the miner, the donation and the pool's fee (see [Merge-mined tokens](#merge-mined-tokens-under-job-declaration)) | `invalid-coinbase-tx` |
-| the transaction ids are not in canonical (CTOR) order, or more than 65,535 | `invalid-job` |
+| the transaction ids are not in canonical (CTOR) order, or more than a block of the pool's size limit holds (`size_limit / 65`) | `invalid-job` |
 | `version` differs from the pool's outside the version-rolling bits | `invalid-job` |
-| a provided transaction is malformed, a coinbase, or not the one asked for | `invalid-job` |
-| transactions still missing after 16 rounds, or 30 seconds | `missing-txs` |
+| a reply without the transactions asked for (with 0x4C54, without at least the first of them), or a provided transaction that is malformed, a coinbase, or not the one asked for | `invalid-job` |
+| a request for missing transactions unanswered for 30 seconds | `missing-txs` |
+| the pool already holds as many declared transactions as it allows (below) | `internal-error` |
 | the block would exceed the pool's block size | `invalid-job` |
 
 Missing transactions are looked up in the pool's current template, its two
-previous ones and the latest 128 MiB of transactions clients provided; at
-most 2,048 are asked for per round. Details never name an address.
+previous ones and the transactions clients provided lately, then asked for
+until every one has arrived. No count of rounds bounds a declaration: every
+reply carries at least one transaction, and each restarts the 30-second
+wait.
+
+- Without BCH large templates the pool asks for 2,048 at a time, since one
+  frame must carry the whole reply. With them it asks for up to 65,535 at a
+  time ([Extensions](#extensions)).
+- A declaration lists at most `size_limit / 65` transactions. 65 bytes is
+  BCH's smallest transaction since Upgrade 9, and `size_limit` is the
+  current template's block size limit, which follows ABLA. The transactions
+  found may not pass that size limit.
+- Declared transaction memory follows the block size limit too. Across all
+  connections, pending declarations may hold two blocks at the current
+  template's size limit, and at least 64 MiB: their ids (32 bytes each) and
+  the transactions revealed for them. The transactions clients provided are
+  kept within the same bound.
+
+Details never name an address.
 
 ### The node check
 
@@ -404,13 +425,15 @@ The pool (`--accept-job-declaration`):
   0x5052 gets `PayoutOutputsStale`.
 - `DeclareMiningJob.Transactions` pages join the `DeclareMiningJob` with the
   same request id: the declared list is the pages in order, then its own. A
-  paged declaration may list as many of BCH's smallest (65-byte) transactions
-  as a block of the pool's size holds, at most 2,097,152. Its missing
-  transactions are asked for with `ProvideMissingTransactions.Positions` (U32
-  positions in the whole list, up to 65,535 a round); one of up to 65,535
-  keeps the core request. With 0x4C54 a reply that carries only the first of
-  the transactions asked for is taken and the rest asked for again (16 rounds
-  at most, as before).
+  declaration may list as many of BCH's smallest (65-byte) transactions as a
+  block of the pool's size limit holds (`size_limit / 65`, which follows
+  ABLA). Pages past that are dropped and the declaration is refused.
+- Its missing transactions are asked for up to 65,535 at a time: with the
+  core request while every position fits a U16, past that with
+  `ProvideMissingTransactions.Positions` (U32 positions in the whole list,
+  pages first). A reply that carries only the first of the transactions
+  asked for is taken and the rest asked for again, for as long as each reply
+  carries one. There is one request at a time per declaration.
 
 The client (`--job-declaration`):
 
