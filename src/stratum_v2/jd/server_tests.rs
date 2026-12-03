@@ -1446,8 +1446,217 @@ fn large_templates_are_paged_and_asked_for_by_u32_position() {
         }
         _ => panic!("the declared job"),
     }
-    assert_eq!(paged_limit(Some(65 * 100_000)), 100_000);
-    assert_eq!(paged_limit(Some(1_000)), SEQ_MAX);
-    assert_eq!(paged_limit(None), MAX_PAGED_TXS);
-    assert_eq!(paged_limit(Some(u64::MAX)), MAX_PAGED_TXS);
+    // Both bounds follow the block size limit, with no fixed cap above it.
+    assert_eq!(declared_limit(32_000_000), 492_307);
+    assert_eq!(declared_limit(65 * 10_000_000), 10_000_000);
+    assert_eq!(declared_bytes_limit(32_000_000), DECLARED_BYTES_FLOOR);
+    assert_eq!(declared_bytes_limit(256_000_000), 512_000_000);
+}
+
+/// A template like the pool's with none of the client's transactions, and
+/// a block size limit of `size_limit` bytes.
+fn empty_template(size_limit: u64) -> Arc<BchTemplate> {
+    let mut raw = rpc_template();
+    raw["sizelimit"] = serde_json::json!(size_limit);
+    Arc::new(BchTemplate::from_rpc(&raw).unwrap())
+}
+
+/// The positions a ProvideMissingTransactions asks for, or `None` for any
+/// other answer.
+fn asked(responses: &mut JdResponses) -> Option<Vec<u16>> {
+    let frame = responses.frames.last_mut()?;
+    if frame.header().ext_type() != 0
+        || frame.header().msg_type() != MESSAGE_TYPE_PROVIDE_MISSING_TRANSACTIONS
+    {
+        return None;
+    }
+    let ask: ProvideMissingTransactions = binary_sv2::from_bytes(frame.payload()).unwrap();
+    Some(ask.unknown_tx_position_list.iter().copied().collect())
+}
+
+// What: a declaration of 40,000 transactions the pool's node has none of is
+// asked for until every one has arrived, with no count of rounds: without
+// BCH large templates 2,048 at a time (20 requests), with them all 40,000 at
+// once, the client answering 15,000 at a time (3 requests). Each reply
+// restarts the 30-second wait, so 20 requests 2 s apart do not expire. With
+// large templates a reply with no transaction is refused, so every round
+// makes progress. A list past `size_limit / 65` ids is refused before
+// anything is asked. Before, the 17th request was refused with missing-txs.
+// Look here if: `advance`, `provide`, `expire` or `declared_limit` change.
+#[test]
+fn every_missing_transaction_is_asked_for_until_the_declaration_is_complete() {
+    const COUNT: u32 = 40_000;
+    let txids = ids(1..=COUNT);
+    let by_id: HashMap<Hash, Vec<u8>> = (1..=COUNT).map(tx).collect();
+    let pool = empty_template(64_000_000);
+    let current = Context {
+        current: Some(&pool),
+        recent: &[],
+    };
+    for (large, answer, requests) in [(false, MISSING_PER_ROUND, 20), (true, 15_000, 3)] {
+        let declarator = declarator_accepting(AcceptJd::FullTemplate);
+        let mut at = Instant::now();
+        let (mut session, token, scripts) = full_session(&declarator, at);
+        if large {
+            session
+                .receive(
+                    &mut negotiate(vec![LARGE_TEMPLATES]),
+                    &declarator,
+                    &current,
+                    at,
+                )
+                .unwrap();
+        }
+        let parts = coinbase_parts(pool.height, &scripts);
+        let mut reply = session
+            .receive(
+                &mut declare_frame(5, &token, pool.version, &parts, &txids),
+                &declarator,
+                &current,
+                at,
+            )
+            .unwrap();
+        let mut asked_for = Vec::new();
+        while let Some(positions) = asked(&mut reply) {
+            asked_for.push(positions.len());
+            at += Duration::from_secs(2);
+            assert!(session.expire(at).unwrap().frames.is_empty());
+            let txs: Vec<Vec<u8>> = positions
+                .iter()
+                .take(answer)
+                .map(|position| by_id[&txids[usize::from(*position)]].clone())
+                .collect();
+            reply = session
+                .receive(&mut provide_frame(5, &txs), &declarator, &current, at)
+                .unwrap();
+        }
+        assert_eq!(asked_for.len(), requests, "large templates: {large}");
+        if large {
+            assert_eq!(asked_for, [40_000, 25_000, 10_000]);
+        } else {
+            assert!(asked_for.iter().all(|count| *count <= MISSING_PER_ROUND));
+        }
+        let declared = declared_token(&mut reply);
+        match declarator.redeem(&declared, &payout(), at) {
+            Ok(Custom::Declared(job)) => {
+                assert_eq!(job.template.transaction_ids(), txids.as_slice());
+            }
+            _ => panic!("the declared job"),
+        }
+        if large {
+            let (token, _) = new_token(&mut session, &declarator, at);
+            let mut reply = session
+                .receive(
+                    &mut declare_frame(6, &token, pool.version, &parts, &ids([COUNT + 1])),
+                    &declarator,
+                    &current,
+                    at,
+                )
+                .unwrap();
+            assert_eq!(asked(&mut reply).map(|positions| positions.len()), Some(1));
+            let mut reply = session
+                .receive(&mut provide_frame(6, &[]), &declarator, &current, at)
+                .unwrap();
+            assert_eq!(error(&mut reply).0, "invalid-job");
+        }
+    }
+    // A block of 65,000 bytes holds at most 1,000 transactions.
+    let small = empty_template(65 * 1_000);
+    let declarator = declarator_accepting(AcceptJd::FullTemplate);
+    let now = Instant::now();
+    let (mut session, token, scripts) = full_session(&declarator, now);
+    let mut reply = session
+        .receive(
+            &mut declare_frame(
+                7,
+                &token,
+                small.version,
+                &coinbase_parts(small.height, &scripts),
+                &txids[..1_001],
+            ),
+            &declarator,
+            &Context {
+                current: Some(&small),
+                recent: &[],
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        error(&mut reply),
+        (
+            "invalid-job".into(),
+            "more transactions than a block of this pool's size can hold".into()
+        )
+    );
+}
+
+// What: the declared transaction memory is one count for every connection.
+// A pending declaration holds its ids (32 bytes each) and the transactions
+// revealed for it; one that would take the count past two blocks at the
+// published template's size limit (at least 64 MiB) is refused
+// internal-error. The count falls back when a declaration is accepted,
+// expires or its session closes.
+// Look here if: `Held` or `declared_bytes_limit` change.
+#[test]
+fn declared_transaction_memory_is_shared_and_given_back() {
+    let declarator = declarator_accepting(AcceptJd::FullTemplate);
+    let held = || declarator.held.load(Ordering::Relaxed);
+    let now = Instant::now();
+    let pool = empty_template(64_000_000);
+    let current = Context {
+        current: Some(&pool),
+        recent: &[],
+    };
+    let (mut first, token, scripts) = full_session(&declarator, now);
+    let parts = coinbase_parts(pool.height, &scripts);
+    // Three transactions the pool has not seen, from `nonce` on.
+    let declare = |session: &mut DeclaratorSession, id, token: &[u8], nonce| {
+        let txids = ids(nonce..nonce + 3);
+        session
+            .receive(
+                &mut declare_frame(id, token, pool.version, &parts, &txids),
+                &declarator,
+                &current,
+                now,
+            )
+            .unwrap()
+    };
+    assert!(asked(&mut declare(&mut first, 1, &token, 1)).is_some());
+    assert_eq!(held(), 3 * 32);
+    // Other declarations fill the rest: one more is refused.
+    let others = declared_bytes_limit(pool.size_limit) - held();
+    assert_eq!(others + held(), 128_000_000);
+    declarator.held.fetch_add(others, Ordering::Relaxed);
+    let (mut second, token, _) = full_session(&declarator, now);
+    assert_eq!(
+        error(&mut declare(&mut second, 2, &token, 4)),
+        (
+            "internal-error".into(),
+            "the pool holds as many declared transactions as it allows".into()
+        )
+    );
+    declarator.held.fetch_sub(others, Ordering::Relaxed);
+    assert_eq!(held(), 3 * 32);
+    let txids = ids(1..4);
+    let txs: Vec<Vec<u8>> = txids
+        .iter()
+        .map(|txid| (1..4).map(tx).find(|(id, _)| id == txid).unwrap().1)
+        .collect();
+    let mut reply = first
+        .receive(&mut provide_frame(1, &txs), &declarator, &current, now)
+        .unwrap();
+    declared_token(&mut reply);
+    assert_eq!(held(), 0, "accepted");
+    let (token, _) = new_token(&mut second, &declarator, now);
+    declare(&mut second, 3, &token, 7);
+    assert_eq!(held(), 3 * 32);
+    let mut expired = second.expire(now + PENDING_EXPIRY).unwrap();
+    assert_eq!(error(&mut expired).0, "missing-txs");
+    assert_eq!(held(), 0, "expired");
+    let (token, _) = new_token(&mut first, &declarator, now);
+    declare(&mut first, 4, &token, 10);
+    assert_eq!(held(), 3 * 32);
+    drop(first);
+    assert_eq!(held(), 0, "its session closed");
 }

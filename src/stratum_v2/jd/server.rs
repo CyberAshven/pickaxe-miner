@@ -10,9 +10,9 @@ use super::{
     declared::{ctor_ordered, CoinbaseShape, DeclaredJob, Solution},
     policy::PayoutRule,
     token::{PoolRates, Redeemed, TokenBook},
-    AcceptJd, Refusal, ALLOCATIONS_PER_MINUTE, DECLARATIONS_PER_MINUTE, DECLARED_KEPT,
-    FULL_CHECK_EVERY, MAX_DECLARED_TXS, MAX_MISSING_ROUNDS, MAX_PAGED_TXS, MISSING_PER_ROUND,
-    PENDING_EXPIRY, PROVIDED_BYTES, VALIDATIONS_IN_FLIGHT, VALIDATION_WAIT,
+    AcceptJd, Refusal, ALLOCATIONS_PER_MINUTE, DECLARATIONS_PER_MINUTE, DECLARED_BLOCKS,
+    DECLARED_BYTES_FLOOR, DECLARED_KEPT, FULL_CHECK_EVERY, MAX_DECLARED_TXS, MIN_TX_SIZE,
+    MISSING_PER_ROUND, PENDING_EXPIRY, VALIDATIONS_IN_FLIGHT, VALIDATION_WAIT,
 };
 use crate::{
     config::MiningNetwork,
@@ -173,7 +173,8 @@ fn node_refusal(reason: &str) -> Refusal {
     Refusal::new(code, reason)
 }
 
-/// The transactions clients provided, newest kept, up to 128 MiB.
+/// The transactions clients provided, newest kept, up to the declared
+/// transaction memory (`declared_bytes_limit`).
 #[derive(Default)]
 pub struct ProvidedTxs {
     by_id: HashMap<Hash, Arc<[u8]>>,
@@ -182,14 +183,15 @@ pub struct ProvidedTxs {
 }
 
 impl ProvidedTxs {
-    pub fn insert(&mut self, txid: Hash, tx: Arc<[u8]>) {
+    /// Keeps `tx`, dropping the oldest past `limit` bytes.
+    pub fn insert(&mut self, txid: Hash, tx: Arc<[u8]>, limit: usize) {
         if self.by_id.contains_key(&txid) {
             return;
         }
         self.bytes += tx.len();
         self.order.push_back(txid);
         self.by_id.insert(txid, tx);
-        while self.bytes > PROVIDED_BYTES {
+        while self.bytes > limit {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
@@ -201,6 +203,63 @@ impl ProvidedTxs {
 
     pub fn get(&self, txid: &Hash) -> Option<Arc<[u8]>> {
         self.by_id.get(txid).cloned()
+    }
+}
+
+// Declared transaction memory
+// What: the bytes pending declarations hold across all connections (their
+// transaction ids and the transactions clients revealed for them) are one
+// shared count. Each pending declaration holds its share in a `Held`, which
+// gives it back when the declaration is dropped: accepted, refused, expired,
+// or with its session. A declaration that would take the count past
+// `declared_bytes_limit` is refused.
+// Why: a declaration may now ask for any number of missing transactions,
+// so the bound on what they cost the pool follows the block size limit
+// (two blocks, at least 64 MiB) instead of a fixed count of rounds.
+// Look here if: declarations are refused for the pool's memory, or the count
+// does not fall back to zero once a client is gone.
+/// One pending declaration's share of the declared transaction memory.
+struct Held {
+    all: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Held {
+    fn new(all: &Arc<AtomicUsize>) -> Self {
+        Self {
+            all: all.clone(),
+            bytes: 0,
+        }
+    }
+
+    /// Takes `bytes` more, unless every connection's would then pass
+    /// `limit`.
+    fn take(&mut self, bytes: usize, limit: usize) -> Result<(), Refusal> {
+        let mut held = self.all.load(Ordering::Relaxed);
+        loop {
+            let total = held.checked_add(bytes).filter(|total| *total <= limit);
+            let Some(total) = total else {
+                return Err(Refusal::new(
+                    "internal-error",
+                    "the pool holds as many declared transactions as it allows",
+                ));
+            };
+            match self
+                .all
+                .compare_exchange_weak(held, total, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(now) => held = now,
+            }
+        }
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.all.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -245,6 +304,8 @@ pub struct Declarator {
     pub donation: Arc<RwLock<BchDonation>>,
     pub book: Mutex<TokenBook>,
     pub provided: Mutex<ProvidedTxs>,
+    /// Bytes pending declarations hold across connections (`Held`).
+    held: Arc<AtomicUsize>,
     validator: Option<Arc<dyn Validator>>,
     slots: Slots,
     next_owner: AtomicU64,
@@ -275,6 +336,7 @@ impl Declarator {
             donation,
             book: Mutex::new(TokenBook::default()),
             provided: Mutex::new(ProvidedTxs::default()),
+            held: Arc::new(AtomicUsize::new(0)),
             validator: None,
             slots: Slots::default(),
             next_owner: AtomicU64::new(0),
@@ -369,8 +431,8 @@ pub struct Pushed {
 
 /// A declaration waiting for its missing transactions.
 struct Pending {
+    /// When the latest request for them was sent.
     started: Instant,
-    rounds: u8,
     payout: String,
     rates: PoolRates,
     version: u32,
@@ -378,14 +440,19 @@ struct Pending {
     context: Arc<BchTemplate>,
     txids: Vec<Hash>,
     found: Vec<Option<Arc<[u8]>>>,
-    /// The positions asked for in the latest round, in order.
+    /// Bytes of the transactions found so far, at most the template's size
+    /// limit.
+    bytes: u64,
+    /// This declaration's share of the declared transaction memory.
+    held: Held,
+    /// The positions asked for in the latest request, in order.
     asked: Vec<u32>,
     provided: bool,
 }
 
 /// DeclareMiningJob.Transactions pages (0x4C54) of the declaration being
-/// paged: its request id and the ids so far, or `None` once they passed the
-/// pool's limit.
+/// paged: its request id and the ids so far, or `None` once they passed
+/// `declared_limit`.
 struct Paging {
     request: u32,
     txids: Option<Vec<Hash>>,
@@ -600,11 +667,11 @@ impl DeclaratorSession {
                 let id = reply.request_id;
                 // A reply after its declaration expired finds nothing.
                 if let Some(pending) = self.pending.remove(&id) {
-                    if let Err(refusal) =
-                        self.provide(pending, &reply, declarator, now)
-                            .and_then(|pending| {
-                                self.advance(id, pending, declarator, now, &mut responses)
-                            })
+                    if let Err(refusal) = self
+                        .provide(pending, &reply, declarator, context, now)
+                        .and_then(|pending| {
+                            self.advance(id, pending, declarator, now, &mut responses)
+                        })
                     {
                         refuse(id, refusal, &mut responses)?;
                     }
@@ -815,14 +882,17 @@ impl DeclaratorSession {
 
     // What: a DeclareMiningJob.Transactions page (0x4C54) joins the
     // declaration with its request id; a page for another id starts over.
-    // Ids past the pool's limit (`paged_limit`) are dropped and that
-    // declaration is refused.
+    // Ids past what a block of the published template's size limit can hold
+    // (`declared_limit`) are dropped and that declaration is refused; with
+    // no template yet, every id is.
     // Why: Knuth sends full pages right before the DeclareMiningJob they
     // belong to; a client must not make the pool hold more ids than a block
-    // could carry.
+    // could carry, and that bound follows ABLA.
     // Look here if: a paged declaration is refused for its size.
     fn page(&mut self, page: DeclareMiningJobTransactions, context: &Context<'_>) {
-        let limit = paged_limit(context.current.map(|template| template.size_limit));
+        let limit = context
+            .current
+            .map_or(0, |template| declared_limit(template.size_limit));
         let paging = match self.paging.take() {
             Some(paging) if paging.request == page.request_id => paging,
             _ => Paging {
@@ -842,8 +912,8 @@ impl DeclaratorSession {
         });
     }
 
-    /// Refuses declarations whose missing transactions did not arrive
-    /// within 30 seconds (`missing-txs`).
+    /// Refuses declarations whose latest request for missing transactions
+    /// went unanswered for 30 seconds (`missing-txs`).
     pub fn expire(&mut self, now: Instant) -> Result<JdResponses, String> {
         let mut responses = JdResponses::default();
         let expired: Vec<u32> = self
@@ -858,7 +928,7 @@ impl DeclaratorSession {
                 id,
                 Refusal::new(
                     "missing-txs",
-                    "the missing transactions did not arrive within 30 seconds",
+                    "the missing transactions asked for did not arrive within 30 seconds",
                 ),
                 &mut responses,
             )?;
@@ -871,10 +941,12 @@ impl DeclaratorSession {
     // connection allocated and not yet declared; the coinbase must parse
     // (one null input, a script of at most 100 bytes beginning with the
     // pool's height, a 1 to 32 byte extranonce, no segwit) and pay the
-    // token's rule; the transaction ids must be in canonical order; the
-    // version may differ from the pool's only in the rolling bits. Missing
-    // transactions are looked up in the pool's latest templates and in what
-    // clients provided, then asked for.
+    // token's rule; the list (pages, then this message's) holds at most
+    // `size_limit / 65` ids and is in canonical order; the version may
+    // differ from the pool's only in the rolling bits. Missing transactions
+    // are looked up in the pool's latest templates and in what clients
+    // provided, then asked for; their ids count towards the declared
+    // transaction memory (`Held`).
     // Why: a declared job is what the pool pays shares on and propagates, so
     // it must be a block the pool would build itself.
     // Look here if: declarations are refused with invalid-coinbase-tx,
@@ -963,7 +1035,7 @@ impl DeclaratorSession {
             }
             None => Vec::new(),
         };
-        if txids.len() + request.wtxid_list.len() > paged_limit(Some(current.size_limit)) {
+        if txids.len() + request.wtxid_list.len() > declared_limit(current.size_limit) {
             return Err(Refusal::new(
                 "invalid-job",
                 "more transactions than a block of this pool's size can hold",
@@ -987,7 +1059,7 @@ impl DeclaratorSession {
                 "the version differs from the pool's outside the rolling bits",
             ));
         }
-        let found = {
+        let found: Vec<Option<Arc<[u8]>>> = {
             let provided = declarator
                 .provided
                 .lock()
@@ -1002,9 +1074,20 @@ impl DeclaratorSession {
                 })
                 .collect()
         };
+        let bytes = found.iter().flatten().map(|tx| tx.len() as u64).sum();
+        if bytes > current.size_limit {
+            return Err(Refusal::new(
+                "invalid-job",
+                "too large for this pool's block size",
+            ));
+        }
+        let mut held = Held::new(&declarator.held);
+        held.take(
+            txids.len() * size_of::<Hash>(),
+            declared_bytes_limit(current.size_limit),
+        )?;
         let pending = Pending {
             started: now,
-            rounds: 0,
             payout,
             rates,
             version: request.version,
@@ -1012,22 +1095,34 @@ impl DeclaratorSession {
             context: current,
             txids,
             found,
+            bytes,
+            held,
             asked: Vec::new(),
             provided: false,
         };
         self.advance(request.request_id, pending, declarator, now, responses)
     }
 
-    /// The transactions a client provided for `pending`: each must be the
-    /// one asked for and a plain transaction. #### 0x4C54: a session with
-    /// BCH large templates may send the first of them only (those that fit
-    /// one frame); the rest are asked for again, and the wait for them
-    /// starts over.
+    // Missing transactions
+    // What: a reply must carry every transaction asked for, each the one at
+    // its position and a plain transaction. 0x4C54: a session with BCH large
+    // templates may send the first of them only (those that fit one frame);
+    // the rest are asked for again. A reply is progress, so the 30-second
+    // wait starts over with the next request. The transactions found may not
+    // pass the template's size limit, and the bytes revealed count towards
+    // the declared transaction memory (`Held`).
+    // Why: no count of rounds bounds a declaration: a block of the size
+    // limit may miss every transaction the pool's node lacks, and the
+    // exchange ends because every reply holds at least one (a BCH
+    // transaction is at most 1,000,000 bytes, below one frame).
+    // Look here if: a declaration with many missing transactions is refused
+    // or never ends.
     fn provide(
         &self,
         mut pending: Pending,
         reply: &ProvideMissingTransactionsSuccess<'_>,
         declarator: &Declarator,
+        context: &Context<'_>,
         now: Instant,
     ) -> Result<Pending, Refusal> {
         let count = reply.transaction_list.len();
@@ -1038,9 +1133,21 @@ impl DeclaratorSession {
                 "the transactions do not match the request",
             ));
         }
-        if prefix {
-            pending.started = now;
+        pending.started = now;
+        let revealed: usize = reply.transaction_list.iter().map(|tx| tx.len()).sum();
+        pending.bytes += revealed as u64;
+        if pending.bytes > pending.context.size_limit {
+            return Err(Refusal::new(
+                "invalid-job",
+                "too large for this pool's block size",
+            ));
         }
+        let limit = declared_bytes_limit(
+            context
+                .current
+                .map_or(pending.context.size_limit, |template| template.size_limit),
+        );
+        pending.held.take(revealed, limit)?;
         let mut provided = declarator
             .provided
             .lock()
@@ -1061,7 +1168,7 @@ impl DeclaratorSession {
                 ));
             }
             let tx: Arc<[u8]> = bytes.into();
-            provided.insert(txid, tx.clone());
+            provided.insert(txid, tx.clone(), limit);
             pending.found[position] = Some(tx);
         }
         pending.provided = true;
@@ -1077,30 +1184,29 @@ impl DeclaratorSession {
         now: Instant,
         responses: &mut JdResponses,
     ) -> Result<(), Refusal> {
-        // A paged declaration is asked by U32 position in the
-        // whole list (ProvideMissingTransactions.Positions), up to 65,535 a
-        // round; the client sends what fits one frame.
-        let paged = pending.txids.len() > SEQ_MAX;
+        // A session with BCH large templates is asked for up to
+        // 65,535 at once and sends what fits one frame; past a U16 position
+        // the request is ProvideMissingTransactions.Positions (U32 positions
+        // in the whole list, pages first). A client without them is asked
+        // for what one frame can carry.
+        let batch = if self.large_templates {
+            SEQ_MAX
+        } else {
+            MISSING_PER_ROUND
+        };
         let missing: Vec<u32> = pending
             .found
             .iter()
             .enumerate()
             .filter(|(_, tx)| tx.is_none())
             .map(|(position, _)| position as u32)
-            .take(if paged { SEQ_MAX } else { MISSING_PER_ROUND })
+            .take(batch)
             .collect();
-        if missing.is_empty() {
+        let Some(last) = missing.last() else {
             return self.finish(id, pending, declarator, now, responses);
-        }
-        if pending.rounds >= MAX_MISSING_ROUNDS {
-            return Err(Refusal::new(
-                "missing-txs",
-                "transactions still missing after 16 rounds",
-            ));
-        }
-        pending.rounds += 1;
+        };
         responses.missing_rounds += 1;
-        let ask = if paged {
+        let ask = if *last > u32::from(u16::MAX) {
             ProvideMissingTransactionsPositions {
                 request_id: id,
                 positions: missing.clone(),
@@ -1230,14 +1336,22 @@ fn terms(declarator: &Declarator) -> Result<(u16, u16), String> {
     Ok((u16::from(donation), fee))
 }
 
-/// The most transactions a paged declaration may list: as many
-/// of BCH's smallest (65-byte) transactions as a block of `size_limit` bytes
-/// holds, at most `MAX_PAGED_TXS`, never fewer than one SEQ0_64K list.
-fn paged_limit(size_limit: Option<u64>) -> usize {
-    let fits = size_limit.map_or(MAX_PAGED_TXS, |limit| {
-        usize::try_from(limit / 65).unwrap_or(usize::MAX)
-    });
-    fits.clamp(SEQ_MAX, MAX_PAGED_TXS)
+/// The most transactions a declaration may list: as many of BCH's smallest
+/// (65-byte) transactions as a block of `size_limit` bytes holds. It
+/// follows the block size limit, as ABLA raises it.
+fn declared_limit(size_limit: u64) -> usize {
+    usize::try_from(size_limit / MIN_TX_SIZE).unwrap_or(usize::MAX)
+}
+
+/// The declared transaction memory the pool allows across connections:
+/// `DECLARED_BLOCKS` blocks at `size_limit`, the published template's, and
+/// at least `DECLARED_BYTES_FLOOR`. It follows the block size limit, as
+/// ABLA raises it.
+fn declared_bytes_limit(size_limit: u64) -> usize {
+    usize::try_from(size_limit)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(DECLARED_BLOCKS)
+        .max(DECLARED_BYTES_FLOOR)
 }
 
 /// DeclareMiningJob.Error for declaration `id`.
