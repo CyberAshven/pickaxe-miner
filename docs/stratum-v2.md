@@ -171,7 +171,8 @@ row per device with its label, status, rate over 5 minutes and over
 share, current share difficulty, protocol and latest issue. Tab switches to the
 overview, the arrow keys, PgUp/PgDn, Home and End move the highlighted row
 (PR #42; the overview scrolls), Enter opens its Device panel, and `a` opens
-Advanced settings. An
+Advanced settings. While the server runs your own P2Pool or mines at a P2Pool
+node, `p` opens P2Pool's own screens (docs/p2pool.md, "P2Pool's screens"). An
 address-only worker still gets its own row and unique work. Both rates come
 from validated shares after a 30-second warm-up; they are statistical
 estimates, so compare the 1-hour rate with the device's own figure. Up to 64

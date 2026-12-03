@@ -403,6 +403,9 @@ pub fn asic_serve_command(
         p2pool_prepare_api: options.p2pool_prepare_api.clone().filter(|_| {
             matches!(server, ServerSetup::JoinP2Pool { .. }) && options.job_declaration.is_some()
         }),
+        // P2Pool's screens: a joined P2Pool node's API follows from its
+        // address (see `p2pool_screens_api`).
+        p2pool_api: None,
         fallback_pool: if (solo && options.asic_token.is_none()) || own_p2pool {
             options.fallback_pools.clone()
         } else {

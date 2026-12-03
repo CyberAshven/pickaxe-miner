@@ -383,6 +383,7 @@ fn serve(
         accept_job_declaration,
         job_declaration,
         p2pool_prepare_api,
+        p2pool_api,
         ..
     } = action
     else {
@@ -604,6 +605,13 @@ fn serve(
             .collect::<Vec<_>>()
             .join(" → "),
     });
+    // The node whose P2Pool screens `p` opens, if any.
+    let p2pool_screens_api = p2pool_screens_api(
+        own_p2pool.is_some(),
+        p2pool_api.as_deref(),
+        p2pool_prepare_api.as_deref(),
+        pools.first(),
+    )?;
     // What the server started with, for its Advanced page.
     let started = started_text(&Started {
         sv2: bound,
@@ -908,6 +916,8 @@ fn serve(
         let mut selection = Selection::default();
         let mut panel: Option<DevicePanel> = None;
         let mut connect: Option<ConnectPage> = None;
+        // P2Pool's screens, which `p` opens over the dashboard.
+        let mut p2pool_screens: Option<crate::p2pool::view::Screens> = None;
         // A view's Connection info, read again when the view asks, as
         // opening the page (`i`) does.
         let connect_page = |interfaces| ConnectPage {
@@ -996,7 +1006,9 @@ fn serve(
                 terminal
                     .terminal
                     .draw(|frame| {
-                        if let Some(page) = connect.as_ref() {
+                        if let Some(open) = p2pool_screens.as_ref() {
+                            open.draw(frame)
+                        } else if let Some(page) = connect.as_ref() {
                             render_connect(frame, page)
                         } else if let Some(view) = panel.as_ref() {
                             super::panel::render(frame, view)
@@ -1015,6 +1027,11 @@ fn serve(
                                 &overview_text,
                                 &devices,
                                 device_offset,
+                                if p2pool_screens_api.is_some() {
+                                    OVERVIEW_FOOTER_P2POOL
+                                } else {
+                                    OVERVIEW_FOOTER
+                                },
                                 &lights,
                             )
                         } else {
@@ -1023,7 +1040,7 @@ fn serve(
                                 &header,
                                 &lines,
                                 &mut selection.table,
-                                &serve_footer(update_said.as_deref()),
+                                &serve_footer(update_said.as_deref(), p2pool_screens_api.is_some()),
                                 &lights,
                             )
                         }
@@ -1032,6 +1049,18 @@ fn serve(
                 if event::poll(Duration::from_millis(500)).map_err(|_| "cannot read terminal")? {
                     if let Event::Key(key) = event::read().map_err(|_| "cannot read terminal")? {
                         if key.kind == KeyEventKind::Press {
+                            // P2Pool's screens take every key; Ctrl+C there
+                            // stops the server as everywhere.
+                            if let Some(open) = p2pool_screens.as_mut() {
+                                match open.handle_key(key) {
+                                    crate::p2pool::view::Step::Stay => {}
+                                    crate::p2pool::view::Step::Back => p2pool_screens = None,
+                                    crate::p2pool::view::Step::Quit => {
+                                        stop.store(true, Ordering::Relaxed)
+                                    }
+                                }
+                                continue;
+                            }
                             // On Connection info, a number copies
                             // that line.
                             if let Some(page) = connect.as_mut() {
@@ -1113,6 +1142,17 @@ fn serve(
                                     }
                                 }
                                 KeyCode::Char('a') | KeyCode::Char('A') => advanced = !advanced,
+                                KeyCode::Char('p') | KeyCode::Char('P') if !advanced => {
+                                    if let Some(api) = p2pool_screens_api.as_deref() {
+                                        p2pool_screens = crate::p2pool::view::Screens::open(
+                                            api,
+                                            config.network,
+                                            Some(config.payout_address.as_str()),
+                                            Some("the dashboard"),
+                                        )
+                                        .ok();
+                                    }
+                                }
                                 KeyCode::Char('i') | KeyCode::Char('I') if !advanced => {
                                     connect =
                                         Some(connect_page(crate::reach::Interfaces::detect()));
@@ -1881,6 +1921,46 @@ fn render_advanced(
 /// Look here if: a light's color disagrees with its text.
 type StatusLight = (&'static str, Light, String);
 
+/// What: the API whose P2Pool screens `p` opens: your own P2Pool node's; a joined
+/// node's as --p2pool-api names it, else the --p2pool-prepare-api node's,
+/// else port 46884 on the pool's host when the login names a share address
+/// (`,p2p=`, as the ASIC setup's Join P2Pool sends). `None` when the server
+/// neither runs nor joins P2Pool, and the dashboards then offer no `p`.
+/// Look here if: `p` opens another node than the one mined at, or none at
+/// a P2Pool node.
+fn p2pool_screens_api(
+    own: bool,
+    api: Option<&str>,
+    prepare: Option<&str>,
+    pool: Option<&super::sv1::Upstream>,
+) -> Result<Option<String>, String> {
+    use crate::p2pool::view;
+    if own {
+        return Ok(Some(view::own_api()));
+    }
+    if let Some(api) = api {
+        return view::api_base(api).map(Some);
+    }
+    let Some(pool) = pool else {
+        return Ok(None);
+    };
+    if let Some(base) = prepare.and_then(|url| {
+        url.trim()
+            .trim_end_matches('/')
+            .strip_suffix("/jd_prepare")
+            .and_then(|base| view::api_base(base).ok())
+    }) {
+        return Ok(Some(base));
+    }
+    let names_share = pool
+        .identity
+        .split_once([',', ' '])
+        .is_some_and(|(_, options)| options.contains("p2p="));
+    Ok(names_share
+        .then(|| view::joined_api(&pool.address))
+        .flatten())
+}
+
 fn status_lights(
     own: Option<&crate::p2pool::own::OwnNode>,
     joining: bool,
@@ -2092,6 +2172,7 @@ fn render_dashboard(
     status: &str,
     devices: &[DeviceSnapshot],
     offset: usize,
+    footer: &str,
     lights: &[StatusLight],
 ) {
     let lights = light_lines(lights, frame.area().width.saturating_sub(2));
@@ -2137,7 +2218,7 @@ fn render_dashboard(
         .block(Block::bordered().title(title)),
         areas[1],
     );
-    frame.render_widget(Paragraph::new("Tab  Workers · ↑/↓ PgUp/PgDn  Devices · a  Advanced settings · q  Stop server\nRate uses validated shares; 30s warm-up, up to 5m window."), areas[2]);
+    frame.render_widget(Paragraph::new(footer), areas[2]);
 }
 
 /// The overview's devices table: its columns, and a device's row.
@@ -2292,19 +2373,36 @@ fn render_workers(
 }
 
 // Enter opens the Device panel for the highlighted row.
-/// The workers page's footer: its keys, then what U last said about
-/// Pickaxe's own update in place of the note under them.
-fn serve_footer(update_said: Option<&str>) -> String {
+/// The workers page's footer: its keys (with `p` while the server runs or
+/// joins P2Pool), then what U last said about Pickaxe's own update in place
+/// of the note under them.
+fn serve_footer(update_said: Option<&str>, p2pool: bool) -> String {
+    let keys = if p2pool {
+        SERVE_FOOTER_P2POOL
+    } else {
+        SERVE_FOOTER
+    };
     match update_said {
         Some(said) => format!(
-            "{}\n{said}",
-            SERVE_FOOTER.lines().next().unwrap_or_default()
+            "{}
+{said}",
+            keys.lines().next().unwrap_or_default()
         ),
-        None => SERVE_FOOTER.to_owned(),
+        None => keys.to_owned(),
     }
 }
 
-const SERVE_FOOTER: &str ="Tab  Overview · ↑/↓ PgUp/PgDn  Select · Enter  Device panel · i  Connection info · a  Advanced settings · q  Stop server\nNow and 1 hour come from validated shares (30s warm-up); Device says, Temp and Fan are the device's own report.";
+const SERVE_FOOTER: &str ="Tab  Overview · ↑/↓ PgUp/PgDn  Select · Enter  Device panel · i  Connection info · a  Advanced settings · q  Stop server
+Now and 1 hour come from validated shares (30s warm-up); Device says, Temp and Fan are the device's own report.";
+// `p` opens P2Pool's screens while the server runs or joins P2Pool.
+const SERVE_FOOTER_P2POOL: &str = "Tab  Overview · ↑/↓  Select · Enter  Device panel · i  Connection info · p  P2Pool · a  Advanced settings · q  Stop server
+Now and 1 hour come from validated shares (30s warm-up); Device says, Temp and Fan are the device's own report.";
+const OVERVIEW_FOOTER: &str =
+    "Tab  Workers · ↑/↓ PgUp/PgDn  Devices · a  Advanced settings · q  Stop server
+Rate uses validated shares; 30s warm-up, up to 5m window.";
+const OVERVIEW_FOOTER_P2POOL: &str =
+    "Tab  Workers · ↑/↓ PgUp/PgDn  Devices · p  P2Pool · a  Advanced settings · q  Stop server
+Rate uses validated shares; 30s warm-up, up to 5m window.";
 const WATCH_FOOTER: &str = "↑/↓ PgUp/PgDn  Select · Enter  Device panel · q  Quit (the server keeps running)\nThe server's saved status; Now and 1 hour come from validated shares. Device actions go straight to the device.";
 
 /// One row of the workers table, from the live server or its saved status.
@@ -3928,12 +4026,78 @@ mod tests {
 
     #[test]
     fn what_u_says_about_an_update_takes_the_workers_notes_line() {
-        assert_eq!(serve_footer(None), SERVE_FOOTER);
-        let said = serve_footer(Some("Downloading Pickaxe v0.0.5…"));
+        assert_eq!(serve_footer(None, false), SERVE_FOOTER);
+        let said = serve_footer(Some("Downloading Pickaxe v0.0.5…"), false);
         let lines: Vec<&str> = said.lines().collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], SERVE_FOOTER.lines().next().unwrap());
         assert_eq!(lines[1], "Downloading Pickaxe v0.0.5…");
+    }
+
+    // What: `p` reads your own P2Pool's API, a joined node's as given, its
+    // preparation node's, or port 46884 on the pool's host when the login
+    // names a share address; at a pool that is not P2Pool there is no `p`,
+    // and the footers say whether there is.
+    // Look here if: p2pool_screens_api or the footers change.
+    #[test]
+    fn p_opens_the_screens_of_the_p2pool_node_this_server_runs_or_joins() {
+        let pool = |identity: &str| super::super::sv1::Upstream {
+            address: "pool.example:3336".into(),
+            authority: [0; 32],
+            identity: identity.into(),
+            remote: true,
+            donation: None,
+            public: false,
+            prefer: None,
+            fixed_version: false,
+            miners: None,
+            serving: None,
+            start_difficulty: None,
+        };
+        let share = pool("bchtest:qpayout,p2p=bchtest:qshare");
+        let plain = pool("bchtest:qpayout");
+        assert_eq!(
+            p2pool_screens_api(true, None, None, Some(&share)).unwrap(),
+            Some("http://127.0.0.1:46860".into())
+        );
+        assert_eq!(
+            p2pool_screens_api(
+                false,
+                Some("http://pool.example:46885/"),
+                None,
+                Some(&plain)
+            )
+            .unwrap(),
+            Some("http://pool.example:46885".into())
+        );
+        assert!(p2pool_screens_api(false, Some("pool.example:46885"), None, Some(&plain)).is_err());
+        assert_eq!(
+            p2pool_screens_api(
+                false,
+                None,
+                Some("https://pool.example/api/jd_prepare"),
+                Some(&share)
+            )
+            .unwrap(),
+            Some("https://pool.example/api".into())
+        );
+        assert_eq!(
+            p2pool_screens_api(false, None, None, Some(&share)).unwrap(),
+            Some("http://pool.example:46884".into())
+        );
+        assert_eq!(
+            p2pool_screens_api(false, None, None, Some(&plain)).unwrap(),
+            None
+        );
+        assert_eq!(p2pool_screens_api(false, None, None, None).unwrap(), None);
+        for footer in [SERVE_FOOTER_P2POOL, OVERVIEW_FOOTER_P2POOL] {
+            assert!(footer.contains("p  P2Pool"), "{footer}");
+        }
+        for footer in [SERVE_FOOTER, OVERVIEW_FOOTER] {
+            assert!(!footer.contains("P2Pool"), "{footer}");
+        }
+        assert_eq!(serve_footer(None, true), SERVE_FOOTER_P2POOL);
+        assert!(serve_footer(Some("Downloading…"), true).starts_with("Tab  Overview · ↑/↓  Select"));
     }
 
     /// A `stratum-v2 serve` command line.
@@ -5483,6 +5647,7 @@ mod tests {
                         "Chipnet · Node Ready · Donation 1.5%",
                         &rows,
                         0,
+                        OVERVIEW_FOOTER,
                         &[],
                     )
                 })
@@ -5511,6 +5676,7 @@ mod tests {
                         "Chipnet · Node Ready",
                         &rows,
                         1,
+                        OVERVIEW_FOOTER,
                         &[],
                     )
                 })
