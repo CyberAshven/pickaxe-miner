@@ -33,10 +33,10 @@ fn out_dir() -> PathBuf {
 }
 
 fn save(name: &str, size: [f32; 2], ui: impl FnMut(&mut egui::Ui)) {
-    // The window's fonts from the first frame, which the builder draws.
+    // The window's fonts and theme from the first frame, which the builder draws.
     let mut harness = egui_kittest::Harness::builder()
         .with_size(size)
-        .with_context_setup(|ctx| ctx.set_fonts(super::fonts()))
+        .with_context_setup(super::setup_context)
         .wgpu()
         .build_ui(ui);
     harness.run_steps(4);
@@ -497,7 +497,7 @@ fn the_updates_panel_shows_each_state() {
         let view = updates_view(state);
         let mut harness = egui_kittest::Harness::builder()
             .with_size([560.0, 560.0])
-            .with_context_setup(|ctx| ctx.set_fonts(super::fonts()))
+            .with_context_setup(super::setup_context)
             .build_ui(|ui| {
                 pickaxe_section(ui, &view, false, None);
             });
@@ -674,7 +674,7 @@ fn the_pool_modes_page_names_every_control() {
     let mut setup = Setup::ready(driver);
     let mut harness = egui_kittest::Harness::builder()
         .with_size(TALL)
-        .with_context_setup(|ctx| ctx.set_fonts(super::fonts()))
+        .with_context_setup(super::setup_context)
         .build_ui(|ui| {
             setup.show(ui);
         });
@@ -696,7 +696,7 @@ fn the_setup_answers_clicks_and_keys() {
     ));
     let mut harness = egui_kittest::Harness::builder()
         .with_size(SIZE)
-        .with_context_setup(|ctx| ctx.set_fonts(super::fonts()))
+        .with_context_setup(super::setup_context)
         .build_ui(|ui| {
             setup.show(ui);
         });
@@ -738,7 +738,7 @@ fn a_profiles_buttons_act_on_their_row() {
     let mut setup = Setup::ready(SetupDriver::preview(preview_gpus(), preview_profiles()));
     let mut harness = egui_kittest::Harness::builder()
         .with_size(SIZE)
-        .with_context_setup(|ctx| ctx.set_fonts(super::fonts()))
+        .with_context_setup(super::setup_context)
         .build_ui(|ui| {
             setup.show(ui);
         });
