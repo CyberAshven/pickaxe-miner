@@ -70,6 +70,12 @@ clap = { version = "4.6.7", features = ["derive"] }
 ctrlc = { version = "3.4", features = ["termination"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache", "underline-color"] }
 crossterm = { version = "0.29", features = ["osc52"] }
+# P2Pool's own screens (src/p2pool/view.rs): the views of P2Pool's terminal
+# UI, the Bitcoin Cash port of upstream's PDM in P2Pool's own repository.
+# Without its `client` feature the crate is those views and the API's types
+# only (ratatui and serde): Pickaxe reads the API itself, and none of P2Pool's
+# share chain code comes with it. Pinned to a reviewed commit of P2Pool's main.
+p2poolv2_tui = { version = "0.0.1-alpha", git = "https://github.com/CyberAshven/BitcoinCash-p2poolv2.git", rev = "b896b251207086b45972172185d8736ae4872527", default-features = false }
 # ELECTRIC: the fee pot's address as a terminal QR code (no image support).
 qrcode = { version = "0.15.0", default-features = false }
 libloading = "0.9"

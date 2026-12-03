@@ -147,9 +147,59 @@ while the network has none.
 
 The node light uses the same check as the setup's node list. The screen also
 shows the installed version and updates, the share chain and peers, where
-devices connect, restarts, and P2Pool's newest log lines. Keys: `u` install
-an update, `a` automatic updates on or off, `r` restart P2Pool, `q` quit.
-`--no-tui` prints each change of either light instead.
+devices connect, restarts, and P2Pool's newest log lines. Keys: `p`
+P2Pool's screens (below), `u` install an update, `a` automatic updates on or
+off, `r` restart P2Pool, `q` quit. `--no-tui` prints each change of either
+light instead.
+
+## P2Pool's screens
+
+`p` opens P2Pool's own screens over Pickaxe's:
+
+- on the `pickaxe p2pool run` screen;
+- on both pages of the ASIC server's dashboard (Workers and Overview) while
+  it runs your own P2Pool (**Run P2Pool**, the Non-custodial Pool, P2Pool v2)
+  or mines at a P2Pool node (**Join P2Pool**);
+- and `pickaxe p2pool view [--api URL]` opens them alone, for any node.
+
+Esc, `p` or `q` comes back to the screen you came from. Ctrl+C keeps its
+meaning there: it stops the server, or quits.
+
+The screens are the pool screens of P2Pool's own terminal UI: the
+`p2poolv2_tui` crate in P2Pool's repository, its Bitcoin Cash port of
+upstream's PDM. Pickaxe uses its views and API types only (the crate without
+its `client` feature: ratatui and serde), pinned to a reviewed commit of
+P2Pool's `main`, and fills them itself:
+
+| Tab | Shows | Read from |
+|---|---|---|
+| Overview | the network, share chain tip, pool, node and network hash rate, the last hour's pool hash rate | `/network`, `/chain_info`, `/hashrate?window=3600` |
+| Shares | the newest shares with their miner, difficulty, age and uncles | `/shares?num=25` and the live feed |
+| Miners | the miners on that node and their workers; Enter, then ↑/↓ and Enter, shows a miner's place in the PPLNS window and its share of the next block | `/miners?page=1`, `/miner?address=` |
+| Blocks | the blocks the pool found | `/found_blocks` |
+| Peers | the share chain peers and live peer events | `/peers` and the live feed |
+
+Keys: ←/→ (or Tab, or 1 to 5) change the tab, `r` reads again now. Your
+payout address's place in the PPLNS window shows first, and Enter on the
+Miners tab starts on your row.
+
+Pickaxe reads the routes every 5 s, and follows `/ws` (subscribed to shares
+and peers), only while the screens are open, with GETs only: it never
+changes the node. A route that fails says why on its own tab (`/peers`, for
+one, needs the node's API login when the node has one), and a node on
+another network than Pickaxe's is named on the Overview.
+
+Which node:
+
+| Pickaxe | API |
+|---|---|
+| runs P2Pool (`p2pool run`, `--own-p2pool`) | `http://127.0.0.1:46860`, the node it runs |
+| joins a P2Pool node | `--p2pool-api URL`; else the `--p2pool-prepare-api` node's; else port 46884 (P2Pool's sample config) on the pool's host when the login names a share address (`,p2p=`) |
+| `p2pool view` | `--api URL`, or `http://127.0.0.1:46860` |
+
+A joined node's API answers from elsewhere only when its operator opens it
+(P2Pool binds it to 127.0.0.1 by default; `public_dashboard = true` lets
+anyone read the share chain routes).
 
 ## Mining at it from the ASIC setup
 
@@ -289,9 +339,15 @@ pickaxe stratum-v2 serve --config pool.json --network chipnet \
 | `pickaxe p2pool status` | the installed and newest versions, the settings and the peer counts |
 | `pickaxe p2pool peers [--check]` | the seeds, your peers and the known ones with their last check; `--check` checks them now |
 | `pickaxe p2pool set ...` | `--auto-update on/off`, `--share-chain main/mini`, `--peer ADDRESS`, `--no-peers` |
+| `pickaxe p2pool view [--api URL]` | P2Pool's screens for a node (see above); Esc or `q` quits |
 
 ## Not in this change
 
+- P2Pool's screens read a node without its API login: a node with one shows
+  "needs this node's API login" on the tabs it keeps behind it.
+- The ASIC setup has no row for a joined node's API; when it is not on port
+  46884, start the server with `--p2pool-api URL`.
+- The desktop window (`pickaxe gui`) does not show P2Pool's screens yet.
 - `v0.0.1-alpha` predates P2Pool's `/miner` API and its template-refresh
   fix; a new release brings them to everyone running it.
 - A newer release that will not start is not rolled back by itself; the

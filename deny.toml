@@ -63,6 +63,15 @@ name = "epaint_default_fonts"
 version = "=0.37.0"
 allow = ["OFL-1.1", "Ubuntu-font-1.0"]
 
+# P2Pool's own screens: P2Pool's terminal UI views, ported from upstream's
+# PDM under AGPL-3.0-or-later, which Pickaxe's AGPL-3.0-only may include.
+# Reviewed text: https://spdx.org/licenses/AGPL-3.0-or-later.html. Scope to
+# this crate.
+[[licenses.exceptions]]
+name = "p2poolv2_tui"
+version = "=0.0.1-alpha"
+allow = ["AGPL-3.0-or-later"]
+
 [bans]
 # Different compatible dependency trees may need different crate major versions.
 multiple-versions = "allow"
@@ -73,4 +82,8 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 required-git-spec = "rev"
-allow-git = ["https://github.com/CyberAshven/UltrafastSecp256k1.git"]
+allow-git = [
+    "https://github.com/CyberAshven/UltrafastSecp256k1.git",
+    # P2Pool's terminal UI views (p2poolv2_tui), pinned by rev.
+    "https://github.com/CyberAshven/BitcoinCash-p2poolv2.git",
+]
