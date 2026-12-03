@@ -3670,6 +3670,54 @@ fn full_template_declares_provides_a_missing_transaction_and_both_nodes_get_the_
     device.sender.close();
 }
 
+// What: a Pickaxe Job Declaration client (Full-Template, with BCH large
+// templates) declares a template of 40,000 transactions at a Pickaxe pool
+// whose node has none of them in its own template: the pool asks for all
+// 40,000 in one request, its node checks the whole block once, and the
+// client sets its custom job on the declared token. No declaration is
+// refused. Before, the pool asked 2,048 at a time and refused the 17th
+// request (missing-txs), since 32,768 missing transactions were its most.
+// Look here if: the missing transactions or the declared transaction
+// memory change on either side.
+#[test]
+fn a_declaration_missing_40000_transactions_is_accepted_over_loopback() {
+    use super::template_tests::transaction;
+    let mut txs: Vec<Value> = (1..=40_000).map(transaction).collect();
+    txs.sort_by_key(|tx| tx["txid"].as_str().unwrap().to_owned());
+    let pool_node = pool_node();
+    // The pool's node takes them in a block, but its template has none.
+    pool_node.lock().unwrap().spendable = txs.clone();
+    let pool = Running::jd_pool_full(
+        pool_node.clone(),
+        super::payout::PublicPool {
+            fee: Some(crate::donation::bch::PoolFee {
+                rate: "1".parse().unwrap(),
+                mode: crate::donation::bch::FeeMode::Work,
+            }),
+            address: address(0x34),
+        },
+    );
+    let miner_node = super::server_tests::pool_node();
+    miner_node.lock().unwrap().transactions = txs;
+    let _client = Running::jd_client(miner_node, &pool, super::jd::JdMode::FullTemplate);
+    pool.wait(|stats| {
+        stats
+            .jd_server
+            .as_ref()
+            .is_some_and(|jd| jd.custom_jobs >= 1 || jd.refused >= 1)
+    });
+    let jd = pool.stats.lock().unwrap().jd_server.clone().unwrap();
+    assert_eq!(
+        (jd.refused, jd.last_refusal),
+        (0, None),
+        "after {} requests for missing transactions",
+        jd.missing_rounds
+    );
+    assert!(jd.declared >= 1 && jd.custom_jobs >= 1);
+    assert_eq!((jd.missing_rounds, jd.validations), (1, 1));
+    assert_eq!(pool_node.lock().unwrap().validations, 1);
+}
+
 // What: a Job Declaration client merge-mines the Chipnet test token at a
 // Pickaxe pool with Full-Template: the pool checks the leaves in the
 // declaration's excess_data and accepts the custom job with the commitment
