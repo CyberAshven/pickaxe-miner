@@ -78,7 +78,7 @@ pub fn run(start: Start) -> Result<(), String> {
         options,
         Box::new(move |cc| {
             release_own_console();
-            cc.egui_ctx.set_fonts(fonts());
+            setup_context(&cc.egui_ctx);
             link.set_context(cc.egui_ctx.clone());
             rigs.set_context(cc.egui_ctx.clone());
             if let Some(updater) = crate::update::updater() {
@@ -123,10 +123,25 @@ fn release_own_console() {
     }
 }
 
+/// The window's fonts and its dark look, set once on the window's context
+/// and on every preview's.
+///
+/// What: the window is drawn dark whatever theme the desktop uses.
+/// Why: egui follows the desktop's theme unless the app picks one, so on a
+/// light desktop the window opened white and glaring. The guide's pictures
+/// and the browser miner are dark; the previews only looked dark because
+/// they render without a desktop theme.
+/// Look here if: the window turns light, or it looks different from the
+/// previews.
+pub(crate) fn setup_context(ctx: &egui::Context) {
+    ctx.set_fonts(fonts());
+    ctx.set_theme(egui::Theme::Dark);
+}
+
 /// egui's bundled fonts, with the monospace font (Hack) last in the
 /// proportional chain: it has the arrows, blocks and box lines the
 /// terminal's text uses (← →, █ ░, ▾ ▸), which the proportional font lacks.
-pub(crate) fn fonts() -> egui::FontDefinitions {
+fn fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     if let Some(chain) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
         chain.push("Hack".to_owned());
@@ -412,4 +427,24 @@ fn without_asic_server(ui: &mut egui::Ui) {
     egui::CentralPanel::default().show(ui, |ui| {
         ui.label("This build does not include the BCH ASIC server (Stratum V2).");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_stays_dark_on_a_light_desktop() {
+        let ctx = egui::Context::default();
+        setup_context(&ctx);
+        let light_desktop = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(light_desktop, |_| {});
+        // No renderer takes the frame's font texture here.
+        output.textures_delta.clear();
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert!(ctx.global_style().visuals.dark_mode);
+    }
 }
