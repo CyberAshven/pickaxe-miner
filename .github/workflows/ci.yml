@@ -21,8 +21,17 @@ env:
 
 jobs:
   # Keep the project-owned audit image tested even when no release is due.
+  #
+  # On a pull request into master or dev the release dry run (release.yml)
+  # builds the scanner image, the portable packages and the discrete HIP code
+  # objects from the pull request, so CI leaves those 14 jobs to it there
+  # instead of running them twice for one push. HIP gfx1036 stays here: it is
+  # a required check of master and dev, and a skipped job would pass it.
+  # Pushes, manual runs and pull requests into any other branch still run
+  # them all here.
   scanner-docker:
     name: Verify scanner Docker image
+    if: ${{ github.event_name != 'pull_request' || (github.base_ref != 'master' && github.base_ref != 'dev') }}
     uses: ./.github/workflows/scanner-docker.yml
     with:
       source-ref: ${{ github.sha }}
@@ -31,6 +40,9 @@ jobs:
   # Packaging remains read-only; this call cannot create a tag or release.
   portable:
     name: Shared portable application
+    # See scanner-docker above: the release dry run builds these on pull
+    # requests into master and dev.
+    if: ${{ github.event_name != 'pull_request' || (github.base_ref != 'master' && github.base_ref != 'dev') }}
     uses: ./.github/workflows/portable.yml
     with:
       source-ref: ${{ github.sha }}
@@ -152,6 +164,8 @@ jobs:
 
   hip-discrete:
     name: HIP ${{ matrix.arch }} code objects
+    # See scanner-docker above.
+    if: ${{ github.event_name != 'pull_request' || (github.base_ref != 'master' && github.base_ref != 'dev') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -246,6 +260,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends capnproto libcapnp-dev libssl-dev pkg-config
           rustup toolchain install 1.98.1 --profile minimal
+      # The pinned reference client and Pickaxe share this target directory;
+      # saved and restored as in the rust job below.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: . -> target/sv2-reference
+          save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/dev') }}
       - name: Build unmodified reference device
         run: |
           cargo build --locked --manifest-path .reference/sv2-apps/Cargo.toml -p integration_tests_sv2 --bin mining_device
@@ -315,6 +335,17 @@ jobs:
         run: |
           rustc --version
           cargo --version
+
+      # Compiled dependencies, for each runner image. Pushes to master and dev
+      # save them; a pull request restores its base branch's and saves none,
+      # so pull requests never push the branch caches out of the 10 GB a
+      # repository keeps.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            . -> target
+            rust-engine -> target
+          save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/dev') }}
 
       - name: Test release channel policy
         if: runner.arch == 'X64'
