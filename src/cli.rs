@@ -518,12 +518,16 @@ pub enum StratumV2Command {
         #[arg(long, requires = "public")]
         pool_fee_address: Option<String>,
         /// The pool's name, written into the coinbase of every block this
-        /// server builds (at most 20 printable characters), such as /MyPool/.
-        /// With --upstream only with --job-declaration: written into no
-        /// coinbase here, but sent as given with each payout request
+        /// server builds, such as /MyPool/: cut to 20 characters, and left
+        /// out if it has a character other than printable ASCII; never
+        /// refused. With --upstream only with --job-declaration: written into
+        /// no coinbase here, but sent as given with each payout request
         /// (0x5052) or --p2pool-prepare-api preparation, from which a BCH
-        /// P2Pool pool writes the operator line of its coinbase tag. With
-        /// --own-p2pool, P2Pool's pool signature: at most 16 characters.
+        /// P2Pool pool writes the operator line of its coinbase tag.
+        /// With --own-p2pool, the operator line of P2Pool, such as MyPool: P2Pool
+        /// drops spaces and slashes at its ends, cuts it to what its node line
+        /// leaves (at least 24 characters) and writes Unknown for a name with
+        /// other than letters, digits, spaces, '.', '_' and '-'.
         #[arg(long, value_name = "TEXT")]
         pool_tag: Option<String>,
         /// The share difficulty every device starts at (default 4096), for
