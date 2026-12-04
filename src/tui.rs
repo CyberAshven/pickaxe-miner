@@ -488,7 +488,8 @@ pub enum ServerSetup {
     /// own share chain, alone) or P2Pool v2 (linked with other P2Pool
     /// servers): people on your server share every block by their work.
     /// The fee is paid in the coinbase, at most 10%; `tag` is P2Pool's
-    /// pool signature, which P2Pool cuts to 24 characters.
+    /// pool signature, which P2Pool cuts to what its node line leaves, at
+    /// least 24 characters.
     P2PoolPool {
         fee: crate::donation::bch::BchDonation,
         /// `None` is the payout address.
@@ -794,7 +795,7 @@ enum PoolKind {
 // names: a Public Solo Endpoint (`serve --public`), a Non-custodial Pool
 // (`serve --own-p2pool --public --p2pool-standalone`) or P2Pool v2
 // (`serve --own-p2pool --public`). The P2Pool modes take a coinbase fee of
-// at most 10%, a pool signature (P2Pool cuts it to 24 characters), the
+// at most 10%, a pool signature (P2Pool cuts it to fit its tag), the
 // P2Pool donation, fallback pools and, linked, your peers.
 // Why: the server ran them (Pool modes) but the setup still said "P2Pool
 // v2 (coming soon)".
@@ -7338,7 +7339,7 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
                 &state.pool_tag,
                 "The pool signature of P2Pool in your blocks, such as MyPool",
             ),
-            "[Enter]  P2Pool cuts it to 24 characters",
+            "[Enter]  P2Pool cuts it to fit its tag",
         ),
         SettingsRow::PoolName => (
             "Pool name",
@@ -12223,7 +12224,7 @@ mod tests {
                     "1.00% of each block, to the P2Pool project (P2Pool's own; default 1%)",
                     "in its coinbase",
                     "at most 10%",
-                    "P2Pool cuts it to 24 characters",
+                    "P2Pool cuts it to fit its tag",
                 ] {
                     assert!(text.contains(words), "{mode:?} {words}: {text}");
                 }

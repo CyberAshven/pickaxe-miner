@@ -522,7 +522,8 @@ pub enum StratumV2Command {
         /// out if it has a character other than printable ASCII; never
         /// refused. Not with --upstream: the pool there builds the blocks.
         /// With --own-p2pool, the operator line of P2Pool, such as MyPool: P2Pool
-        /// cuts it to 24 characters and writes Unknown for a name with
+        /// drops spaces and slashes at its ends, cuts it to what its node line
+        /// leaves (at least 24 characters) and writes Unknown for a name with
         /// other than letters, digits, spaces, '.', '_' and '-'.
         #[arg(long, value_name = "TEXT", conflicts_with = "upstream")]
         pool_tag: Option<String>,
