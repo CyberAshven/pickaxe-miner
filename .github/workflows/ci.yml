@@ -265,7 +265,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: . -> target/sv2-reference
-          save-if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/dev')) || github.head_ref == 'ci/rust-cache-and-dedupe' }}
+          save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/dev') }}
       - name: Build unmodified reference device
         run: |
           cargo build --locked --manifest-path .reference/sv2-apps/Cargo.toml -p integration_tests_sv2 --bin mining_device
@@ -345,7 +345,7 @@ jobs:
           workspaces: |
             . -> target
             rust-engine -> target
-          save-if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/dev')) || github.head_ref == 'ci/rust-cache-and-dedupe' }}
+          save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/dev') }}
 
       - name: Test release channel policy
         if: runner.arch == 'X64'
