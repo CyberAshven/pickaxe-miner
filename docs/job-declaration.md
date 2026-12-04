@@ -335,6 +335,16 @@ counts as the overview line below.
   `<config>.sv2-jd-blocks.json` (owner-only, apart from the solo block
   journal). With Full-Template the block also goes to the pool as
   `PushSolution`, so the pool's node gets it too.
+- The pool name: `--pool-tag`, taken with `--upstream` only with
+  `--job-declaration` (Join a pool in the setup has no Pool name row), is
+  written into no coinbase here. It goes to the pool as given, with the BIP
+  14 subversion of the node that built the template (its `getnetworkinfo`,
+  asked once per node; empty for a node without one and for a Template
+  Provider's templates), in each payout request (0x5052) and each
+  P2Pool preparation (`--p2pool-prepare-api`), each cut to 255 bytes at a
+  character boundary. A BCH P2Pool pool writes its coinbase tag from them
+  after the script head, and the jobs carry the scriptSig it answers; a
+  Pickaxe pool writes none.
 - A refusal for a race at a new block (`stale-chain-tip`) only drops that
   template. The fourth other refusal in a row on one parent, a refused custom
   job, 5 rejected shares among the last 20 sent (not counting races at a new
@@ -398,11 +408,13 @@ speaks too, with RequestExtensions (0x0001) right after
 `SetupConnection.Success`. Both are **experimental identifiers shared with
 Knuth**, not in the SV2 extension registry; Pickaxe and Knuth use the same
 identifiers and byte layouts (`src/stratum_v2/extensions.rs`, Knuth's
-`docs/sv2.md`). Integers are little-endian.
+`docs/sv2.md`), 0x5052's with the coinbase tag fields that BCH P2Pool
+defines (`docs/architecture/sv2-payout-extension.md` in
+CyberAshven/BitcoinCash-p2poolv2). Integers are little-endian.
 
 | Type | Name | Messages |
 |---|---|---|
-| 0x5052 | Requested Payout Outputs | `RequestPayoutOutputs` (0x00: request id, token, available payout value, height, previous hash, nbits, coinbase prefix), `.Success` (0x01: request id, flags with `EXACT_OUTPUTS` as bit 0, version, sequence, lock time, outputs), `.Error` (0x02: request id, error code), `PayoutOutputsStale` (0x03, empty); error code `stale-payout-outputs` |
+| 0x5052 | Requested Payout Outputs | `RequestPayoutOutputs` (0x00: request id, token, available payout value, height, previous hash, nbits, coinbase script head `B0_255`, operator name `STR0_255`, node subversion `STR0_255`), `.Success` (0x01: request id, flags with `EXACT_OUTPUTS` as bit 0, version, sequence, lock time, outputs, coinbase prefix `B0_255`), `.Error` (0x02: request id, error code), `PayoutOutputsStale` (0x03, empty); error code `stale-payout-outputs` |
 | 0x4C54 | BCH large templates | `DeclareMiningJob.Transactions` (0x01: request id, `SEQ0_64K[U256]`), `ProvideMissingTransactions.Positions` (0x02: request id, `SEQ0_64K[U32]`) |
 
 The pool (`--accept-job-declaration`):
@@ -416,9 +428,11 @@ The pool (`--accept-job-declaration`):
   token's payout rule's outputs for the value asked (the miner, the pool's
   fee and the Pickaxe donation at the token's rates, in the allocation's
   order: the donation and the fee their whole shares, the miner the rest), so
-  a declaration or custom job built from them passes the rule. The token is
-  not spent. An unknown, spent, declared, expired or another connection's
-  token is `invalid-mining-job-token`; a token allocated before the latest
+  a declaration or custom job built from them passes the rule. Its coinbase
+  prefix is the script head asked with: a Pickaxe pool writes no coinbase
+  tag and does not read the names. The token is not spent. An unknown,
+  spent, declared, expired or another connection's token is
+  `invalid-mining-job-token`; a token allocated before the latest
   `PayoutOutputsStale`, or a height, parent or bits other than the pool's
   current template's, is `stale-payout-outputs`.
 - When the pool's donation or fee setting changes, each connection granted
@@ -447,12 +461,18 @@ The client (`--job-declaration`):
 - With 0x5052 each template's coinbase is prepared before devices get it
   (the preparation P2Pool's coinbases use): the client takes a held token,
   sends `RequestPayoutOutputs` with the template's revenue, height, parent,
-  bits and the coinbase script before the extranonce, and builds the coinbase
-  from exactly the returned outputs, version, sequence and lock time, checked
+  bits, the coinbase script head (the height push and the node's flags) and
+  the names of the pool name bullet in
+  [Mining at a pool with your node's templates](#mining-at-a-pool-with-your-nodes-templates),
+  and builds
+  the coinbase from exactly the returned outputs, version, sequence, lock
+  time and coinbase prefix (the scriptSig before the extranonce: the head,
+  then whatever the pool wrote, such as BCH P2Pool's coinbase tag), checked
   as Knuth checks them (no other flag, version 1 or 2, a final lock time,
   outputs within the token's reservation, without token data, paying the
-  whole revenue). The declaration and the custom job carry that coinbase. A
-  pool whose tokens are opaque can then be mined too.
+  whole revenue); a prefix that does not start with the head sent is a
+  malformed answer. The declaration and the custom job carry that coinbase.
+  A pool whose tokens are opaque can then be mined too.
 - One exception: a Full-Template template that merge-mines tokens at a
   Pickaxe pool builds its outputs from the token's rates with the commitment
   as output 0, as without the extension, because exact outputs leave no room
@@ -511,6 +531,14 @@ donation readiness. Personal and donation declarations enter their queues
 through one shared admission gate; if the donation's queue refuses the pair,
 the miner's own declaration goes alone, and if the personal queue refuses it,
 neither event reaches the pool and the publication ID is not consumed.
+
+A preparation is `/jd_prepare` schema version 2: it sends the coinbase script
+head (the height push and the node's flags) and the names of the pool name
+bullet above (`operator_name`, `node_subversion`) in place of a whole prefix.
+P2Pool writes its coinbase tag after the head and answers the scriptSig
+before the extranonce (`script_prefix`); Pickaxe takes it only if it starts
+with the head sent and is the returned coinbase's, and the declaration and
+the custom job carry it. An answer of version 1 is refused.
 
 Preparation runs off the thread that submits found blocks. Each helper request
 has one 2-second deadline for the name lookup, connection, TLS and every read.
