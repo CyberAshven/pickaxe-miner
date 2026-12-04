@@ -17,9 +17,12 @@
 //! 0x0002 TLV after SubmitSharesExtended:  U16 0x0002 | U8 0x01 | U16 length | UTF-8
 //! 0x5052 RequestPayoutOutputs     (0x00) request_id U32 | B0_255 token
 //!                                         | U64 available_payout_value | U32 height
-//!                                         | U256 prev_hash | U32 nbits | B0_255 coinbase_prefix
+//!                                         | U256 prev_hash | U32 nbits
+//!                                         | B0_255 coinbase_script_head
+//!                                         | STR0_255 operator_name | STR0_255 node_subversion
 //! 0x5052 RequestPayoutOutputs.Success (0x01) request_id U32 | U32 flags | U32 version
 //!                                         | U32 sequence | U32 locktime | B0_64K outputs
+//!                                         | B0_255 coinbase_prefix
 //! 0x5052 RequestPayoutOutputs.Error   (0x02) request_id U32 | STR0_255 error_code
 //! 0x5052 PayoutOutputsStale       (0x03) (empty)
 //! 0x4C54 DeclareMiningJob.Transactions     (0x01) request_id U32 | SEQ0_64K[U256] txids
@@ -31,6 +34,13 @@
 //!
 //! 0x4C54's 0x01 and 0x02 are Job Declaration's, 0x03 and 0x04 Template
 //! Distribution's (Knuth's jd_messages.hpp, k-nuth/kth PR #879).
+//!
+//! 0x5052's request carries the coinbase script before the coinbase tag
+//! (the height push and the node's coinbase flags) and the names the pool
+//! writes the tag from; its Success carries the script the job declares:
+//! that head, then the push of the tag the pool wrote. These are the fields
+//! BCH P2Pool defines (docs/architecture/sv2-payout-extension.md in
+//! CyberAshven/BitcoinCash-p2poolv2).
 
 use super::{template::Hash, wire::extension_frame};
 use stratum_core::codec_sv2::SerializedFrame;
@@ -111,6 +121,11 @@ impl<'a> Reader<'a> {
     fn b0_255(&mut self) -> Option<&'a [u8]> {
         let length = self.u8()?;
         self.take(usize::from(length))
+    }
+
+    /// STR0_255: a B0_255 of UTF-8.
+    fn str0_255(&mut self) -> Option<String> {
+        String::from_utf8(self.b0_255()?.to_vec()).ok()
     }
 
     fn b0_64k(&mut self) -> Option<&'a [u8]> {
@@ -438,8 +453,14 @@ pub fn share_worker(bytes: &[u8], granted: bool) -> Result<Option<String>, Optio
     Ok(worker)
 }
 
+/// `text` cut to the 255 bytes a STR0_255 field holds, between characters.
+pub fn str0_255(text: &str) -> &str {
+    &text[..text.floor_char_boundary(255)]
+}
+
 /// RequestPayoutOutputs: the outputs a token's job must pay, asked for a
-/// template's revenue, height, parent and bits.
+/// template's revenue, height, parent and bits, with the coinbase script
+/// before the coinbase tag and the names the pool writes the tag from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestPayoutOutputs {
     pub request_id: u32,
@@ -448,8 +469,14 @@ pub struct RequestPayoutOutputs {
     pub height: u32,
     pub prev_hash: Hash,
     pub nbits: u32,
-    /// The coinbase script before the extranonce.
-    pub coinbase_prefix: Vec<u8>,
+    /// The coinbase script before the coinbase tag: the height push and the
+    /// node's coinbase flags.
+    pub coinbase_script_head: Vec<u8>,
+    /// The operator's name as configured; empty when none.
+    pub operator_name: String,
+    /// The BIP 14 subversion of the node that built the template, such as
+    /// `/Knuth:1.9.0/`; empty when unknown.
+    pub node_subversion: String,
 }
 
 impl ExtensionMessage for RequestPayoutOutputs {
@@ -464,7 +491,9 @@ impl ExtensionMessage for RequestPayoutOutputs {
             .u32(self.height)
             .bytes(&self.prev_hash)
             .u32(self.nbits)
-            .b0_255(&self.coinbase_prefix)?;
+            .b0_255(&self.coinbase_script_head)?
+            .b0_255(self.operator_name.as_bytes())?
+            .b0_255(self.node_subversion.as_bytes())?;
         Ok(writer.done())
     }
 
@@ -476,7 +505,9 @@ impl ExtensionMessage for RequestPayoutOutputs {
         let height = reader.u32()?;
         let prev_hash = reader.array()?;
         let nbits = reader.u32()?;
-        let coinbase_prefix = reader.b0_255()?.to_vec();
+        let coinbase_script_head = reader.b0_255()?.to_vec();
+        let operator_name = reader.str0_255()?;
+        let node_subversion = reader.str0_255()?;
         reader.end(Self {
             request_id,
             token,
@@ -484,14 +515,18 @@ impl ExtensionMessage for RequestPayoutOutputs {
             height,
             prev_hash,
             nbits,
-            coinbase_prefix,
+            coinbase_script_head,
+            operator_name,
+            node_subversion,
         })
     }
 }
 
 /// RequestPayoutOutputs.Success: the outputs (a count and the serialized
-/// outputs, as AllocateMiningJobToken.Success carries them) and, with
-/// EXACT_OUTPUTS, the coinbase's version, sequence and lock time.
+/// outputs, as AllocateMiningJobToken.Success carries them), with
+/// EXACT_OUTPUTS the coinbase's version, sequence and lock time, and the
+/// coinbase script the job declares before the extranonce: the request's
+/// head, then the push of the coinbase tag the pool wrote.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestPayoutOutputsSuccess {
     pub request_id: u32,
@@ -500,6 +535,7 @@ pub struct RequestPayoutOutputsSuccess {
     pub sequence: u32,
     pub locktime: u32,
     pub outputs: Vec<u8>,
+    pub coinbase_prefix: Vec<u8>,
 }
 
 impl ExtensionMessage for RequestPayoutOutputsSuccess {
@@ -514,6 +550,7 @@ impl ExtensionMessage for RequestPayoutOutputsSuccess {
             .u32(self.sequence)
             .u32(self.locktime)
             .b0_64k(&self.outputs)?
+            .b0_255(&self.coinbase_prefix)?
             .done())
     }
 
@@ -525,6 +562,7 @@ impl ExtensionMessage for RequestPayoutOutputsSuccess {
         let sequence = reader.u32()?;
         let locktime = reader.u32()?;
         let outputs = reader.b0_64k()?.to_vec();
+        let coinbase_prefix = reader.b0_255()?.to_vec();
         reader.end(Self {
             request_id,
             flags,
@@ -532,6 +570,7 @@ impl ExtensionMessage for RequestPayoutOutputsSuccess {
             sequence,
             locktime,
             outputs,
+            coinbase_prefix,
         })
     }
 }
@@ -556,7 +595,7 @@ impl ExtensionMessage for RequestPayoutOutputsError {
     fn decode(payload: &[u8]) -> Option<Self> {
         let mut reader = Reader(payload);
         let request_id = reader.u32()?;
-        let code = String::from_utf8(reader.b0_255()?.to_vec()).ok()?;
+        let code = reader.str0_255()?;
         reader.end(Self { request_id, code })
     }
 }

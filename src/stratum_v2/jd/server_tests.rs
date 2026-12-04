@@ -993,7 +993,7 @@ fn negotiate(requested: Vec<u16>) -> SerializedFrame {
 }
 
 /// RequestPayoutOutputs for `token` on `pool`'s template, with the
-/// declaration's script head as the coinbase prefix.
+/// declaration's script head and an operator's name.
 fn payout_request(request_id: u32, token: &[u8], pool: &BchTemplate) -> SerializedFrame {
     let mut head = height_script(pool.height);
     head.extend(b"jd");
@@ -1004,7 +1004,9 @@ fn payout_request(request_id: u32, token: &[u8], pool: &BchTemplate) -> Serializ
         height: pool.height,
         prev_hash: pool.previous_hash,
         nbits: pool.bits,
-        coinbase_prefix: head,
+        coinbase_script_head: head,
+        operator_name: "MyPool".into(),
+        node_subversion: "/Bitcoin Cash Node:29.1.0(EB32.0)/".into(),
     }
     .frame()
     .unwrap()
@@ -1032,19 +1034,18 @@ fn payout_answer(
 }
 
 /// The coinbase prefix and suffix a client builds from a
-/// RequestPayoutOutputs.Success around a 32-byte extranonce.
+/// RequestPayoutOutputs.Success: its coinbase prefix, then a 32-byte
+/// extranonce.
 fn exact_parts(
     success: &crate::stratum_v2::extensions::RequestPayoutOutputsSuccess,
-    height: u32,
 ) -> (Vec<u8>, Vec<u8>) {
-    let mut head = height_script(height);
-    head.extend(b"jd");
+    let head = &success.coinbase_prefix;
     let mut prefix = success.version.to_le_bytes().to_vec();
     prefix.push(1);
     prefix.extend([0; 32]);
     prefix.extend([0xff; 4]);
     prefix.push((head.len() + 32) as u8);
-    prefix.extend(&head);
+    prefix.extend(head);
     let mut suffix = success.sequence.to_le_bytes().to_vec();
     suffix.extend(&success.outputs);
     suffix.extend(success.locktime.to_le_bytes());
@@ -1227,6 +1228,12 @@ fn requested_payout_outputs_pass_the_pools_own_check() {
         (4, EXACT_OUTPUTS, 2)
     );
     assert_eq!((success.sequence, success.locktime), (u32::MAX, 0));
+    // A Pickaxe pool writes no coinbase tag: the prefix is the head asked
+    // with, the names unread.
+    assert_eq!(
+        success.coinbase_prefix,
+        [height_script(pool.height), b"jd".to_vec()].concat()
+    );
     assert_eq!(success.outputs.len(), reservation);
     assert_eq!(
         parse_outputs(&success.outputs).unwrap(),
@@ -1238,7 +1245,7 @@ fn requested_payout_outputs_pass_the_pools_own_check() {
     // The token is not spent: the declaration built from the outputs is
     // accepted.
     let txids = ids(1..=1);
-    let parts = exact_parts(&success, pool.height);
+    let parts = exact_parts(&success);
     let mut declared = session
         .receive(
             &mut declare_frame(5, &token, pool.version, &parts, &txids),

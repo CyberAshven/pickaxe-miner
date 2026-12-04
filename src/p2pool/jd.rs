@@ -1,8 +1,10 @@
 //! P2Pool-specific coinbase preparation stays in the P2Pool process. The
 //! miner's own BCH template and transaction list never leave this adapter
 //! until it sends the standard Full-Template Job Declaration, if selected.
+use crate::stratum_v2::extensions::str0_255;
 use crate::stratum_v2::jd::declared::CoinbaseShape;
-use serde::{Deserialize, Serialize};
+use crate::stratum_v2::merge::commitment::AuxCommitment;
+use serde::Deserialize;
 use std::{
     collections::VecDeque,
     sync::{
@@ -17,6 +19,9 @@ pub struct Plan {
     pub api: String,
     pub payout: String,
     pub share_owner: String,
+    /// The operator's name (`--pool-tag`) as given, from which P2Pool writes
+    /// the coinbase tag; empty when none.
+    pub operator_name: String,
     pub tokens: Mutex<VecDeque<Vec<u8>>>,
     pub consumed: AtomicUsize,
 }
@@ -42,13 +47,6 @@ pub struct Prepared {
     pub coinbase: CoinbaseShape,
 }
 
-#[derive(Serialize)]
-struct Auxiliary {
-    merkle_root: [u8; 32],
-    tree_size: u32,
-    nonce: u32,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
@@ -57,6 +55,9 @@ struct Reply {
     anchor: String,
     height: u32,
     coinbase_value: u64,
+    /// The scriptSig before the extranonce: the head sent, then the push of
+    /// the coinbase tag P2Pool wrote.
+    script_prefix: String,
     coinbase_prefix: String,
     coinbase_suffix: String,
     extranonce_size: u8,
@@ -70,14 +71,21 @@ pub const PREPARE_DEADLINE: Duration = Duration::from_secs(2);
 impl Plan {
     /// Uses an already allocated token. Returned bytes are checked before any
     /// device can hash them; the SV2 pool independently checks PPLNS membership.
+    /// `head` is the scriptSig before the coinbase tag (the height push and
+    /// the node's flags) and `node_subversion` the BIP 14 subversion of the
+    /// node that built the template (empty when unknown): P2Pool writes the
+    /// tag from them and this plan's operator name, and the coinbase carries
+    /// the scriptSig it answers.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &self,
         height: u32,
         bits: u32,
         previous_hash: &[u8; 32],
         value: u64,
-        prefix: &[u8],
-        auxiliary: Option<([u8; 32], u32, u32)>,
+        head: &[u8],
+        node_subversion: &str,
+        auxiliary: Option<AuxCommitment>,
     ) -> Result<Prepared, String> {
         let token = self
             .tokens
@@ -91,30 +99,24 @@ impl Plan {
         if token.first() != Some(&1) || !(65..=255).contains(&token.len()) {
             return Err("unsupported BCH P2Pool job token".into());
         }
-        let aux = auxiliary.map_or(
-            Auxiliary {
-                merkle_root: [0; 32],
-                tree_size: 0,
-                nonce: 0,
-            },
-            |(merkle_root, tree_size, nonce)| Auxiliary {
-                merkle_root,
-                tree_size,
-                nonce,
-            },
-        );
+        // The merge-mining commitment as P2Pool's MergeMiningCommitment
+        // reads it: the root as hashed, the tree height and the salt.
+        let aux = auxiliary.unwrap_or(AuxCommitment::EMPTY);
+        // The names as 0x5052 carries them (STR0_255).
         let body = serde_json::to_vec(&serde_json::json!({
-            "version":1,"token":hex::encode(&token),"payout":self.payout,
+            "version":2,"token":hex::encode(&token),"payout":self.payout,
             "share_owner":self.share_owner,"height":height,"nbits":bits,"coinbase_value":value,
             "previous_hash":hex::encode(previous_hash.iter().rev().copied().collect::<Vec<_>>()),
-            "script_prefix":hex::encode(prefix),"auxiliary":aux,
+            "script_head":hex::encode(head),"operator_name":str0_255(&self.operator_name),
+            "node_subversion":str0_255(node_subversion),
+            "auxiliary":{"root":aux.root,"height":aux.height,"salt":aux.salt},
         }))
         .map_err(|_| "cannot encode P2Pool preparation")?;
         let response = super::http::post_json(&self.api, &body, 160_000, PREPARE_DEADLINE)?
             .ok("P2Pool preparation")?;
         let reply: Reply =
             serde_json::from_slice(&response).map_err(|_| "invalid P2Pool preparation response")?;
-        validate(reply, &token, height, value, prefix, &aux)
+        validate(reply, &token, height, value, head, &aux)
     }
 }
 
@@ -123,32 +125,37 @@ fn validate(
     token: &[u8],
     height: u32,
     value: u64,
-    prefix: &[u8],
-    aux: &Auxiliary,
+    head: &[u8],
+    aux: &AuxCommitment,
 ) -> Result<Prepared, String> {
     use sha2::{Digest, Sha256};
-    if reply.version != 1
+    if reply.version != 2
         || reply.extranonce_size != 12
         || reply.height != height
         || reply.coinbase_value != value
         || reply.token_hash != hex::encode(Sha256::digest(token))
         || reply.anchor != hex::encode(token[33..65].iter().rev().copied().collect::<Vec<_>>())
+        || reply.script_prefix.len() > 510
         || reply.coinbase_prefix.len() > 131070
         || reply.coinbase_suffix.len() > 131070
     {
         return Err("P2Pool preparation does not match this token and template".into());
     }
-    let head = hex::decode(reply.coinbase_prefix).map_err(|_| "invalid P2Pool coinbase")?;
+    let script_prefix = hex::decode(reply.script_prefix).map_err(|_| "invalid P2Pool coinbase")?;
+    let prefix = hex::decode(reply.coinbase_prefix).map_err(|_| "invalid P2Pool coinbase")?;
     let tail = hex::decode(reply.coinbase_suffix).map_err(|_| "invalid P2Pool coinbase")?;
     let coinbase =
-        CoinbaseShape::parse(&head, &tail).map_err(|_| "invalid P2Pool coinbase shape")?;
-    if coinbase.prefix != head
+        CoinbaseShape::parse(&prefix, &tail).map_err(|_| "invalid P2Pool coinbase shape")?;
+    // The scriptSig before the extranonce is the head sent and the tag
+    // P2Pool wrote after it, as its answer names it.
+    if coinbase.prefix != prefix
         || coinbase.suffix != tail
         || coinbase.tx_version != 2
         || coinbase.sequence != 0xffff_fffe
         || coinbase.locktime != height.checked_sub(1).ok_or("invalid BCH height")?
         || coinbase.extranonce_len() != 12
-        || coinbase.head != prefix
+        || coinbase.head != script_prefix
+        || !script_prefix.starts_with(head)
         || coinbase
             .outputs
             .iter()
@@ -157,18 +164,11 @@ fn validate(
     {
         return Err("P2Pool preparation changed template revenue or coinbase layout".into());
     }
-    let index = coinbase
-        .outputs
-        .len()
-        .checked_sub(3)
-        .ok_or("P2Pool commitments missing")?;
-    let (amount, script) = &coinbase.outputs[index];
-    let mut expected = vec![0x6a, 44, 0xfa, 0xbe, 0x6d, 0x6d];
-    expected.extend(aux.merkle_root);
-    expected.extend(aux.tree_size.to_le_bytes());
-    expected.extend(aux.nonce.to_le_bytes());
-    if *amount != 0 || *script != expected {
-        return Err("P2Pool preparation changed the aux commitment".into());
+    // Output 0 is the merge-mining commitment every BCH coinbase P2Pool
+    // builds carries (common format v2, `merge::commitment`): the one asked.
+    match coinbase.outputs.first() {
+        Some((0, script)) if script.as_slice() == aux.script().as_slice() => {}
+        _ => return Err("P2Pool preparation changed the aux commitment".into()),
     }
     // Whose coinbase this is
     // The reply names no payout or share owner, and the share commitment
@@ -192,7 +192,11 @@ mod tests {
     use crate::stratum_v2::jd::codec::serialize_outputs;
     use sha2::{Digest, Sha256};
 
-    fn fixture() -> (Reply, Vec<u8>, Auxiliary) {
+    /// The scriptSig P2Pool answers for the head [1, 100]: the head, then
+    /// the push of its coinbase tag (here "tag").
+    const TAGGED: [u8; 6] = [1, 100, 3, b't', b'a', b'g'];
+
+    fn fixture() -> (Reply, Vec<u8>, AuxCommitment) {
         let mut token = vec![0; 76];
         token[0] = 1;
         token[33..65].fill(0x37);
@@ -200,34 +204,32 @@ mod tests {
         head.push(1);
         head.extend([0; 32]);
         head.extend(u32::MAX.to_le_bytes());
-        head.extend([14, 1, 100]);
-        let mut aux_script = vec![0x6a, 44, 0xfa, 0xbe, 0x6d, 0x6d];
-        aux_script.extend([0; 40]);
+        head.push((TAGGED.len() + 12) as u8);
+        head.extend(TAGGED);
+        // P2Pool's layout: the merge-mining commitment as output 0, the
+        // PPLNS outputs, then its other zero-value outputs.
         let mut tail = 0xffff_fffeu32.to_le_bytes().to_vec();
         tail.extend(serialize_outputs(&[
+            (0, AuxCommitment::EMPTY.script().to_vec()),
             (10000, vec![0x51]),
-            (0, aux_script),
             (0, vec![0x6a, 32]),
             (0, vec![0x6a]),
         ]));
         tail.extend(99u32.to_le_bytes());
         (
             Reply {
-                version: 1,
+                version: 2,
                 token_hash: hex::encode(Sha256::digest(&token)),
                 anchor: hex::encode([0x37; 32]),
                 height: 100,
                 coinbase_value: 10000,
+                script_prefix: hex::encode(TAGGED),
                 coinbase_prefix: hex::encode(head),
                 coinbase_suffix: hex::encode(tail),
                 extranonce_size: 12,
             },
             token,
-            Auxiliary {
-                merkle_root: [0; 32],
-                tree_size: 0,
-                nonce: 0,
-            },
+            AuxCommitment::EMPTY,
         )
     }
 
@@ -241,9 +243,17 @@ mod tests {
         assert_eq!(&raw[..raw_head.len()], raw_head);
         assert_eq!(&raw[raw.len() - raw_tail.len()..], raw_tail);
         assert_eq!(prepared.token, token);
+        assert_eq!(prepared.coinbase.head, TAGGED);
         assert!(prepared.coinbase.coinbase(&[5; 16]).is_none());
     }
 
+    // What: an answer for another token, tip, revenue or aux root is
+    // refused, and so is one whose scriptSig is not the head sent followed
+    // by P2Pool's tag: a script_prefix that does not start with the head, or
+    // a coinbase whose scriptSig is not the script_prefix named. Version 1
+    // (the whole prefix sent) is refused too.
+    // Look here if: P2Pool's /jd_prepare answers are refused, or a job
+    // carries a scriptSig the client did not send the head of.
     #[test]
     fn preparation_refuses_changed_token_tip_revenue_and_aux_root() {
         let (mut reply, token, aux) = fixture();
@@ -255,8 +265,22 @@ mod tests {
         let (reply, token, aux) = fixture();
         assert!(validate(reply, &token, 100, 10001, &[1, 100], &aux).is_err());
         let (reply, token, mut aux) = fixture();
-        aux.merkle_root[0] = 1;
+        aux.root[0] = 1;
         assert!(validate(reply, &token, 100, 10000, &[1, 100], &aux).is_err());
+        let (mut reply, token, aux) = fixture();
+        reply.version = 1;
+        assert!(validate(reply, &token, 100, 10000, &[1, 100], &aux).is_err());
+        // The coinbase is the answered one, but not after the head sent.
+        let (reply, token, aux) = fixture();
+        assert!(validate(reply, &token, 100, 10000, &[1, 101], &aux)
+            .unwrap_err()
+            .contains("layout"));
+        // The named prefix is not the coinbase's.
+        let (mut reply, token, aux) = fixture();
+        reply.script_prefix = hex::encode([1, 100]);
+        assert!(validate(reply, &token, 100, 10000, &[1, 100], &aux)
+            .unwrap_err()
+            .contains("layout"));
     }
 
     #[test]
@@ -268,19 +292,62 @@ mod tests {
             api: format!("http://127.0.0.1:{port}/jd_prepare"),
             payout: "test".into(),
             share_owner: "owner".into(),
+            operator_name: String::new(),
             tokens: Mutex::new(VecDeque::from([vec![1; 76]])),
             consumed: AtomicUsize::new(0),
         };
         assert!(plan
-            .prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], None)
+            .prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], "", None)
             .is_err());
         assert_eq!(plan.consumed.load(Ordering::Relaxed), 1);
         assert!(plan.tokens.lock().unwrap().is_empty());
         assert!(plan
-            .prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], None)
+            .prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], "", None)
             .unwrap_err()
             .contains("waiting"));
         assert_eq!(plan.consumed.load(Ordering::Relaxed), 1);
+    }
+
+    // What: a preparation sends schema version 2: the script head, the
+    // operator's name as given and the node's subversion, and no prefix;
+    // the coinbase then carries the scriptSig P2Pool answered (the head and
+    // the tag it wrote), which is what the job declares.
+    // Why: P2Pool writes the coinbase tag; a client that sent or kept its
+    // own prefix would declare a job the pool refuses.
+    // Look here if: P2Pool refuses /jd_prepare requests, or a declared job's
+    // scriptSig lacks P2Pool's tag.
+    #[test]
+    fn a_preparation_sends_the_names_and_carries_the_tag_p2pool_wrote() {
+        use super::fake::{plan, serve, Answer};
+        let (url, requests) = serve(vec![Answer::Valid]);
+        let mut plan = plan(&url, "owner", 1);
+        plan.operator_name = " /MyPool/ ".into();
+        let prepared = plan
+            .prepare(
+                100,
+                0x1d00ffff,
+                &[2; 32],
+                10000,
+                &[1, 100],
+                "/Knuth:1.9.0/",
+                None,
+            )
+            .unwrap();
+        let body = requests.lock().unwrap()[0].1.clone();
+        assert_eq!(body["version"], 2);
+        assert_eq!(body["script_head"], "0164");
+        assert_eq!(body["operator_name"], " /MyPool/ ");
+        assert_eq!(body["node_subversion"], "/Knuth:1.9.0/");
+        assert!(body.get("script_prefix").is_none());
+        // P2Pool's MergeMiningCommitment: root, tree height and salt.
+        assert_eq!(
+            body["auxiliary"],
+            serde_json::json!({"root": vec![0u8; 32], "height": 0, "salt": 0})
+        );
+        let mut tagged = vec![1, 100];
+        tagged.extend(super::fake::tag_push(" /MyPool/ ", "/Knuth:1.9.0/"));
+        assert_eq!(prepared.coinbase.head, tagged);
+        assert_eq!(prepared.coinbase.prefix[41] as usize, tagged.len() + 12);
     }
 
     // What: the fake helper's answers prepare exactly, and one that never
@@ -292,12 +359,12 @@ mod tests {
         let (url, requests) = serve(vec![Answer::Valid, Answer::Hang]);
         let plan = plan(&url, "owner", 2);
         let prepared = plan
-            .prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], None)
+            .prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], "", None)
             .unwrap();
-        assert_eq!(prepared.coinbase.head, [1, 100]);
+        assert!(prepared.coinbase.head.starts_with(&[1, 100]));
         let start = std::time::Instant::now();
         let error = plan
-            .prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], None)
+            .prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], "", None)
             .unwrap_err();
         let took = start.elapsed();
         assert!(error.contains("failed"), "{error}");
@@ -335,8 +402,8 @@ pub(crate) mod fake {
         Hang,
     }
 
-    /// When each request came, and its share owner.
-    pub(crate) type Requests = Arc<Mutex<Vec<(Instant, String)>>>;
+    /// When each request came, and its JSON body.
+    pub(crate) type Requests = Arc<Mutex<Vec<(Instant, serde_json::Value)>>>;
 
     /// Serves `answers` to requests in turn, the last one for all later
     /// requests, each connection on its own thread; the helper's URL and
@@ -380,13 +447,7 @@ pub(crate) mod fake {
         };
         let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         if let Ok(mut seen) = seen.lock() {
-            seen.push((
-                Instant::now(),
-                request["share_owner"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-            ));
+            seen.push((Instant::now(), request.clone()));
         }
         let reply = match answer {
             Answer::Hang => {
@@ -408,15 +469,39 @@ pub(crate) mod fake {
         let _ = stream.write_all(&reply);
     }
 
-    /// The exact preparation for `request`: its revenue paid to an output
-    /// naming the share owner, the empty aux commitment and two more
-    /// P2Pool outputs.
+    /// The push of the fake's coinbase tag for these names: `P2Poolv2`, the
+    /// first 20 bytes of each name (or Unknown) and a chain line, split by
+    /// 0x0F, as P2Pool lays out its tag (not its fitting rules).
+    pub(crate) fn tag_push(operator: &str, node: &str) -> Vec<u8> {
+        let line = |name: &str| {
+            let name = if name.is_empty() { "Unknown" } else { name };
+            name.as_bytes()[..name.len().min(20)].to_vec()
+        };
+        let tag = [
+            b"P2Poolv2".to_vec(),
+            line(operator),
+            line(node),
+            b"fake".to_vec(),
+        ]
+        .join(&0x0f);
+        let mut push = vec![tag.len() as u8];
+        push.extend(tag);
+        push
+    }
+
+    /// The exact preparation for `request`: its script head and the fake's
+    /// coinbase tag, the empty aux commitment as output 0, its revenue paid
+    /// to an output naming the share owner and two more P2Pool outputs.
     pub(crate) fn reply(request: &serde_json::Value) -> serde_json::Value {
         let token = hex::decode(request["token"].as_str().unwrap_or_default()).unwrap_or_default();
         let height = request["height"].as_u64().unwrap_or_default() as u32;
         let value = request["coinbase_value"].as_u64().unwrap_or_default();
-        let prefix =
-            hex::decode(request["script_prefix"].as_str().unwrap_or_default()).unwrap_or_default();
+        let mut prefix =
+            hex::decode(request["script_head"].as_str().unwrap_or_default()).unwrap_or_default();
+        prefix.extend(tag_push(
+            request["operator_name"].as_str().unwrap_or_default(),
+            request["node_subversion"].as_str().unwrap_or_default(),
+        ));
         let owner = request["share_owner"]
             .as_str()
             .unwrap_or_default()
@@ -427,14 +512,12 @@ pub(crate) mod fake {
         head.extend(u32::MAX.to_le_bytes());
         head.push((prefix.len() + 12) as u8);
         head.extend(&prefix);
-        let mut aux = vec![0x6a, 44, 0xfa, 0xbe, 0x6d, 0x6d];
-        aux.extend([0; 40]);
         let mut pays = vec![0x6a, owner.len().min(64) as u8];
         pays.extend(&owner[..owner.len().min(64)]);
         let mut tail = 0xffff_fffeu32.to_le_bytes().to_vec();
         tail.extend(serialize_outputs(&[
+            (0, AuxCommitment::EMPTY.script().to_vec()),
             (value, pays),
-            (0, aux),
             (0, vec![0x6a, 32]),
             (0, vec![0x6a]),
         ]));
@@ -447,11 +530,12 @@ pub(crate) mod fake {
             .copied()
             .collect();
         serde_json::json!({
-            "version": 1,
+            "version": 2,
             "token_hash": hex::encode(Sha256::digest(&token)),
             "anchor": hex::encode(anchor),
             "height": height,
             "coinbase_value": value,
+            "script_prefix": hex::encode(prefix),
             "coinbase_prefix": hex::encode(head),
             "coinbase_suffix": hex::encode(tail),
             "extranonce_size": 12,
@@ -464,6 +548,7 @@ pub(crate) mod fake {
             api: url.to_owned(),
             payout: "payout".into(),
             share_owner: share_owner.to_owned(),
+            operator_name: String::new(),
             tokens: Mutex::new(vec![vec![1; 76]; tokens].into()),
             consumed: AtomicUsize::new(0),
         }

@@ -520,12 +520,15 @@ pub enum StratumV2Command {
         /// The pool's name, written into the coinbase of every block this
         /// server builds, such as /MyPool/: cut to 20 characters, and left
         /// out if it has a character other than printable ASCII; never
-        /// refused. Not with --upstream: the pool there builds the blocks.
+        /// refused. With --upstream only with --job-declaration: written into
+        /// no coinbase here, but sent as given with each payout request
+        /// (0x5052) or --p2pool-prepare-api preparation, from which a BCH
+        /// P2Pool pool writes the operator line of its coinbase tag.
         /// With --own-p2pool, the operator line of P2Pool, such as MyPool: P2Pool
         /// drops spaces and slashes at its ends, cuts it to what its node line
         /// leaves (at least 24 characters) and writes Unknown for a name with
         /// other than letters, digits, spaces, '.', '_' and '-'.
-        #[arg(long, value_name = "TEXT", conflicts_with = "upstream")]
+        #[arg(long, value_name = "TEXT")]
         pool_tag: Option<String>,
         /// The share difficulty every device starts at (default 4096), for
         /// farms of fast ASICs; vardiff moves each device from there. With
@@ -1805,7 +1808,7 @@ mod tests {
     }
 
     #[test]
-    fn a_server_names_its_blocks_but_a_pool_member_cannot() {
+    fn a_server_names_its_blocks_and_a_declaring_pool_member_its_pool() {
         let parse = |extra: &[&str]| {
             let mut args = vec!["pickaxe", "stratum-v2", "serve"];
             args.extend_from_slice(extra);
@@ -1820,17 +1823,20 @@ mod tests {
             panic!("serve options missing")
         };
         assert_eq!(pool_tag.as_deref(), Some("/MyPool/"));
+        // A pool member that declares its own jobs sends the name to the
+        // pool (`check_pool_flags` refuses it without --job-declaration).
         assert!(parse(&[
             "--pool-tag",
-            "/MyPool/",
+            "MyPool",
             "--upstream",
             "pool.example:3336",
             "--upstream-key",
             "key",
+            "--job-declaration",
             "--sv1-listen",
             "0.0.0.0:3333"
         ])
-        .is_err());
+        .is_ok());
     }
 
     #[test]

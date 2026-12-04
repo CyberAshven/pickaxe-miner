@@ -229,13 +229,16 @@ fn a_share_names_its_worker_only_once_granted() {
     }
 }
 
-// What: Requested Payout Outputs' four messages encode as Knuth's vectors,
-// frame with extension 0x5052 and types 0 to 3, and refuse a token or prefix
-// over 255 bytes and outputs over 65,535.
+// What: Requested Payout Outputs' four messages encode field by field in
+// order (the request's head, operator name and node subversion after the
+// bits; Success's coinbase prefix after the outputs), frame with extension
+// 0x5052 and types 0 to 3, and refuse a token, head, name or prefix over 255
+// bytes, a name that is not UTF-8, and outputs over 65,535.
+// Why: BCH P2Pool reads these exact bytes; the request and Success follow
+// its layout, the Error and the notice Knuth's vectors.
 // Look here if: the 0x5052 codec changes.
 #[test]
-fn payout_output_messages_match_knuths_bytes() {
-    // knuth: src/node/test/sv2_jd_messages.cpp:308-327 (jd-payout-outputs head).
+fn payout_output_messages_match_their_layout() {
     let request = RequestPayoutOutputs {
         request_id: 0x0403_0201,
         token: vec![0xaa, 0xbb],
@@ -243,16 +246,28 @@ fn payout_output_messages_match_knuths_bytes() {
         height: 101,
         prev_hash: marked(1),
         nbits: 0x207f_ffff,
-        coinbase_prefix: vec![0x03, 0x65],
+        coinbase_script_head: vec![0x01, 0x65],
+        operator_name: "MyPool".into(),
+        node_subversion: "/Knuth:1.9.0/".into(),
     };
     let mut expected = vec![0x01, 0x02, 0x03, 0x04, 0x02, 0xaa, 0xbb];
     expected.extend_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
     expected.extend_from_slice(&[0x65, 0x00, 0x00, 0x00]);
     expected.extend((1..=0x20).collect::<Vec<u8>>());
-    expected.extend_from_slice(&[0xff, 0xff, 0x7f, 0x20, 0x02, 0x03, 0x65]);
+    expected.extend_from_slice(&[0xff, 0xff, 0x7f, 0x20, 0x02, 0x01, 0x65]);
+    expected.push(6);
+    expected.extend_from_slice(b"MyPool");
+    expected.push(13);
+    expected.extend_from_slice(b"/Knuth:1.9.0/");
     assert_eq!(round_trip(&request), expected);
-    assert_eq!(framed(&request)[..6], [0x52, 0x50, 0x00, 58, 0, 0]);
-    // knuth: src/node/test/sv2_jd_messages.cpp:338-352.
+    assert_eq!(framed(&request)[..6], [0x52, 0x50, 0x00, 79, 0, 0]);
+    // Empty names are two zero lengths.
+    let unnamed = RequestPayoutOutputs {
+        operator_name: String::new(),
+        node_subversion: String::new(),
+        ..request.clone()
+    };
+    assert_eq!(round_trip(&unnamed)[55..], [0x02, 0x01, 0x65, 0x00, 0x00]);
     let success = RequestPayoutOutputsSuccess {
         request_id: 7,
         flags: EXACT_OUTPUTS,
@@ -260,15 +275,22 @@ fn payout_output_messages_match_knuths_bytes() {
         sequence: 0xffff_fffe,
         locktime: 100,
         outputs: vec![0x51],
+        coinbase_prefix: vec![0x01, 0x65, 0x02, 0xaa, 0xbb],
     };
     assert_eq!(
         round_trip(&success),
         [
             0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0xfe, 0xff,
-            0xff, 0xff, 0x64, 0x00, 0x00, 0x00, 0x01, 0x00, 0x51
+            0xff, 0xff, 0x64, 0x00, 0x00, 0x00, 0x01, 0x00, 0x51, 0x05, 0x01, 0x65, 0x02, 0xaa,
+            0xbb
         ]
     );
     assert_eq!(framed(&success)[..3], [0x52, 0x50, 0x01]);
+    // A name that is not UTF-8 is a malformed request.
+    let mut bad = expected.clone();
+    let name = bad.len() - 14 - 6;
+    bad[name] = 0xff;
+    assert_eq!(RequestPayoutOutputs::decode(&bad), None);
     // knuth: src/node/test/sv2_jd_messages.cpp:364-366.
     let stale = RequestPayoutOutputsError {
         request_id: 7,
@@ -287,7 +309,9 @@ fn payout_output_messages_match_knuths_bytes() {
     // The largest fields pass; one byte more is refused.
     let largest = RequestPayoutOutputs {
         token: vec![0; 255],
-        coinbase_prefix: vec![0; 255],
+        coinbase_script_head: vec![0; 255],
+        operator_name: "o".repeat(255),
+        node_subversion: "n".repeat(255),
         ..request.clone()
     };
     round_trip(&largest);
@@ -297,12 +321,34 @@ fn payout_output_messages_match_knuths_bytes() {
             ..request.clone()
         },
         RequestPayoutOutputs {
-            coinbase_prefix: vec![0; 256],
+            coinbase_script_head: vec![0; 256],
+            ..request.clone()
+        },
+        RequestPayoutOutputs {
+            operator_name: "o".repeat(256),
+            ..request.clone()
+        },
+        RequestPayoutOutputs {
+            node_subversion: "n".repeat(256),
             ..request
         },
     ] {
         assert!(over.encode().is_err());
     }
+    round_trip(&RequestPayoutOutputsSuccess {
+        coinbase_prefix: vec![0; 255],
+        ..success.clone()
+    });
+    assert!(RequestPayoutOutputsSuccess {
+        coinbase_prefix: vec![0; 256],
+        ..success.clone()
+    }
+    .encode()
+    .is_err());
+    // A STR0_255 cut keeps whole characters: 'é' is two bytes.
+    let long = format!("{}é", "a".repeat(254));
+    assert_eq!(str0_255(&long), "a".repeat(254));
+    assert_eq!(str0_255("MyPool"), "MyPool");
     assert!(RequestPayoutOutputsSuccess {
         outputs: vec![0; SEQ_MAX + 1],
         ..success.clone()

@@ -110,6 +110,9 @@ pub struct TemplateProvider<R> {
     /// The parent's hash (display order) and time, asked once
     /// per parent on a network that allows minimum-difficulty blocks.
     parent: Option<(String, u32)>,
+    /// The node's BIP 14 subversion, asked once per node (empty when the
+    /// node gave none).
+    subversion: Option<String>,
 }
 
 impl<R: NodeRpc> TemplateProvider<R> {
@@ -122,6 +125,7 @@ impl<R: NodeRpc> TemplateProvider<R> {
             previous: VecDeque::new(),
             chain_proven: false,
             parent: None,
+            subversion: None,
         }
     }
 
@@ -135,6 +139,7 @@ impl<R: NodeRpc> TemplateProvider<R> {
         self.previous.clear();
         self.chain_proven = false;
         self.parent = None;
+        self.subversion = None;
     }
 
     pub fn current(&self) -> Option<(u64, &BchTemplate)> {
@@ -167,6 +172,7 @@ impl<R: NodeRpc> TemplateProvider<R> {
         if self.network.allows_min_difficulty_blocks() {
             template.parent_time = Some(self.parent_time(&before.1)?);
         }
+        template.node_subversion = self.subversion();
         if let Some(previous) =
             previous.filter(|previous| previous.previous_hash == template.previous_hash)
         {
@@ -309,6 +315,24 @@ impl<R: NodeRpc> TemplateProvider<R> {
         Ok(time)
     }
 
+    /// The node's BIP 14 subversion, such as
+    /// "/Bitcoin Cash Node:29.1.0(EB32.0)/", from its getnetworkinfo, asked
+    /// once per node. A P2Pool pool names the node with it in the coinbase
+    /// tag it writes. A node without getnetworkinfo, or one that
+    /// answers without a subversion, gives an empty one.
+    fn subversion(&mut self) -> String {
+        if self.subversion.is_none() {
+            let info = self.rpc.call("getnetworkinfo", json!([])).ok();
+            let subversion = info
+                .as_ref()
+                .and_then(|info| info.get("subversion"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            self.subversion = Some(subversion.to_owned());
+        }
+        self.subversion.clone().unwrap_or_default()
+    }
+
     fn chain_tip(&mut self) -> Result<(u64, String), String> {
         let info = self.rpc.call("getblockchaininfo", json!([]))?;
         let expected = match self.network {
@@ -393,9 +417,12 @@ mod durable_tests {
     // What: on Chipnet a refresh asks the node for the parent's header once
     // per parent and gives the template the parent's time; a header of
     // another block, or one without a time, fails the refresh. Mainnet asks
-    // for no header and leaves the time out.
-    // Look here if: a Chipnet template has no parent time, or the node is
-    // asked for the header on every refresh.
+    // for no header and leaves the time out. The node's subversion is asked
+    // once per node and carried by every template; a node without
+    // getnetworkinfo gives an empty one.
+    // Look here if: a Chipnet template has no parent time, the node is
+    // asked for the header or its subversion on every refresh, or a P2Pool
+    // pool's coinbase tag names no node.
     #[test]
     fn chipnet_templates_carry_the_parent_time_asked_once_per_parent() {
         let mut template = super::super::template_tests::rpc_template();
@@ -407,18 +434,18 @@ mod durable_tests {
                 ("getblockchaininfo", Ok(info)),
             ]
         };
+        let bchn = "/Bitcoin Cash Node:29.1.0(EB32.0)/";
         let mut calls = VecDeque::from(refresh(tip()));
         calls.push_back(("getblockheader", Ok(parent_header("ab".repeat(32)))));
+        calls.push_back(("getnetworkinfo", Ok(json!({"subversion": bchn}))));
         calls.extend(refresh(tip()));
         let mut provider = TemplateProvider::new(Rpc(calls), MiningNetwork::Chipnet);
-        assert_eq!(
-            provider.refresh().unwrap().1.parent_time,
-            Some(1_699_999_990)
-        );
-        assert_eq!(
-            provider.refresh().unwrap().1.parent_time,
-            Some(1_699_999_990)
-        );
+        let (_, first) = provider.refresh().unwrap();
+        assert_eq!(first.parent_time, Some(1_699_999_990));
+        assert_eq!(first.node_subversion, bchn);
+        let (_, second) = provider.refresh().unwrap();
+        assert_eq!(second.parent_time, Some(1_699_999_990));
+        assert_eq!(second.node_subversion, bchn);
         assert!(provider.rpc.0.is_empty());
         for header in [
             parent_header("cd".repeat(32)),
@@ -433,9 +460,12 @@ mod durable_tests {
         }
         let mut mainnet = tip();
         mainnet["chain"] = json!("main");
-        let calls = VecDeque::from(refresh(mainnet));
+        let mut calls = VecDeque::from(refresh(mainnet));
+        calls.push_back(("getnetworkinfo", Err("Method not found".into())));
         let mut provider = TemplateProvider::new(Rpc(calls), MiningNetwork::Mainnet);
-        assert_eq!(provider.refresh().unwrap().1.parent_time, None);
+        let (_, template) = provider.refresh().unwrap();
+        assert_eq!(template.parent_time, None);
+        assert_eq!(template.node_subversion, "");
         assert!(provider.rpc.0.is_empty());
     }
 
@@ -468,6 +498,7 @@ mod durable_tests {
             ),
             ("getblockchaininfo", Ok(synced.clone())),
             ("getblockheader", Ok(parent_header("ab".repeat(32)))),
+            ("getnetworkinfo", Ok(json!({}))),
         ]);
         let mut provider = TemplateProvider::new(Rpc(calls), MiningNetwork::Chipnet);
         provider.refresh().unwrap();

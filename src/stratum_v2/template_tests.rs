@@ -641,6 +641,8 @@ fn initial_calls() -> VecDeque<(&'static str, Result<Value, String>)> {
         ("getblockchaininfo", Ok(tip())),
         // The parent's time, once per parent on Chipnet.
         ("getblockheader", Ok(parent_header("ab".repeat(32)))),
+        // The node's subversion, once per node.
+        ("getnetworkinfo", Ok(json!({}))),
     ])
 }
 
@@ -693,7 +695,7 @@ fn provider_revokes_work_on_failure_wrong_network_sync_or_tip_race() {
     let mut calls = initial_calls();
     let mut changed = tip();
     changed["bestblockhash"] = json!("cd".repeat(32));
-    calls.pop_back();
+    calls.truncate(4);
     *calls.back_mut().unwrap() = ("getblockchaininfo", Ok(changed));
     let mut provider = TemplateProvider::new(RpcFixture(calls), MiningNetwork::Chipnet);
     assert!(provider.refresh().is_err());

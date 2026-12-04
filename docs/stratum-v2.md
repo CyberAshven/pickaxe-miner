@@ -568,7 +568,9 @@ answers only a `RequestExtensions` sent right after setup, Pickaxe answers
 one at any time after setup. 0x5052 and 0x4C54 are **experimental
 identifiers shared with Knuth**, not in the SV2 extension registry; both
 implementations use the same identifiers and byte layouts
-(`src/stratum_v2/extensions.rs`, Knuth's `docs/sv2.md`). Every integer is
+(`src/stratum_v2/extensions.rs`, Knuth's `docs/sv2.md`), 0x5052's with the
+coinbase tag fields BCH P2Pool defines
+([job-declaration.md](job-declaration.md#extensions)). Every integer is
 little-endian, a TLV field's type and length included, which the
 extension's own examples print big-endian.
 

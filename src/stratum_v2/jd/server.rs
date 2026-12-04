@@ -775,6 +775,9 @@ impl DeclaratorSession {
                         sequence: u32::MAX,
                         locktime: 0,
                         outputs,
+                        // A Pickaxe pool writes no coinbase tag: the
+                        // job declares the head it asked with.
+                        coinbase_prefix: request.coinbase_script_head.clone(),
                     }
                     .frame()?,
                     Err(code) => {
@@ -814,7 +817,9 @@ impl DeclaratorSession {
     // height, parent or bits that are not the pool's current template's;
     // otherwise the exact outputs of the token's rule (`exact_outputs`) for
     // the value asked, which the declaration's check then accepts. The token
-    // is not spent.
+    // is not spent. The names the request carries are not read: a Pickaxe
+    // pool writes no coinbase tag, so its answer's coinbase prefix is the
+    // request's head.
     // Why: the client builds its coinbase from these outputs, the same rule
     // the pool checks it against; Knuth's client takes
     // stale-payout-outputs as a race and any other code as a refusal.
