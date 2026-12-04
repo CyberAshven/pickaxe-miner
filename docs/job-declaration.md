@@ -339,8 +339,8 @@ counts as the overview line below.
   `--job-declaration` (Join a pool in the setup has no Pool name row), is
   written into no coinbase here. It goes to the pool as given, with the BIP
   14 subversion of the node that built the template (its `getnetworkinfo`,
-  asked once per node; empty for a node without one, such as Knuth, and for
-  a Template Provider's templates), in each payout request (0x5052) and each
+  asked once per node; empty for a node without one and for a Template
+  Provider's templates), in each payout request (0x5052) and each
   P2Pool preparation (`--p2pool-prepare-api`), each cut to 255 bytes at a
   character boundary. A BCH P2Pool pool writes its coinbase tag from them
   after the script head, and the jobs carry the scriptSig it answers; a
@@ -430,8 +430,9 @@ The pool (`--accept-job-declaration`):
   order: the donation and the fee their whole shares, the miner the rest), so
   a declaration or custom job built from them passes the rule. Its coinbase
   prefix is the script head asked with: a Pickaxe pool writes no coinbase
-  tag and does not read the names. The token is not spent. An unknown, spent, declared, expired or another connection's
-  token is `invalid-mining-job-token`; a token allocated before the latest
+  tag and does not read the names. The token is not spent. An unknown,
+  spent, declared, expired or another connection's token is
+  `invalid-mining-job-token`; a token allocated before the latest
   `PayoutOutputsStale`, or a height, parent or bits other than the pool's
   current template's, is `stale-payout-outputs`.
 - When the pool's donation or fee setting changes, each connection granted

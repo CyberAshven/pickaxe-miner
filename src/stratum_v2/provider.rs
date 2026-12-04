@@ -318,7 +318,7 @@ impl<R: NodeRpc> TemplateProvider<R> {
     /// The node's BIP 14 subversion, such as
     /// "/Bitcoin Cash Node:29.1.0(EB32.0)/", from its getnetworkinfo, asked
     /// once per node. A P2Pool pool names the node with it in the coinbase
-    /// tag it writes. A node without getnetworkinfo (Knuth), or one that
+    /// tag it writes. A node without getnetworkinfo, or one that
     /// answers without a subversion, gives an empty one.
     fn subversion(&mut self) -> String {
         if self.subversion.is_none() {
@@ -419,7 +419,7 @@ mod durable_tests {
     // another block, or one without a time, fails the refresh. Mainnet asks
     // for no header and leaves the time out. The node's subversion is asked
     // once per node and carried by every template; a node without
-    // getnetworkinfo (Knuth) gives an empty one.
+    // getnetworkinfo gives an empty one.
     // Look here if: a Chipnet template has no parent time, the node is
     // asked for the header or its subversion on every refresh, or a P2Pool
     // pool's coinbase tag names no node.
