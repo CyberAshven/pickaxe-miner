@@ -410,15 +410,15 @@ fn serve(
         None => compact_target(0x1b0ffff0)?,
         Some(difficulty) => difficulty_target(difficulty)?,
     };
-    // A share chain's tag in the jobs this server declares
-    // What: the operator line is the pool's name, trimmed and cut to 24
-    // characters, or Unknown; the node line is the node's client and
-    // version, as P2Pool fills its own (`jd::share_chain`). A name that is
+    // The share-chain tag in the jobs this server declares
+    // What: the operator line is the pool name, trimmed and cut to 24
+    // characters, or Unknown; the node line is the client and version of
+    // the node, as P2Pool fills its own (`jd::share_chain`). A name that is
     // cut or left out is said once, when this server declares jobs.
-    // Why: a P2Pool pool attributes a declared job's blocks to its share
-    // chain by that tag; a name never stops the server.
-    // Look here if: a declared job's operator or node line is not the one
-    // set.
+    // Why: a P2Pool pool attributes the blocks of a declared job to its
+    // share chain by that tag; a name never stops the server.
+    // Look here if: the operator or node line of a declared job is not the
+    // one set.
     let tag_lines = {
         let operator =
             super::jd::share_chain::operator_line(pool_tag.as_deref().unwrap_or_default());
@@ -430,7 +430,7 @@ fn serve(
             node: super::jd::share_chain::node_line(node_client.as_deref()),
         }
     };
-    // The pool's name in the coinbases this server builds: cut to fit or
+    // The pool name in the coinbases this server builds: cut to fit or
     // left out, never refused (P2Pool fits its own with --own-p2pool).
     let pool_tag: Vec<u8> = {
         let fitted = config::fit_pool_tag(pool_tag.as_deref().unwrap_or_default());
@@ -4265,7 +4265,7 @@ mod tests {
             options.operator.unwrap().signature.as_deref(),
             Some("/A Pool Name Longer Than 24/")
         );
-        // P2Pool's limits.
+        // The limits of P2Pool.
         assert!(own_options(
             &serve(&["--own-p2pool", "--public", "--pool-fee", "10.5"]),
             &config
