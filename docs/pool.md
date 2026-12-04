@@ -61,7 +61,7 @@ pool wallet either way: each block's coinbase pays everyone directly.
 
 In the setup, choose either as the **Mode**. The fee is paid in the coinbase,
 at most 10% (no fee source row); the pool name is the pool signature of P2Pool,
-which P2Pool cuts to 24 characters. **Advanced** adds the **Pickaxe donation** (the rate of
+which P2Pool cuts to fit its tag. **Advanced** adds the **Pickaxe donation** (the rate of
 your server, mined as work), the **P2Pool donation** (its own, 0% to 10%, 1% by
 default) and fallback pools; P2Pool v2 adds **Peers** on the main rows (yours,
 kept in P2Pool's settings as `pickaxe p2pool set --peer` keeps them; "no
@@ -92,9 +92,11 @@ yours. Four cuts, each separate:
 | The rest | the miners | | each block's coinbase, by their work |
 
 `--pool-tag` is the pool signature of P2Pool here, the operator line of its
-coinbase tag. It is never refused: P2Pool cuts it to 24 characters and writes
-`Unknown` for none, or for a name with other than letters, digits, spaces,
-`.`, `_` and `-` (so `MyPool`, not `/MyPool/`).
+coinbase tag. It is never refused: P2Pool drops spaces and slashes at its
+ends (so `/MyPool/` is `MyPool`), cuts it to what the node line of the tag
+leaves (at least 24 characters, 36 beside `BCHN 29.2.1`) and writes `Unknown`
+for none, or for a name with other than letters, digits, spaces, `.`, `_` and
+`-`.
 Details, fallback pools and nodes without ZMQ are in
 [p2pool.md](p2pool.md#pool-modes).
 

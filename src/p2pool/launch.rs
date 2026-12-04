@@ -72,8 +72,9 @@ const UNUSED_ZMQ: &str = "tcp://127.0.0.1:28332";
 // pool's signature in its blocks (`pool_signature`) and P2Pool's own
 // donation (`donation`, basis points). The fee and the donation are checked
 // against the limits of P2Pool before P2Pool starts; the signature goes as
-// given, as P2Pool fits it to its operator line: cut to 24 characters, and
-// "Unknown" for a name its rules leave out.
+// given, as P2Pool fits it to its operator line: spaces and slashes at its
+// ends dropped, cut to what the node line leaves (at least 24 characters),
+// and "Unknown" for a name its rules leave out.
 // Why: P2Pool refuses to start on a cut above 10%, and pays the fee in the
 // coinbase only; a name never stops it. The Pickaxe donation is separate
 // and never written here.

@@ -526,9 +526,8 @@ pub enum StratumV2Command {
         /// such as MyPool: spaces and slashes at its ends dropped, cut to
         /// what the node line leaves (at least 24 characters), and Unknown
         /// for a name with other than letters, digits, spaces, '.', '_' and
-        /// '-'. With
-        /// --own-p2pool, the operator line of P2Pool, which P2Pool fits the
-        /// same way.
+        /// '-'. With --own-p2pool, the operator line of P2Pool, which P2Pool
+        /// fits the same way.
         #[arg(long, value_name = "TEXT")]
         pool_tag: Option<String>,
         /// The share difficulty every device starts at (default 4096), for
