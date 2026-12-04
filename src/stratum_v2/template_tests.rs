@@ -859,15 +859,15 @@ fn job_declaration_jobs_carry_the_commitment_and_the_pool_rule_accepts_them() {
 }
 
 // What: under a Job Declaration plan whose pool names a share chain, the
-// coinbase script carries the chain's tag as one push right after the
-// height, in place of the pool's name, with the node's flags after it when
-// they fit beside the whole extranonce: in a custom job's prefix, the
-// declared coinbase and the local devices' coinbases alike, and the chain
-// line reads back from it. Without the tag every byte is as before: the
-// node's flags, then the pool's name.
+// coinbase script carries the share-chain tag as one push right after the
+// height, in place of the pool name, with the coinbase flags of the node
+// after it when they fit beside the whole extranonce: in the prefix of a
+// custom job, the declared coinbase and the coinbases of the local devices
+// alike, and the chain line reads back from it. Without the tag every byte
+// is as before: the flags of the node, then the pool name.
 // Look here if: script_body, script_head or split change.
 #[test]
-fn a_share_chains_tag_takes_the_pool_names_place_in_declared_jobs() {
+fn the_share_chain_tag_replaces_the_pool_name_in_declared_jobs() {
     use super::jd::{plan::JdPlan, share_chain, token::PoolRates};
     use std::sync::Arc;
     let network = MiningNetwork::Chipnet;
@@ -882,7 +882,7 @@ fn a_share_chains_tag_takes_the_pool_names_place_in_declared_jobs() {
     let height = template.height_push();
     let plain = [height.as_slice(), &[1, 2], b"/MyPool/"].concat();
     assert_eq!(template.script_head(), plain);
-    // BCH P2Pool's compact layout: a 4-byte prefix and 8 rolled bytes.
+    // The compact layout of BCH P2Pool: a 4-byte prefix and 8 rolled bytes.
     let plan = JdPlan {
         serial: 1,
         upstream_prefix: vec![0xee; 4],

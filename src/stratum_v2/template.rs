@@ -42,7 +42,7 @@ pub struct BchTemplate {
     /// minimum-difficulty blocks (Chipnet); see `stale_bits`.
     pub parent_time: Option<u32>,
     coinbase_flags: Vec<u8>,
-    /// The pool's name (`--pool-tag`), after the node's flags.
+    /// The pool name (`--pool-tag`), after the coinbase flags of the node.
     pool_name: Vec<u8>,
     /// Shared, so a template's copies (with tokens, a plan or a
     /// pool's name) and the jobs a pool checks for Job Declaration clients
@@ -697,27 +697,27 @@ impl BchTemplate {
         self.p2pool_donation.as_ref()
     }
 
-    /// The coinbase script's head: the BIP34 height push and
-    /// `script_body`; a custom job's `coinbase_prefix`.
+    /// The head of the coinbase script: the BIP34 height push and
+    /// `script_body`; the `coinbase_prefix` of a custom job.
     pub fn script_head(&self) -> Vec<u8> {
         let mut head = height_script(self.height);
         head.extend(self.script_body());
         head
     }
 
-    // The share chain's tag in declared jobs
+    // The share-chain tag in declared jobs
     // What: under a Job Declaration plan whose pool names a share chain
-    // (`JdPlan::coinbase_tag`), the coinbase script carries the chain's tag
-    // as one data push right after the height, in place of the pool's name;
-    // the node's flags follow it when they fit beside the whole extranonce.
-    // Every coinbase of the template, the declared one and the local
-    // devices', carries the same bytes.
-    // Why: a BCH P2Pool v2 pool attributes a declared job's blocks to its
-    // share chain only by that tag (`jd::share_chain`); its own jobs carry
-    // it in the same place.
-    // Look here if: the pool warns that explorers will not attribute a
-    // declared job's blocks, or a declared coinbase differs from the local
-    // devices'.
+    // (`JdPlan::coinbase_tag`), the coinbase script carries the share-chain
+    // tag as one data push right after the height, in place of the pool
+    // name; the coinbase flags of the node follow it when they fit beside
+    // the whole extranonce. Every coinbase of the template, the declared one
+    // and those of the local devices, carries the same bytes.
+    // Why: a BCH P2Pool v2 pool attributes the blocks of a declared job to
+    // its share chain only by that tag (`jd::share_chain`); its own jobs
+    // carry it in the same place.
+    // Look here if: the pool warns that explorers will not attribute the
+    // blocks of a declared job, or a declared coinbase differs from those of
+    // the local devices.
     /// The coinbase script after the height push and before the extranonce.
     fn script_body(&self) -> Vec<u8> {
         let Some((plan, tag)) = self
@@ -875,7 +875,7 @@ impl BchTemplate {
     /// block built from this template, after the node's flags and before the
     /// extranonce; the coinbase script stays within 100 bytes, which
     /// `coinbase_with_payout` checks. Under a plan whose pool names a share
-    /// chain, the chain's tag takes its place (`script_body`).
+    /// chain, the share-chain tag takes its place (`script_body`).
     pub fn tag(&mut self, tag: &[u8]) {
         self.pool_name.extend_from_slice(tag);
     }

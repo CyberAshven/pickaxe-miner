@@ -337,27 +337,27 @@ counts as the overview line below.
   `PushSolution`, so the pool's node gets it too.
 - A pool that runs a share chain (BCH P2Pool v2) names it in the coinbase
   tag of its jobs: one data push of `P2Poolv2`, an operator line, a node line
-  and a chain line, split by 0x0F, which explorers read to tell the chain's
-  blocks from others. Before the plan, the client waits up to 10 seconds for
-  the pool's first job on the channel and reads its chain line. Every
+  and a chain line, split by 0x0F, which explorers read to tell the blocks of
+  the chain from others. Before the plan, the client waits up to 10 seconds
+  for the first job of the pool on the channel and reads its chain line. Every
   coinbase of the plan, declared and local, then carries the same tag right
   after the height, in place of `--pool-tag`:
   - the operator line from `--pool-tag` (taken with `--upstream` only with
     `--job-declaration`): spaces at its ends dropped, cut to 24 characters,
     and `Unknown` for none, for `P2Poolv2`, or for a name with other than
     letters, digits, spaces, `.`, `_` and `-` or with a word that may be an
-    address, with a warning at start. The setup's Join a pool has no Pool
+    address, with a warning at start. Join a pool in the setup has no Pool
     name row, so its declared jobs name `Unknown`;
-  - the node line from your node's client and version, as P2Pool fills its
-    own: `Bitcoin Cash Node 29.2.1` is written `Bitcoin Cash Nod 29.2.1`, the
+  - the node line from the client and version of your node, as P2Pool fills
+    its own: `Bitcoin Cash Node 29.2.1` is written `Bitcoin Cash Nod 29.2.1`, the
     version whole and the name cut to fit 23 characters, and `Unknown`
     without a client the rules take;
-  - the chain line copied from the pool's job, never computed here.
+  - the chain line copied from the job of the pool, never computed here.
 
-  The node's coinbase flags follow the tag when they fit beside the whole
+  The coinbase flags of the node follow the tag when they fit beside the whole
   extranonce. No name is ever refused. A pool whose first job names no
-  chain, or that sends none in time, gets `--pool-tag` as on this server's
-  own coinbases.
+  chain, or that sends none in time, gets `--pool-tag` as on the coinbases
+  of this server.
 - A refusal for a race at a new block (`stale-chain-tip`) only drops that
   template. The fourth other refusal in a row on one parent, a refused custom
   job, 5 rejected shares among the last 20 sent (not counting races at a new

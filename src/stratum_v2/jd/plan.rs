@@ -34,9 +34,9 @@ pub struct JdPlan {
     /// leaves for the pool to check; a Coinbase-only plan merge-mines no
     /// token.
     pub full_template: bool,
-    /// The share chain's tag (`share_chain::tag_push`) when the pool's jobs
-    /// name one: the coinbase script carries it right after the height, in
-    /// place of the pool's name.
+    /// The share-chain tag (`share_chain::tag_push`) when the jobs of the
+    /// pool name a share chain: the coinbase script carries it right after
+    /// the height, in place of the pool name.
     pub coinbase_tag: Option<Vec<u8>>,
 }
 

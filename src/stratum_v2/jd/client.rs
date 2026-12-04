@@ -107,7 +107,7 @@ pub struct JdTarget {
     /// P2Pool, when the identity names a donation itself, and once the pool
     /// refused the option.
     pub pickaxe_donation: Option<Arc<RwLock<crate::donation::bch::BchDonation>>>,
-    /// The operator and node lines of a share chain's tag, for a pool whose
+    /// The operator and node lines of a share-chain tag, for a pool whose
     /// jobs name one (`share_chain`).
     pub tag_lines: share_chain::Lines,
 }
@@ -637,19 +637,19 @@ fn uplink(
     }
     let compact = rollable < JD_ROLLABLE;
     // The share chain the pool names
-    // What: before the plan, the client waits for the pool's first job on
-    // the channel, up to the answer deadline, and reads the chain line of
-    // its coinbase tag (`share_chain::chain_line`). With one, the plan's jobs
-    // carry the chain's tag with this server's operator and node lines
-    // (`JdTarget::tag_lines`) right after the height, in place of the pool's
-    // name; a pool whose job names no chain, or that sends none in time,
-    // gets the pool's name as before. A target or a group set on the way is
-    // kept.
-    // Why: a BCH P2Pool v2 pool attributes a declared job's blocks to its
-    // share chain only by that tag, and the chain line is the pool's to
-    // name, never computed here.
+    // What: before the plan, the client waits for the first job of the pool
+    // on the channel, up to the answer deadline, and reads the chain line
+    // of its coinbase tag (`share_chain::chain_line`). With one, the jobs of
+    // the plan carry the share-chain tag with the operator and node lines
+    // of this server (`JdTarget::tag_lines`) right after the height, in
+    // place of the pool name; a pool whose job names no chain, or that
+    // sends none in time, gets the pool name as before. A target or a group
+    // set on the way is kept.
+    // Why: a BCH P2Pool v2 pool attributes the blocks of a declared job to
+    // its share chain only by that tag, and the pool names the chain line;
+    // it is never computed here.
     // Look here if: the pool warns that explorers will not attribute the
-    // declared jobs' blocks, or a session starts late.
+    // blocks of declared jobs, or a session starts late.
     let extranonce = prefix.len() + rollable;
     let coinbase_tag = first_chain(
         &mut replies,
@@ -1524,7 +1524,7 @@ fn setup(
     }
 }
 
-/// The chain line of the pool's first job on the channel (`channel` or its
+/// The chain line of the first job of the pool on the channel (`channel` or its
 /// `group`), within `ANSWER_TIMEOUT`: `None` for a job that names none, or
 /// no job in time. A target or a group the pool sets on the way is kept; a
 /// pool that closes the channel ends the session.
@@ -2607,13 +2607,13 @@ mod tests {
     }
 
     // What: before its plan, the client reads the chain line from the
-    // pool's first job on its channel or group, keeping a target and a
-    // group the pool sets on the way and passing over another channel's
-    // job; a first job without a share chain's tag names none; a pool that
-    // closes the channel ends the session.
+    // first job of the pool on its channel or group, keeping a target and a
+    // group the pool sets on the way and passing over the job of another
+    // channel; a first job without a share-chain tag names none; a pool
+    // that closes the channel ends the session.
     // Why: a P2Pool pool names its chain in its jobs, and the declared jobs
     // copy it (`share_chain`).
-    // Look here if: declared jobs at a P2Pool pool lack the chain's tag.
+    // Look here if: declared jobs at a P2Pool pool lack the share-chain tag.
     #[test]
     fn the_chain_comes_from_the_pools_first_job() {
         let secret = [7; 32];

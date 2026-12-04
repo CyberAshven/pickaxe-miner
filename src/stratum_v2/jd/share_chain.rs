@@ -3,11 +3,11 @@
 //!
 //! A pool that runs a share chain names it in the coinbase of every job it
 //! builds: one data push of lines split by 0x0F, `P2Poolv2`, an operator
-//! line, a node line and a chain line. Explorers read it to tell the chain's
-//! blocks from others. A job declared there carries the same tag, with this
-//! server's operator and node lines and the pool's chain line, copied from
-//! the pool's job and never computed here. The lines follow the pool's name
-//! rules, so the pool reads them as it reads its own, and a name is cut to
+//! line, a node line and a chain line. Explorers read it to tell the blocks
+//! of the chain from others. A job declared there carries the same tag, with
+//! the operator and node lines of this server and the chain line of the
+//! pool, copied from its job and never computed here. The lines follow the
+//! name rules of the pool, so the pool reads them as it reads its own, and a name is cut to
 //! fit or replaced by `Unknown`, never refused.
 
 /// The first line of every tag.
@@ -31,7 +31,7 @@ const ADDRESS_LIKE_WORD: usize = 20;
 const BASE58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const CASHADDR: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
-/// Version, the one input's count, its null outpoint and the one-byte
+/// Version, the count of the one input, its null outpoint and the one-byte
 /// length of a scriptSig of at most 100 bytes.
 const SCRIPT_OFFSET: usize = 4 + 1 + 36 + 1;
 /// The longest coinbase scriptSig BCH takes.
@@ -112,7 +112,7 @@ pub fn operator_line(name: &str) -> Fitted {
             line: UNKNOWN.into(),
             change: Some(format!(
                 "{trimmed:?} has a character other than letters, digits, spaces, '.', '_' and \
-                 '-', or a word that may be an address: a share chain's operator line is \
+                 '-', or a word that may be an address: the operator line of a share chain is \
                  {UNKNOWN}"
             )),
         };
@@ -120,12 +120,12 @@ pub fn operator_line(name: &str) -> Fitted {
     Fitted {
         line: line.into(),
         change: (line != trimmed).then(|| {
-            format!("{trimmed:?} is cut to {line:?}, the {MAX_OPERATOR} characters of a share chain's operator line")
+            format!("{trimmed:?} is cut to {line:?}, the {MAX_OPERATOR} characters of the operator line of a share chain")
         }),
     }
 }
 
-/// The node line from the node's client and version, such as "Bitcoin Cash
+/// The node line from the client and version of the node, such as "Bitcoin Cash
 /// Node 29.2.1", as the pool fills its own: a longer one keeps the version
 /// whole and cuts the name; the name alone when the version breaks the rules;
 /// `Unknown` without a client the rules take.
@@ -159,7 +159,7 @@ pub fn node_line(client: Option<&str>) -> String {
     }
 }
 
-/// The tag with `lines` and the pool's `chain` line, as one data push: its
+/// The tag with `lines` and the `chain` line of the pool, as one data push: its
 /// length, then `P2Poolv2 0x0F <operator> 0x0F <node> 0x0F <chain>`. A line
 /// that breaks the rules is written empty, so the rest still counts.
 pub fn tag_push(lines: &Lines, chain: &str) -> Vec<u8> {
@@ -185,7 +185,7 @@ pub fn fits(push: &[u8], extranonce: usize) -> bool {
     MAX_HEIGHT_PUSH + push.len() + extranonce <= MAX_SCRIPT
 }
 
-/// The chain line of a pool job's coinbase, split around its whole
+/// The chain line in the coinbase of a pool job, split around its whole
 /// extranonce of `extranonce` bytes: the first data push of its scriptSig
 /// that is a tag with a chain line the rules take. `None` for a job without
 /// one and for a coinbase that cannot be read.
@@ -256,7 +256,7 @@ mod tests {
     use super::*;
 
     /// A coinbase prefix and suffix whose scriptSig is `head`, an
-    /// extranonce of `extranonce` bytes and `tail`, as a pool's job splits
+    /// extranonce of `extranonce` bytes and `tail`, as the job of a pool splits
     /// it.
     fn job(head: &[u8], extranonce: usize, tail: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let mut prefix = 2u32.to_le_bytes().to_vec();
@@ -281,12 +281,12 @@ mod tests {
         )
     }
 
-    // What: the chain line is read from the tag push of a pool's job,
+    // What: the chain line is read from the tag push of a pool job,
     // before the extranonce and after it, through every push size opcode
     // and past pushes that hold no tag.
     // Why: the pool writes its tag where its coinbase layout puts it; the
     // declared job copies its chain line.
-    // Look here if: a job declared to a P2Pool pool lacks the chain's tag.
+    // Look here if: a job declared to a P2Pool pool lacks the share-chain tag.
     #[test]
     fn the_chain_line_is_read_from_a_pools_job() {
         let height = [3, 0x15, 0xf9, 0x04];
@@ -364,9 +364,10 @@ mod tests {
     // What: the operator line is `--pool-tag` trimmed and cut to 24
     // characters; `Unknown` when nothing is left, for `P2Poolv2` and for a
     // name the rules leave out, with what was done for a warning.
-    // Why: the pool's own operator line follows the same rules; a name never
+    // Why: the operator line of the pool follows the same rules; a name never
     // stops the server.
-    // Look here if: a declared job's operator line differs from the pool's.
+    // Look here if: the operator line of a declared job differs from the one
+    // the pool writes.
     #[test]
     fn the_operator_line_is_cut_to_fit_or_unknown() {
         let fitted = |name: &str| operator_line(name);
@@ -399,13 +400,13 @@ mod tests {
         }
     }
 
-    // What: the node line is the node's client and version; a longer one
+    // What: the node line is the client and version of the node; a longer one
     // keeps the version whole and cuts the name; the name alone for a
     // version the rules leave out; `Unknown` with no client or one the rules
     // leave out.
     // Why: the pool fills its own node line the same way, so neither line
     // is ever empty.
-    // Look here if: a declared job's node line is empty or names no node.
+    // Look here if: the node line of a declared job is empty or names no node.
     #[test]
     fn the_node_line_is_filled_from_the_node() {
         for (client, line) in [
@@ -429,10 +430,10 @@ mod tests {
     // and chain lines split by 0x0F; a line that breaks the rules is written
     // empty; the longest lines fill 64 bytes, fit a scriptSig beside a
     // 12-byte extranonce and read back.
-    // Why: the pool checks a declared job's tag with these rules and reads
-    // its chain line from it.
-    // Look here if: the pool warns that it will not attribute a declared
-    // job's blocks.
+    // Why: the pool checks the tag of a declared job with these rules and
+    // reads its chain line from it.
+    // Look here if: the pool warns that it will not attribute the blocks of
+    // a declared job.
     #[test]
     fn the_tag_is_one_push_that_reads_back() {
         let push = tag_push(

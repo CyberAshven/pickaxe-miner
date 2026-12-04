@@ -1360,7 +1360,7 @@ fn serve(
 // P2Pool (a Public Solo Endpoint mines your node, whose templates do not
 // fail over); with your own P2Pool, the fee only from the coinbase (P2Pool
 // pays it in each block) and no Job Declaration from miners (P2Pool builds
-// the jobs); the pool's name with --upstream only with --job-declaration
+// the jobs); the pool name with --upstream only with --job-declaration
 // (without it the pool builds the blocks).
 // Look here if: a Pool-mode command is refused, or a Public Solo Endpoint
 // takes fallback pools.
@@ -4204,7 +4204,7 @@ mod tests {
             "--accept-job-declaration"
         ]))
         .is_err());
-        // The pool's name at a pool only where this server builds the
+        // The pool name at a pool only where this server builds the
         // blocks: with Job Declaration.
         let at_pool = ["--upstream", "pool.example:3336", "--pool-tag", "MyPool"];
         assert!(check_pool_flags(&serve(&at_pool))
