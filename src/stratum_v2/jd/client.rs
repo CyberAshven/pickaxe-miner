@@ -13,6 +13,7 @@ use super::{
     codec::{parse_outputs, serialize_outputs},
     payouts::{exact_coinbase, PayoutAsk, Payouts, PAYOUT_RESTARTS},
     plan::JdPlan,
+    share_chain,
     token::PxToken,
     ForwardShare, JdMode, JD_COMPACT_ROLLABLE, JD_ROLLABLE, MAX_DECLARED_TXS,
 };
@@ -106,6 +107,9 @@ pub struct JdTarget {
     /// P2Pool, when the identity names a donation itself, and once the pool
     /// refused the option.
     pub pickaxe_donation: Option<Arc<RwLock<crate::donation::bch::BchDonation>>>,
+    /// The operator and node lines of a share chain's tag, for a pool whose
+    /// jobs name one (`share_chain`).
+    pub tag_lines: share_chain::Lines,
 }
 
 // The miner's donation at a Pickaxe pool
@@ -632,6 +636,31 @@ fn uplink(
         return Err("the pool's extranonce space is too small for Job Declaration".into());
     }
     let compact = rollable < JD_ROLLABLE;
+    // The share chain the pool names
+    // What: before the plan, the client waits for the pool's first job on
+    // the channel, up to the answer deadline, and reads the chain line of
+    // its coinbase tag (`share_chain::chain_line`). With one, the plan's jobs
+    // carry the chain's tag with this server's operator and node lines
+    // (`JdTarget::tag_lines`) right after the height, in place of the pool's
+    // name; a pool whose job names no chain, or that sends none in time,
+    // gets the pool's name as before. A target or a group set on the way is
+    // kept.
+    // Why: a BCH P2Pool v2 pool attributes a declared job's blocks to its
+    // share chain only by that tag, and the chain line is the pool's to
+    // name, never computed here.
+    // Look here if: the pool warns that explorers will not attribute the
+    // declared jobs' blocks, or a session starts late.
+    let extranonce = prefix.len() + rollable;
+    let coinbase_tag = first_chain(
+        &mut replies,
+        stop,
+        channel,
+        &mut group,
+        &mut pool_target,
+        extranonce,
+    )?
+    .map(|chain| share_chain::tag_push(&target.tag_lines, &chain))
+    .filter(|push| share_chain::fits(push, extranonce));
     let mut requests = 0u32;
     for _ in 0..TOKENS_AHEAD {
         allocate(&login, &mut jd, &mut requests)?;
@@ -691,6 +720,7 @@ fn uplink(
         p2pool,
         payouts,
         full_template: full,
+        coinbase_tag,
     });
     if !plan.is_valid() {
         return Err("the pool's token names outputs it does not list, or rates over 100%".into());
@@ -1494,6 +1524,53 @@ fn setup(
     }
 }
 
+/// The chain line of the pool's first job on the channel (`channel` or its
+/// `group`), within `ANSWER_TIMEOUT`: `None` for a job that names none, or
+/// no job in time. A target or a group the pool sets on the way is kept; a
+/// pool that closes the channel ends the session.
+fn first_chain(
+    replies: &mut Receiver,
+    stop: &AtomicBool,
+    channel: u32,
+    group: &mut u32,
+    pool_target: &mut Hash,
+    extranonce: usize,
+) -> Result<Option<String>, String> {
+    let deadline = Instant::now() + ANSWER_TIMEOUT;
+    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+        let Some(mut frame) = replies.receive(Duration::from_millis(100))? else {
+            continue;
+        };
+        let header = frame.header();
+        let Ok(message) = Mining::try_from((header.msg_type(), frame.payload())) else {
+            continue;
+        };
+        match message {
+            Mining::NewExtendedMiningJob(job) if addressed_to(job.channel_id, channel, *group) => {
+                return Ok(share_chain::chain_line(
+                    job.coinbase_tx_prefix.as_ref(),
+                    job.coinbase_tx_suffix.as_ref(),
+                    extranonce,
+                ));
+            }
+            Mining::SetTarget(set) if addressed_to(set.channel_id, channel, *group) => {
+                *pool_target =
+                    <Hash>::try_from(set.target.as_ref()).map_err(|_| "malformed target")?;
+            }
+            Mining::SetGroupChannel(set) => {
+                if set.channel_ids.iter().any(|id| *id == channel) {
+                    *group = set.group_channel_id;
+                }
+            }
+            Mining::CloseChannel(close) if addressed_to(close.channel_id, channel, *group) => {
+                return Err("the pool closed the Job Declaration channel".into());
+            }
+            _ => (),
+        }
+    }
+    Ok(None)
+}
+
 /// The pool's next frame within `ANSWER_TIMEOUT`.
 fn answer(receiver: &mut Receiver, stop: &AtomicBool) -> Result<SerializedFrame, String> {
     let deadline = Instant::now() + ANSWER_TIMEOUT;
@@ -1820,6 +1897,7 @@ mod tests {
             required: false,
             pickaxe_donation: donation
                 .map(|bps| Arc::new(RwLock::new(BchDonation::try_from(bps).unwrap()))),
+            tag_lines: Default::default(),
         };
         assert_eq!(target(None).login(), "bchtest:qq.rig");
         assert_eq!(
@@ -2022,6 +2100,7 @@ mod tests {
             p2pool: None,
             payouts: None,
             full_template: true,
+            coinbase_tag: None,
         })));
         donor.status.acknowledged.store(6, Ordering::Relaxed);
         assert_eq!(handle.acknowledged(), 7);
@@ -2091,6 +2170,7 @@ mod tests {
             p2pool_prepare_api: Some("http://127.0.0.1:1/jd_prepare".into()),
             required: true,
             pickaxe_donation: None,
+            tag_lines: Default::default(),
         };
         let (handle, _worker) = spawn_p2pool(
             vec![target],
@@ -2197,6 +2277,7 @@ mod tests {
                 p2pool_prepare_api: Some(config["api"].as_str().unwrap().into()),
                 required: true,
                 pickaxe_donation: None,
+                tag_lines: Default::default(),
             };
             let session_stop = Arc::new(AtomicBool::new(false));
             let guard = Stop(session_stop.clone());
@@ -2336,6 +2417,7 @@ mod tests {
             p2pool: None,
             payouts: None,
             full_template: true,
+            coinbase_tag: None,
         }));
         let mut frames = declaration(7, &[1; 26], &large, true).unwrap();
         assert_eq!(frames.len(), 2);
@@ -2521,6 +2603,119 @@ mod tests {
                 },
                 "{case}"
             );
+        }
+    }
+
+    // What: before its plan, the client reads the chain line from the
+    // pool's first job on its channel or group, keeping a target and a
+    // group the pool sets on the way and passing over another channel's
+    // job; a first job without a share chain's tag names none; a pool that
+    // closes the channel ends the session.
+    // Why: a P2Pool pool names its chain in its jobs, and the declared jobs
+    // copy it (`share_chain`).
+    // Look here if: declared jobs at a P2Pool pool lack the chain's tag.
+    #[test]
+    fn the_chain_comes_from_the_pools_first_job() {
+        let secret = [7; 32];
+        let public = crate::stratum_v2::server::authority_public(&secret).unwrap();
+        let job = |channel_id: u32, head: &[u8]| {
+            let mut prefix = 2u32.to_le_bytes().to_vec();
+            prefix.push(1);
+            prefix.extend([0; 32]);
+            prefix.extend([0xff; 4]);
+            prefix.push((head.len() + 12) as u8);
+            prefix.extend(head);
+            let mut suffix = u32::MAX.to_le_bytes().to_vec();
+            suffix.extend([1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x51, 0, 0, 0, 0]);
+            mining(Mining::NewExtendedMiningJob(NewExtendedMiningJob {
+                channel_id,
+                job_id: 1,
+                ntime_start: binary_sv2::Sv2Option::new(None),
+                version: 0x2000_0000,
+                version_rolling_allowed: true,
+                merkle_path: Vec::<binary_sv2::U256>::new().try_into().unwrap(),
+                coinbase_tx_prefix: prefix.as_slice().try_into().unwrap(),
+                coinbase_tx_suffix: suffix.as_slice().try_into().unwrap(),
+            }))
+            .unwrap()
+        };
+        let mut tagged = vec![3, 0x15, 0xf9, 0x04];
+        tagged.extend(share_chain::tag_push(
+            &share_chain::Lines::default(),
+            "7k2m9q",
+        ));
+        for (case, frames, expected) in [
+            (
+                "tagged",
+                vec![
+                    mining(Mining::SetTarget(SetTarget {
+                        channel_id: 5,
+                        target: (&[0x11; 32]).into(),
+                    }))
+                    .unwrap(),
+                    mining(Mining::SetGroupChannel(SetGroupChannel {
+                        group_channel_id: 9,
+                        channel_ids: vec![5].try_into().unwrap(),
+                    }))
+                    .unwrap(),
+                    job(6, &tagged),
+                    job(9, &tagged),
+                ],
+                Ok(Some("7k2m9q".to_owned())),
+            ),
+            (
+                "untagged",
+                vec![job(
+                    5,
+                    &[
+                        3, 0x15, 0xf9, 0x04, 8, b'/', b'M', b'y', b'P', b'o', b'o', b'l', b'/',
+                    ],
+                )],
+                Ok(None),
+            ),
+            (
+                "closed",
+                vec![mining(Mining::CloseChannel(CloseChannel {
+                    channel_id: 5,
+                    reason_code: "bye".try_into().unwrap(),
+                }))
+                .unwrap()],
+                Err("the pool closed the Job Declaration channel".to_owned()),
+            ),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let (mut send, receive) =
+                    Session::accept_with(stream, &public, &secret, Limits::DEVICE)
+                        .unwrap()
+                        .split();
+                for frame in frames {
+                    send.send(frame).unwrap();
+                }
+                // Kept open until the client has read them.
+                thread::sleep(Duration::from_millis(500));
+                drop((send, receive));
+            });
+            let stream = TcpStream::connect(address).unwrap();
+            let (_pool, mut replies) = Session::initiate_with(stream, public, Limits::DEVICE)
+                .unwrap()
+                .split();
+            let (mut group, mut target) = (0, [0xff; 32]);
+            let chain = first_chain(
+                &mut replies,
+                &AtomicBool::new(false),
+                5,
+                &mut group,
+                &mut target,
+                12,
+            );
+            server.join().unwrap();
+            assert_eq!(chain, expected, "{case}");
+            if case == "tagged" {
+                assert_eq!((group, target), (9, [0x11; 32]));
+            }
         }
     }
 

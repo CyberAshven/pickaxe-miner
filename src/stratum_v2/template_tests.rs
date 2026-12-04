@@ -791,6 +791,7 @@ fn job_declaration_jobs_carry_the_commitment_and_the_pool_rule_accepts_them() {
         p2pool: None,
         payouts: None,
         full_template: true,
+        coinbase_tag: None,
     };
     template.declare(Arc::new(plan.clone()));
     let pool_outputs = plan.outputs(template.coinbase_value);
@@ -855,4 +856,92 @@ fn job_declaration_jobs_carry_the_commitment_and_the_pool_rule_accepts_them() {
     declared.extend(extranonce);
     declared.extend(&parts.suffix);
     assert_eq!(local.bytes, declared);
+}
+
+// What: under a Job Declaration plan whose pool names a share chain, the
+// coinbase script carries the chain's tag as one push right after the
+// height, in place of the pool's name, with the node's flags after it when
+// they fit beside the whole extranonce: in a custom job's prefix, the
+// declared coinbase and the local devices' coinbases alike, and the chain
+// line reads back from it. Without the tag every byte is as before: the
+// node's flags, then the pool's name.
+// Look here if: script_body, script_head or split change.
+#[test]
+fn a_share_chains_tag_takes_the_pool_names_place_in_declared_jobs() {
+    use super::jd::{plan::JdPlan, share_chain, token::PoolRates};
+    use std::sync::Arc;
+    let network = MiningNetwork::Chipnet;
+    let with_flags = |flags: &str| {
+        let mut rpc = rpc_template();
+        rpc["coinbaseaux"] = serde_json::json!({ "flags": flags });
+        let mut template = BchTemplate::from_rpc(&rpc).unwrap();
+        template.tag(b"/MyPool/");
+        template
+    };
+    let mut template = with_flags("0102");
+    let height = template.height_push();
+    let plain = [height.as_slice(), &[1, 2], b"/MyPool/"].concat();
+    assert_eq!(template.script_head(), plain);
+    // BCH P2Pool's compact layout: a 4-byte prefix and 8 rolled bytes.
+    let plan = JdPlan {
+        serial: 1,
+        upstream_prefix: vec![0xee; 4],
+        pad: Vec::new(),
+        compact: true,
+        scripts: vec![vec![0x51]],
+        rates: PoolRates {
+            donation_bps: 0,
+            fee_bps: 0,
+            donation_output: None,
+            fee_output: None,
+        },
+        pool_target: [0xff; 32],
+        p2pool: None,
+        payouts: None,
+        full_template: false,
+        coinbase_tag: None,
+    };
+    let mut untagged = template.clone();
+    untagged.declare(Arc::new(plan.clone()));
+    assert_eq!(untagged.script_head(), plain);
+    let tag = share_chain::tag_push(
+        &share_chain::Lines {
+            operator: "MyPool".into(),
+            node: "Knuth 0.81.0".into(),
+        },
+        "7k2m9q",
+    );
+    let tagged = Arc::new(JdPlan {
+        coinbase_tag: Some(tag.clone()),
+        ..plan
+    });
+    template.declare(tagged.clone());
+    let head = template.script_head();
+    assert_eq!(head, [height.as_slice(), &tag, &[1, 2]].concat());
+    let parts = template.declared_parts().unwrap();
+    assert!(parts.prefix.ends_with(&head));
+    let extranonce = [0x33; 12];
+    let local = template
+        .coinbase_with_aux(
+            network,
+            &payout(),
+            None,
+            &extranonce,
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    let mut declared = parts.prefix.clone();
+    declared.extend(extranonce);
+    declared.extend(&parts.suffix);
+    assert_eq!(local.bytes, declared);
+    assert_eq!(
+        share_chain::chain_line(&parts.prefix, &parts.suffix, 12).as_deref(),
+        Some("7k2m9q")
+    );
+    // Flags that leave the tag no room beside the extranonce are left out.
+    let mut crowded = with_flags(&"ab".repeat(60));
+    crowded.declare(tagged);
+    assert_eq!(crowded.script_head(), [height.as_slice(), &tag].concat());
+    assert!(crowded.declared_parts().is_ok());
 }

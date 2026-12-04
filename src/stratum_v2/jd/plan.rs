@@ -34,6 +34,10 @@ pub struct JdPlan {
     /// leaves for the pool to check; a Coinbase-only plan merge-mines no
     /// token.
     pub full_template: bool,
+    /// The share chain's tag (`share_chain::tag_push`) when the pool's jobs
+    /// name one: the coinbase script carries it right after the height, in
+    /// place of the pool's name.
+    pub coinbase_tag: Option<Vec<u8>>,
 }
 
 impl JdPlan {
@@ -146,6 +150,7 @@ mod tests {
             p2pool: None,
             payouts: None,
             full_template: true,
+            coinbase_tag: None,
         };
         assert!(plan.is_valid());
         assert_eq!(plan.rollable(), 16);

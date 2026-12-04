@@ -3308,6 +3308,7 @@ mod retry_tests {
             })),
             payouts: None,
             full_template: true,
+            coinbase_tag: None,
         });
         let (events, _receive) = mpsc::sync_channel(1);
         let status = Arc::new(JdStatus {
@@ -3428,6 +3429,7 @@ mod retry_tests {
                 p2pool: None,
                 payouts: None,
                 full_template: true,
+                coinbase_tag: None,
             });
             let mut template =
                 BchTemplate::from_rpc(&super::super::template_tests::rpc_template()).unwrap();
@@ -3594,6 +3596,7 @@ mod p2pool_tests {
             p2pool: Some(Arc::new(crate::p2pool::jd::fake::plan(url, owner, tokens))),
             payouts: None,
             full_template: true,
+            coinbase_tag: None,
         })
     }
 

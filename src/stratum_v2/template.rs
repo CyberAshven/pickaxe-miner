@@ -42,6 +42,8 @@ pub struct BchTemplate {
     /// minimum-difficulty blocks (Chipnet); see `stale_bits`.
     pub parent_time: Option<u32>,
     coinbase_flags: Vec<u8>,
+    /// The pool's name (`--pool-tag`), after the node's flags.
+    pool_name: Vec<u8>,
     /// Shared, so a template's copies (with tokens, a plan or a
     /// pool's name) and the jobs a pool checks for Job Declaration clients
     /// hold the same bytes.
@@ -245,6 +247,7 @@ impl BchTemplate {
             coinbase_value,
             parent_time: None,
             coinbase_flags,
+            pool_name: Vec::new(),
             merkle_path: coinbase_path(&transaction_hashes).into(),
             transactions: transactions.into(),
             txids: transaction_hashes.into(),
@@ -339,6 +342,7 @@ impl BchTemplate {
             coinbase_value: provided.value,
             parent_time: None,
             coinbase_flags: prefix[push.len()..].to_vec(),
+            pool_name: Vec::new(),
             transactions: provided.transactions.into(),
             txids: hashes.into(),
             index: Default::default(),
@@ -375,6 +379,7 @@ impl BchTemplate {
             coinbase_value: context.coinbase_value,
             parent_time: context.parent_time,
             coinbase_flags: Vec::new(),
+            pool_name: Vec::new(),
             transactions: Vec::new().into(),
             txids: Vec::new().into(),
             index: Default::default(),
@@ -412,6 +417,7 @@ impl BchTemplate {
             coinbase_value: context.coinbase_value,
             parent_time: context.parent_time,
             coinbase_flags: Vec::new(),
+            pool_name: Vec::new(),
             merkle_path: coinbase_path(&txids).into(),
             transactions: transactions.into(),
             txids: txids.into(),
@@ -452,6 +458,7 @@ impl BchTemplate {
             coinbase_value: 0,
             parent_time: None,
             coinbase_flags: Vec::new(),
+            pool_name: Vec::new(),
             transactions: Vec::new().into(),
             txids: Vec::new().into(),
             index: Default::default(),
@@ -690,12 +697,42 @@ impl BchTemplate {
         self.p2pool_donation.as_ref()
     }
 
-    /// The coinbase script's head: the BIP34 height push, the
-    /// node's flags and the pool's name; a custom job's `coinbase_prefix`.
+    /// The coinbase script's head: the BIP34 height push and
+    /// `script_body`; a custom job's `coinbase_prefix`.
     pub fn script_head(&self) -> Vec<u8> {
         let mut head = height_script(self.height);
-        head.extend_from_slice(&self.coinbase_flags);
+        head.extend(self.script_body());
         head
+    }
+
+    // The share chain's tag in declared jobs
+    // What: under a Job Declaration plan whose pool names a share chain
+    // (`JdPlan::coinbase_tag`), the coinbase script carries the chain's tag
+    // as one data push right after the height, in place of the pool's name;
+    // the node's flags follow it when they fit beside the whole extranonce.
+    // Every coinbase of the template, the declared one and the local
+    // devices', carries the same bytes.
+    // Why: a BCH P2Pool v2 pool attributes a declared job's blocks to its
+    // share chain only by that tag (`jd::share_chain`); its own jobs carry
+    // it in the same place.
+    // Look here if: the pool warns that explorers will not attribute a
+    // declared job's blocks, or a declared coinbase differs from the local
+    // devices'.
+    /// The coinbase script after the height push and before the extranonce.
+    fn script_body(&self) -> Vec<u8> {
+        let Some((plan, tag)) = self
+            .jd
+            .as_ref()
+            .and_then(|plan| plan.coinbase_tag.as_ref().map(|tag| (plan, tag)))
+        else {
+            return [self.coinbase_flags.as_slice(), &self.pool_name].concat();
+        };
+        let mut body = tag.clone();
+        let extranonce = plan.upstream_prefix.len() + plan.rollable();
+        if super::jd::share_chain::fits(&[tag, &self.coinbase_flags[..]].concat(), extranonce) {
+            body.extend_from_slice(&self.coinbase_flags);
+        }
+        body
     }
 
     /// A custom job's template, without transactions.
@@ -837,9 +874,10 @@ impl BchTemplate {
     /// Writes the pool's name (`--pool-tag`) into the coinbase script of every
     /// block built from this template, after the node's flags and before the
     /// extranonce; the coinbase script stays within 100 bytes, which
-    /// `coinbase_with_payout` checks.
+    /// `coinbase_with_payout` checks. Under a plan whose pool names a share
+    /// chain, the chain's tag takes its place (`script_body`).
     pub fn tag(&mut self, tag: &[u8]) {
-        self.coinbase_flags.extend_from_slice(tag);
+        self.pool_name.extend_from_slice(tag);
     }
 
     /// Attaches the token set to merge-mine in jobs built from this template.
@@ -1023,7 +1061,7 @@ impl BchTemplate {
             return Err("extranonce exceeds coinbase budget".into());
         }
         let mut script = height_script(self.height);
-        script.extend_from_slice(&self.coinbase_flags);
+        script.extend(self.script_body());
         script.extend_from_slice(extranonce);
         // Keep coinbases at least 100 bytes, valid before and after BCH's
         // minimum-transaction-size change. This is not a block-size cap.
@@ -1128,7 +1166,7 @@ impl BchTemplate {
         let offset = if self.is_safa() {
             1 + TAG.len()
         } else {
-            4 + 1 + 32 + 4 + 1 + height_script(self.height).len() + self.coinbase_flags.len()
+            4 + 1 + 32 + 4 + 1 + height_script(self.height).len() + self.script_body().len()
         };
         CoinbaseParts {
             prefix: coinbase.bytes[..offset].to_vec(),

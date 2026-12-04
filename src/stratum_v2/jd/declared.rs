@@ -429,6 +429,7 @@ pub(in crate::stratum_v2) mod tests {
                 p2pool: None,
                 payouts: None,
                 full_template: true,
+                coinbase_tag: None,
             }));
             let parts = template.declared_parts().unwrap();
             let shape = CoinbaseShape::parse(&parts.prefix, &parts.suffix).unwrap();

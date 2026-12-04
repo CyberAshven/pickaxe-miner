@@ -13,6 +13,7 @@ pub mod payouts;
 pub mod plan;
 pub mod policy;
 pub mod server;
+pub mod share_chain;
 pub mod token;
 
 use super::template::Hash;

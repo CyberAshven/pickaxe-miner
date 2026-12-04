@@ -380,6 +380,7 @@ impl Running {
                 retry: Duration::from_millis(500),
                 mode,
                 pickaxe_donation: donation.map(|rate| Arc::new(std::sync::RwLock::new(rate))),
+                tag_lines: Default::default(),
             }),
             Vec::new(),
         )
@@ -410,6 +411,7 @@ impl Running {
                 retry: Duration::from_millis(500),
                 mode,
                 pickaxe_donation: None,
+                tag_lines: Default::default(),
             }),
             Vec::new(),
         )
@@ -3846,6 +3848,7 @@ fn a_pool_without_job_declaration_leaves_the_local_server_without_work() {
             retry: Duration::from_millis(200),
             mode: super::jd::JdMode::FullTemplate,
             pickaxe_donation: None,
+            tag_lines: Default::default(),
         }],
         stop.clone(),
     );

@@ -2113,6 +2113,7 @@ mod tests {
             p2pool: None,
             payouts: None,
             full_template: true,
+            coinbase_tag: None,
         };
         let mut raw = rpc_template();
         let mut txs = vec![transaction(1), transaction(2), transaction(3)];
@@ -2335,6 +2336,7 @@ mod tests {
             p2pool: None,
             payouts: None,
             full_template: true,
+            coinbase_tag: None,
         };
         template.declare(Arc::new(plan.clone()));
         let template = Arc::new(template);
@@ -2423,6 +2425,7 @@ mod tests {
             p2pool: None,
             payouts: None,
             full_template: true,
+            coinbase_tag: None,
         };
         template.declare(Arc::new(plan.clone()));
         template.set_declaration_id(73);

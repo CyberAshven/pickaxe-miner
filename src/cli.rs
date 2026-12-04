@@ -520,11 +520,14 @@ pub enum StratumV2Command {
         /// The pool's name, written into the coinbase of every block this
         /// server builds, such as /MyPool/: cut to 20 characters, and left
         /// out if it has a character other than printable ASCII; never
-        /// refused. Not with --upstream: the pool there builds the blocks.
-        /// With --own-p2pool, P2Pool's operator line, such as MyPool: P2Pool
-        /// cuts it to 24 characters and writes Unknown for a name with
-        /// other than letters, digits, spaces, '.', '_' and '-'.
-        #[arg(long, value_name = "TEXT", conflicts_with = "upstream")]
+        /// refused. With --upstream only with --job-declaration, where this
+        /// server builds the blocks: at a P2Pool pool, whose jobs name a
+        /// share chain, the operator line of the chain's tag instead, such
+        /// as MyPool, cut to 24 characters, and Unknown for a name with other
+        /// than letters, digits, spaces, '.', '_' and '-'. With
+        /// --own-p2pool, P2Pool's operator line, which P2Pool fits the same
+        /// way.
+        #[arg(long, value_name = "TEXT")]
         pool_tag: Option<String>,
         /// The share difficulty every device starts at (default 4096), for
         /// farms of fast ASICs; vardiff moves each device from there. With
@@ -1819,17 +1822,20 @@ mod tests {
             panic!("serve options missing")
         };
         assert_eq!(pool_tag.as_deref(), Some("/MyPool/"));
+        // A server that declares its own jobs builds the blocks, so it
+        // names them (`check_pool_flags` refuses it without).
         assert!(parse(&[
             "--pool-tag",
-            "/MyPool/",
+            "MyPool",
             "--upstream",
             "pool.example:3336",
             "--upstream-key",
             "key",
+            "--job-declaration",
             "--sv1-listen",
             "0.0.0.0:3333"
         ])
-        .is_err());
+        .is_ok());
     }
 
     #[test]
