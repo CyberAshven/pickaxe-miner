@@ -23,10 +23,12 @@ jobs:
   # Keep the project-owned audit image tested even when no release is due.
   #
   # On a pull request into master or dev the release dry run (release.yml)
-  # builds the scanner image, the portable packages and every HIP code object
-  # from the pull request, so CI leaves those 15 jobs to it there instead of
-  # running them twice for one push. Pushes, manual runs and pull requests
-  # into any other branch still run them here.
+  # builds the scanner image, the portable packages and the discrete HIP code
+  # objects from the pull request, so CI leaves those 14 jobs to it there
+  # instead of running them twice for one push. HIP gfx1036 stays here: it is
+  # a required check of master and dev, and a skipped job would pass it.
+  # Pushes, manual runs and pull requests into any other branch still run
+  # them all here.
   scanner-docker:
     name: Verify scanner Docker image
     if: ${{ github.event_name != 'pull_request' || (github.base_ref != 'master' && github.base_ref != 'dev') }}
@@ -98,8 +100,6 @@ jobs:
 
   hip-gfx1036:
     name: HIP gfx1036 code objects
-    # See scanner-docker above.
-    if: ${{ github.event_name != 'pull_request' || (github.base_ref != 'master' && github.base_ref != 'dev') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 

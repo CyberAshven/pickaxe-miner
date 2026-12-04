@@ -26,8 +26,9 @@ on:
       - ".agents/**"
       - ".github/workflows/release.yml"
   # Every pull request into master or dev, with no path filter: CI (ci.yml)
-  # leaves the scanner image, the portable packages and the HIP code objects
-  # of those pull requests to this dry run, so it must run for all of them.
+  # leaves the scanner image, the portable packages and the discrete HIP code
+  # objects of those pull requests to this dry run, so it must run for all of
+  # them.
   pull_request:
     branches:
       - master
@@ -247,11 +248,6 @@ jobs:
         with:
           ref: ${{ needs.validate.outputs.sha }}
           persist-credentials: false
-
-      # The same check as the CI job of this name, which pull requests into
-      # master and dev leave to this workflow.
-      - name: Test HIP artifact validation
-        run: python3 -m unittest discover -s tools -p 'test_hip_*.py' -v
 
       - name: Install pinned ROCm HIP compiler
         shell: bash
