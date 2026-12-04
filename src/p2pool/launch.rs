@@ -62,8 +62,6 @@ pub const MAX_CUT_BPS: u16 = 1_000;
 /// P2Pool's own donation when the operator sets none: 1% (P2Pool's
 /// default). It is not the Pickaxe donation.
 pub const DEFAULT_DONATION_BPS: u16 = 100;
-/// P2Pool's longest pool signature, in bytes.
-pub const MAX_SIGNATURE_BYTES: usize = 16;
 /// The ZMQ address P2Pool's configuration needs even when it hears of
 /// blocks from the node's P2P port: nothing publishes there, so it never
 /// fires (P2Pool's sample says to leave it as it is then).
@@ -72,10 +70,13 @@ const UNUSED_ZMQ: &str = "tcp://127.0.0.1:28332";
 // The operator's settings in P2Pool's configuration
 // What: the fee (P2Pool's `fee` in basis points and `fee_address`), the
 // pool's signature in its blocks (`pool_signature`) and P2Pool's own
-// donation (`donation`, basis points), each checked against P2Pool's own
-// limits before P2Pool starts.
-// Why: P2Pool refuses to start on a longer signature or a cut above 10%,
-// and pays the fee in the coinbase only; the Pickaxe donation is separate
+// donation (`donation`, basis points). The fee and the donation are checked
+// against the limits of P2Pool before P2Pool starts; the signature goes as
+// given, as P2Pool fits it to its operator line: spaces and slashes at its
+// ends dropped, cut to what the node line leaves (at least 24 characters),
+// and "Unknown" for a name its rules leave out.
+// Why: P2Pool refuses to start on a cut above 10%, and pays the fee in the
+// coinbase only; a name never stops it. The Pickaxe donation is separate
 // and never written here.
 // Look here if: P2Pool's TOML lacks a setting, or P2Pool refuses one.
 /// What the operator of a server running its own P2Pool sets in P2Pool's
@@ -85,7 +86,8 @@ pub struct Operator {
     /// The fee in basis points of what P2Pool's donation leaves, and the
     /// address it pays; `None` takes none.
     pub fee: Option<(u16, String)>,
-    /// The pool's name in the coinbase of the blocks P2Pool builds.
+    /// The pool name in the coinbase of the blocks P2Pool builds, as
+    /// given: P2Pool fits it to its operator line.
     pub signature: Option<String>,
     /// P2Pool's own donation, in basis points (0 to 1,000 in steps of 50).
     pub donation: u16,
@@ -102,9 +104,9 @@ impl Default for Operator {
 }
 
 impl Operator {
-    /// Checks each value against P2Pool's limits: a fee and a donation of
-    /// at most 10%, the donation in 0.5% steps, a signature of at most 16
-    /// printable bytes.
+    /// Checks the fee and the donation against the limits of P2Pool: each
+    /// at most 10%, the donation in 0.5% steps. P2Pool fits the signature;
+    /// it is never refused here.
     pub fn validate(&self) -> Result<(), String> {
         if let Some((bps, address)) = &self.fee {
             if *bps > MAX_CUT_BPS {
@@ -116,17 +118,6 @@ impl Operator {
         }
         if self.donation > MAX_CUT_BPS || !self.donation.is_multiple_of(50) {
             return Err("--p2pool-donation is P2Pool's own donation: 0 to 10 in 0.5 steps".into());
-        }
-        if let Some(signature) = &self.signature {
-            if signature.is_empty()
-                || signature.len() > MAX_SIGNATURE_BYTES
-                || !signature.chars().all(|c| c.is_ascii_graphic() || c == ' ')
-            {
-                return Err(format!(
-                    "--pool-tag is P2Pool's pool signature here: 1 to {MAX_SIGNATURE_BYTES} \
-                     printable characters"
-                ));
-            }
         }
         Ok(())
     }
@@ -966,7 +957,8 @@ mod tests {
     // What: the operator's fee (basis points and address), P2Pool's own
     // donation and the pool signature reach P2Pool's [stratum] table as
     // set; without them the TOML has none of those lines (P2Pool's
-    // defaults). Values over P2Pool's limits are refused before it starts.
+    // defaults). A fee or a donation over the limits of P2Pool is refused
+    // before it starts; the signature goes as given, for P2Pool to fit.
     // Look here if: Operator or `stratum_extra` change.
     #[test]
     fn the_operator_sets_the_fee_donation_and_signature_in_p2pools_config() {
@@ -1006,17 +998,15 @@ mod tests {
             ..Operator::default()
         })
         .contains("at most 10%"));
-        assert!(refused(Operator {
-            signature: Some("seventeen-bytes!!".into()),
-            ..Operator::default()
-        })
-        .contains("1 to 16"));
-        Operator {
-            signature: Some("sixteen-bytes!!!".into()),
-            ..Operator::default()
+        // P2Pool fits the signature itself, so none is refused here.
+        for signature in ["seventeen-bytes!!", "/A Pool Name Longer Than 24/"] {
+            Operator {
+                signature: Some(signature.into()),
+                ..Operator::default()
+            }
+            .validate()
+            .unwrap();
         }
-        .validate()
-        .unwrap();
         for donation in [1050, 125] {
             assert!(refused(Operator {
                 donation,
