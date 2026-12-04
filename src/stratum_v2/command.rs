@@ -405,6 +405,16 @@ fn serve(
             return Err("P2Pool own templates need an upstream, Job Declaration and no pool-template fallback".into());
         }
     }
+    // The pool name under Job Declaration
+    // What: a server that declares its jobs to a pool sends --pool-tag to it
+    // as given, as the operator name (0x5052 or /jd_prepare) of the coinbase
+    // tag a P2Pool pool writes, and writes no name into the coinbases itself.
+    // Why: P2Pool fits the name by the shared tag rules into the scriptSig
+    // it answers, after a head of only the height push and the node's flags.
+    // Look here if: the blocks of a P2Pool pool name no operator, or the
+    // name is refused under Job Declaration.
+    let operator_name = pool_tag.clone().filter(|_| declaring).unwrap_or_default();
+    let pool_tag = pool_tag.filter(|_| !declaring);
     // Where each device's difficulty starts.
     let share_target = match start_difficulty {
         None => compact_target(0x1b0ffff0)?,
@@ -619,7 +629,12 @@ fn serve(
         templates: tp_bound,
         start_difficulty: start_difficulty.unwrap_or(4096),
         join_start_difficulty: pools.first().and_then(|pool| pool.start_difficulty),
-        pool_tag: String::from_utf8_lossy(&pool_tag).into_owned(),
+        // Under Job Declaration, the name sent to the pool.
+        pool_tag: if declaring {
+            operator_name.clone()
+        } else {
+            String::from_utf8_lossy(&pool_tag).into_owned()
+        },
         pools: pool_address.clone(),
         custom_user,
         fee: public.as_ref().and_then(|public| {
@@ -685,6 +700,7 @@ fn serve(
                 pickaxe_donation: (p2pool_prepare_api.is_none()
                     && !super::sv1::names_donation(&pool.identity))
                 .then(|| donation.clone()),
+                operator_name: operator_name.clone(),
             })
             .collect();
         if p2pool_prepare_api.is_some() {
@@ -1338,7 +1354,8 @@ fn serve(
 // P2Pool (a Public Solo Endpoint mines your node, whose templates do not
 // fail over); with your own P2Pool, the fee only from the coinbase (P2Pool
 // pays it in each block) and no Job Declaration from miners (P2Pool builds
-// the jobs).
+// the jobs); the pool name with --upstream only with --job-declaration
+// (without it the pool builds the blocks and is told no name).
 // Look here if: a Pool-mode command is refused, or a Public Solo Endpoint
 // takes fallback pools.
 fn check_pool_flags(action: &StratumV2Command) -> Result<(), String> {
@@ -1348,11 +1365,21 @@ fn check_pool_flags(action: &StratumV2Command) -> Result<(), String> {
         fallback_pool,
         pool_fee_mode,
         accept_job_declaration,
+        upstream,
+        job_declaration,
+        pool_tag,
         ..
     } = action
     else {
         return Ok(());
     };
+    if pool_tag.is_some() && !upstream.is_empty() && job_declaration.is_none() {
+        return Err(
+            "--pool-tag with --upstream needs --job-declaration: without it the pool builds \
+             the blocks"
+                .into(),
+        );
+    }
     if *public && !own_p2pool && !fallback_pool.is_empty() {
         return Err(
             "--fallback-pool with --public needs --own-p2pool: a Public Solo Endpoint mines \
@@ -4124,8 +4151,9 @@ mod tests {
     // and P2Pool's own settings become P2Pool's fee in basis points, fee
     // address, signature and donation; fee modes work and both, a
     // signature over 16 bytes, a fee over 10% and miners' own templates
-    // are refused with --own-p2pool, and fallback pools with --public only
-    // with --own-p2pool.
+    // are refused with --own-p2pool, fallback pools with --public only
+    // with --own-p2pool, and --pool-tag with --upstream only with
+    // --job-declaration.
     // Look here if: `check_pool_flags` or `own_options` change.
     #[test]
     fn pool_mode_flags_reach_p2pools_config_and_what_p2pool_cannot_do_is_refused() {
@@ -4172,6 +4200,12 @@ mod tests {
             "--accept-job-declaration"
         ]))
         .is_err());
+        // The pool name at a pool only with Job Declaration, which sends it.
+        let at_pool = ["--upstream", "pool.example:3336", "--pool-tag", "MyPool"];
+        assert!(check_pool_flags(&serve(&at_pool))
+            .unwrap_err()
+            .contains("--job-declaration"));
+        check_pool_flags(&serve(&[&at_pool[..], &["--job-declaration"]].concat())).unwrap();
         // The operator's settings, as P2Pool takes them.
         config.p2pool = config::SavedP2Pool {
             donation: Some("0.5".parse().unwrap()),

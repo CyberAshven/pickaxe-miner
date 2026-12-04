@@ -3303,6 +3303,7 @@ mod retry_tests {
                 api: "http://127.0.0.1:1/jd_prepare".into(),
                 payout: String::new(),
                 share_owner: String::new(),
+                operator_name: String::new(),
                 tokens: Mutex::new(VecDeque::new()),
                 consumed: std::sync::atomic::AtomicUsize::new(0),
             })),
@@ -3825,6 +3826,34 @@ mod p2pool_tests {
         );
     }
 
+    // What: a P2Pool job carries the scriptSig the helper answered, the
+    // template's head and the tag P2Pool wrote after it: the custom job
+    // declares it, and the coinbase split for devices puts their extranonce
+    // right after it.
+    // Why: P2Pool writes the coinbase tag; a prefix rebuilt from the
+    // template's own head would leave the tag out of the declaration and cut
+    // devices' coinbases in the wrong place.
+    // Look here if: P2Pool refuses the custom job's prefix, or shares on a
+    // P2Pool job fail its check.
+    #[test]
+    fn a_p2pool_job_carries_the_scriptsig_p2pool_answered() {
+        let (url, _requests) = serve(vec![Answer::Valid]);
+        let mut template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        template.declare(p2pool_plan(1, &url, "owner", 1));
+        template.prepare_p2pool().unwrap();
+        let prepared = template.prepared_coinbase().unwrap().clone();
+        let head = template.script_head();
+        assert!(prepared.head.len() > head.len() && prepared.head.starts_with(&head));
+        assert_eq!(template.coinbase_script_prefix(), prepared.head);
+        let parts = template
+            .coinbase_parts(MiningNetwork::Chipnet, &payout(), 12)
+            .unwrap();
+        assert_eq!(
+            (parts.prefix, parts.suffix),
+            (prepared.prefix, prepared.suffix)
+        );
+    }
+
     // What: with the donation session down the miner's own job is published
     // alone; at 0% nothing is prepared or declared for the donation even
     // with its session up; above 0% both coinbases are prepared, each for
@@ -3867,7 +3896,7 @@ mod p2pool_tests {
                 .lock()
                 .unwrap()
                 .drain(..)
-                .map(|(_, owner)| owner)
+                .map(|(_, body)| body["share_owner"].as_str().unwrap_or_default().to_owned())
                 .collect();
             owners.sort();
             owners

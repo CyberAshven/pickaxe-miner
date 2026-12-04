@@ -33,8 +33,15 @@ pub struct PayoutAsk {
     pub previous_hash: Hash,
     /// The template's revenue: its subsidy and fees.
     pub value: u64,
-    /// The coinbase script before the extranonce.
+    /// The coinbase script before the coinbase tag: the height push and the
+    /// node's coinbase flags. The pool's answer starts with it.
     pub head: Vec<u8>,
+    /// The operator's name as configured, which the pool writes the
+    /// coinbase tag from; empty when none.
+    pub operator_name: String,
+    /// The BIP 14 subversion of the node that built the template; empty
+    /// when unknown.
+    pub node_subversion: String,
     /// The whole extranonce's length: the pool channel's prefix and the
     /// rolled bytes.
     pub extranonce: usize,
@@ -51,13 +58,22 @@ pub struct Payouts {
     /// Full-Template is, since exact outputs leave no room for the
     /// commitment (`BchTemplate::payouts`).
     pub local_rates: bool,
+    /// The operator's name every request of the session carries.
+    operator_name: String,
 }
 
 impl Payouts {
     /// The door, and the asks it lets through.
-    pub fn new(local_rates: bool) -> (Self, Receiver<PayoutAsk>) {
+    pub fn new(local_rates: bool, operator_name: String) -> (Self, Receiver<PayoutAsk>) {
         let (asks, receive) = mpsc::sync_channel(4);
-        (Self { asks, local_rates }, receive)
+        (
+            Self {
+                asks,
+                local_rates,
+                operator_name,
+            },
+            receive,
+        )
     }
 
     /// The pool's coinbase for a template, within `PAYOUT_WAIT`.
@@ -69,6 +85,7 @@ impl Payouts {
         previous_hash: Hash,
         value: u64,
         head: Vec<u8>,
+        node_subversion: String,
         extranonce: usize,
         min_time: u32,
     ) -> Result<Prepared, String> {
@@ -80,6 +97,8 @@ impl Payouts {
                 previous_hash,
                 value,
                 head,
+                operator_name: self.operator_name.clone(),
+                node_subversion,
                 extranonce,
                 min_time,
                 reply,
@@ -113,11 +132,13 @@ impl fmt::Debug for Payouts {
 // 1 or 2 and a sequence and lock time that are final for the template;
 // without it, those three zero (the coinbase then takes version 1, sequence
 // 0xffffffff and lock time 0); outputs within the token's reservation,
-// without token data, summing to the template's revenue. The coinbase's
-// outputs are exactly those, its script the head asked with and the
-// extranonce.
+// without token data, summing to the template's revenue; a coinbase prefix
+// that starts with the head asked with. The coinbase's outputs are exactly
+// those, its script the answered prefix (the head and the coinbase tag the
+// pool wrote) and the extranonce, so the job declares that prefix.
 // Why: a malformed answer must not reach devices; Knuth falls back to solo
-// on one, and so does this client.
+// on one, and so does this client. The pool writes the coinbase tag, and
+// its share commitment binds the prefix it answered.
 // Look here if: a pool's payout answer is refused, or a block built from one
 // is refused by the node.
 /// The prepared coinbase of `success` for `ask`, the token's reservation
@@ -163,13 +184,16 @@ pub fn exact_coinbase(
     if sum != Some(ask.value) {
         return Err("the pool's payout outputs do not pay the template's revenue".into());
     }
-    let script = ask.head.len() + ask.extranonce;
+    if !success.coinbase_prefix.starts_with(&ask.head) {
+        return Err("the pool's coinbase prefix does not start with the script head".into());
+    }
+    let script = success.coinbase_prefix.len() + ask.extranonce;
     let mut prefix = version.to_le_bytes().to_vec();
     prefix.push(1);
     prefix.extend([0; 32]);
     prefix.extend([0xff; 4]);
     prefix.push(u8::try_from(script).map_err(|_| "the coinbase script is too long")?);
-    prefix.extend(&ask.head);
+    prefix.extend(&success.coinbase_prefix);
     let mut suffix = sequence.to_le_bytes().to_vec();
     suffix.extend(&success.outputs);
     suffix.extend(locktime.to_le_bytes());
@@ -202,6 +226,8 @@ mod tests {
                 previous_hash: [1; 32],
                 value: 1_000,
                 head: vec![0x01, 0x65, b'j', b'd'],
+                operator_name: String::new(),
+                node_subversion: String::new(),
                 extranonce: 16,
                 min_time: 1_700_000_000,
                 reply,
@@ -209,6 +235,9 @@ mod tests {
             answer,
         )
     }
+
+    /// The head of `ask` and the push of a coinbase tag.
+    const TAGGED: [u8; 8] = [0x01, 0x65, b'j', b'd', 0x03, b't', b'a', b'g'];
 
     fn success(outputs: &[(u64, Vec<u8>)]) -> RequestPayoutOutputsSuccess {
         RequestPayoutOutputsSuccess {
@@ -218,15 +247,18 @@ mod tests {
             sequence: u32::MAX,
             locktime: 0,
             outputs: serialize_outputs(outputs),
+            coinbase_prefix: TAGGED.to_vec(),
         }
     }
 
     // What: an exact answer makes a coinbase of exactly its outputs, with
-    // its version, sequence and lock time around the head and extranonce;
-    // unknown flags, a version outside 1..2, a lock time that is not final,
-    // non-zero fields without EXACT_OUTPUTS, outputs over the reservation,
-    // with token data, or not paying the revenue are refused; without the
-    // flag the coinbase takes version 1, 0xffffffff and 0.
+    // its version, sequence and lock time around the answered prefix (the
+    // head and the tag the pool wrote) and the extranonce; unknown flags, a
+    // version outside 1..2, a lock time that is not final, non-zero fields
+    // without EXACT_OUTPUTS, outputs over the reservation, with token data,
+    // or not paying the revenue, and a prefix that does not start with the
+    // head are refused; without the flag the coinbase takes version 1,
+    // 0xffffffff and 0.
     // Look here if: `exact_coinbase` changes.
     #[test]
     fn exact_outputs_make_the_coinbase_or_are_refused() {
@@ -239,11 +271,12 @@ mod tests {
             (shape.tx_version, shape.sequence, shape.locktime),
             (2, u32::MAX, 0)
         );
-        assert_eq!(shape.head, ask.head);
+        assert_eq!(shape.head, TAGGED);
         assert_eq!(shape.extranonce_len(), 16);
         let bytes = shape.coinbase(&[7; 16]).unwrap();
         assert_eq!(bytes[..4], 2u32.to_le_bytes());
-        assert_eq!(bytes[41], 4 + 16);
+        assert_eq!(bytes[41], 8 + 16);
+        assert_eq!(bytes[42..50], TAGGED);
         // A lock time below the height with another sequence is final.
         let timed = RequestPayoutOutputsSuccess {
             sequence: 0xffff_fffe,
@@ -291,6 +324,20 @@ mod tests {
         assert!(refused(exact.clone(), size - 1).contains("reservation"));
         assert!(refused(success(&[(1_000, vec![0xef, 0x01])]), 64).contains("CashTokens"));
         assert!(refused(success(&[(999, vec![0x51])]), 64).contains("revenue"));
+        // The tag in place of the node's flags, or before the height push.
+        for prefix in [
+            vec![0x01, 0x65, 0x03, b't', b'a', b'g'],
+            [&[0x03, b't', b'a', b'g'][..], &ask.head].concat(),
+        ] {
+            assert!(refused(
+                RequestPayoutOutputsSuccess {
+                    coinbase_prefix: prefix,
+                    ..exact.clone()
+                },
+                size
+            )
+            .contains("script head"));
+        }
         let plain = RequestPayoutOutputsSuccess {
             flags: 0,
             version: 0,
