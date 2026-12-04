@@ -3,7 +3,8 @@
 //! until it sends the standard Full-Template Job Declaration, if selected.
 use crate::stratum_v2::extensions::str0_255;
 use crate::stratum_v2::jd::declared::CoinbaseShape;
-use serde::{Deserialize, Serialize};
+use crate::stratum_v2::merge::commitment::AuxCommitment;
+use serde::Deserialize;
 use std::{
     collections::VecDeque,
     sync::{
@@ -46,13 +47,6 @@ pub struct Prepared {
     pub coinbase: CoinbaseShape,
 }
 
-#[derive(Serialize)]
-struct Auxiliary {
-    merkle_root: [u8; 32],
-    tree_size: u32,
-    nonce: u32,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
@@ -91,7 +85,7 @@ impl Plan {
         value: u64,
         head: &[u8],
         node_subversion: &str,
-        auxiliary: Option<([u8; 32], u32, u32)>,
+        auxiliary: Option<AuxCommitment>,
     ) -> Result<Prepared, String> {
         let token = self
             .tokens
@@ -105,25 +99,17 @@ impl Plan {
         if token.first() != Some(&1) || !(65..=255).contains(&token.len()) {
             return Err("unsupported BCH P2Pool job token".into());
         }
-        let aux = auxiliary.map_or(
-            Auxiliary {
-                merkle_root: [0; 32],
-                tree_size: 0,
-                nonce: 0,
-            },
-            |(merkle_root, tree_size, nonce)| Auxiliary {
-                merkle_root,
-                tree_size,
-                nonce,
-            },
-        );
+        // The merge-mining commitment as P2Pool's MergeMiningCommitment
+        // reads it: the root as hashed, the tree height and the salt.
+        let aux = auxiliary.unwrap_or(AuxCommitment::EMPTY);
         // The names as 0x5052 carries them (STR0_255).
         let body = serde_json::to_vec(&serde_json::json!({
             "version":2,"token":hex::encode(&token),"payout":self.payout,
             "share_owner":self.share_owner,"height":height,"nbits":bits,"coinbase_value":value,
             "previous_hash":hex::encode(previous_hash.iter().rev().copied().collect::<Vec<_>>()),
             "script_head":hex::encode(head),"operator_name":str0_255(&self.operator_name),
-            "node_subversion":str0_255(node_subversion),"auxiliary":aux,
+            "node_subversion":str0_255(node_subversion),
+            "auxiliary":{"root":aux.root,"height":aux.height,"salt":aux.salt},
         }))
         .map_err(|_| "cannot encode P2Pool preparation")?;
         let response = super::http::post_json(&self.api, &body, 160_000, PREPARE_DEADLINE)?
@@ -140,7 +126,7 @@ fn validate(
     height: u32,
     value: u64,
     head: &[u8],
-    aux: &Auxiliary,
+    aux: &AuxCommitment,
 ) -> Result<Prepared, String> {
     use sha2::{Digest, Sha256};
     if reply.version != 2
@@ -178,18 +164,11 @@ fn validate(
     {
         return Err("P2Pool preparation changed template revenue or coinbase layout".into());
     }
-    let index = coinbase
-        .outputs
-        .len()
-        .checked_sub(3)
-        .ok_or("P2Pool commitments missing")?;
-    let (amount, script) = &coinbase.outputs[index];
-    let mut expected = vec![0x6a, 44, 0xfa, 0xbe, 0x6d, 0x6d];
-    expected.extend(aux.merkle_root);
-    expected.extend(aux.tree_size.to_le_bytes());
-    expected.extend(aux.nonce.to_le_bytes());
-    if *amount != 0 || *script != expected {
-        return Err("P2Pool preparation changed the aux commitment".into());
+    // Output 0 is the merge-mining commitment every BCH coinbase P2Pool
+    // builds carries (common format v2, `merge::commitment`): the one asked.
+    match coinbase.outputs.first() {
+        Some((0, script)) if script.as_slice() == aux.script().as_slice() => {}
+        _ => return Err("P2Pool preparation changed the aux commitment".into()),
     }
     // Whose coinbase this is
     // The reply names no payout or share owner, and the share commitment
@@ -217,7 +196,7 @@ mod tests {
     /// the push of its coinbase tag (here "tag").
     const TAGGED: [u8; 6] = [1, 100, 3, b't', b'a', b'g'];
 
-    fn fixture() -> (Reply, Vec<u8>, Auxiliary) {
+    fn fixture() -> (Reply, Vec<u8>, AuxCommitment) {
         let mut token = vec![0; 76];
         token[0] = 1;
         token[33..65].fill(0x37);
@@ -227,12 +206,12 @@ mod tests {
         head.extend(u32::MAX.to_le_bytes());
         head.push((TAGGED.len() + 12) as u8);
         head.extend(TAGGED);
-        let mut aux_script = vec![0x6a, 44, 0xfa, 0xbe, 0x6d, 0x6d];
-        aux_script.extend([0; 40]);
+        // P2Pool's layout: the merge-mining commitment as output 0, the
+        // PPLNS outputs, then its other zero-value outputs.
         let mut tail = 0xffff_fffeu32.to_le_bytes().to_vec();
         tail.extend(serialize_outputs(&[
+            (0, AuxCommitment::EMPTY.script().to_vec()),
             (10000, vec![0x51]),
-            (0, aux_script),
             (0, vec![0x6a, 32]),
             (0, vec![0x6a]),
         ]));
@@ -250,11 +229,7 @@ mod tests {
                 extranonce_size: 12,
             },
             token,
-            Auxiliary {
-                merkle_root: [0; 32],
-                tree_size: 0,
-                nonce: 0,
-            },
+            AuxCommitment::EMPTY,
         )
     }
 
@@ -290,7 +265,7 @@ mod tests {
         let (reply, token, aux) = fixture();
         assert!(validate(reply, &token, 100, 10001, &[1, 100], &aux).is_err());
         let (reply, token, mut aux) = fixture();
-        aux.merkle_root[0] = 1;
+        aux.root[0] = 1;
         assert!(validate(reply, &token, 100, 10000, &[1, 100], &aux).is_err());
         let (mut reply, token, aux) = fixture();
         reply.version = 1;
@@ -364,6 +339,11 @@ mod tests {
         assert_eq!(body["operator_name"], " /MyPool/ ");
         assert_eq!(body["node_subversion"], "/Knuth:1.9.0/");
         assert!(body.get("script_prefix").is_none());
+        // P2Pool's MergeMiningCommitment: root, tree height and salt.
+        assert_eq!(
+            body["auxiliary"],
+            serde_json::json!({"root": vec![0u8; 32], "height": 0, "salt": 0})
+        );
         let mut tagged = vec![1, 100];
         tagged.extend(super::fake::tag_push(" /MyPool/ ", "/Knuth:1.9.0/"));
         assert_eq!(prepared.coinbase.head, tagged);
@@ -510,8 +490,8 @@ pub(crate) mod fake {
     }
 
     /// The exact preparation for `request`: its script head and the fake's
-    /// coinbase tag, its revenue paid to an output naming the share owner,
-    /// the empty aux commitment and two more P2Pool outputs.
+    /// coinbase tag, the empty aux commitment as output 0, its revenue paid
+    /// to an output naming the share owner and two more P2Pool outputs.
     pub(crate) fn reply(request: &serde_json::Value) -> serde_json::Value {
         let token = hex::decode(request["token"].as_str().unwrap_or_default()).unwrap_or_default();
         let height = request["height"].as_u64().unwrap_or_default() as u32;
@@ -532,14 +512,12 @@ pub(crate) mod fake {
         head.extend(u32::MAX.to_le_bytes());
         head.push((prefix.len() + 12) as u8);
         head.extend(&prefix);
-        let mut aux = vec![0x6a, 44, 0xfa, 0xbe, 0x6d, 0x6d];
-        aux.extend([0; 40]);
         let mut pays = vec![0x6a, owner.len().min(64) as u8];
         pays.extend(&owner[..owner.len().min(64)]);
         let mut tail = 0xffff_fffeu32.to_le_bytes().to_vec();
         tail.extend(serialize_outputs(&[
+            (0, AuxCommitment::EMPTY.script().to_vec()),
             (value, pays),
-            (0, aux),
             (0, vec![0x6a, 32]),
             (0, vec![0x6a]),
         ]));
