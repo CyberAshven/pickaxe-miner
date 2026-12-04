@@ -538,6 +538,7 @@ mod tests {
     fn info(chain: &str, blocks: u64, headers: u64, syncing: bool) -> NodeInfo {
         NodeInfo {
             client: "Bitcoin Cash Node 29.1.0".into(),
+            subversion: None,
             chain: chain.into(),
             blocks,
             headers,

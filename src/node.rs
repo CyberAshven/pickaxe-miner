@@ -1449,6 +1449,10 @@ pub struct NodeInfo {
     /// Client and version from the node's user agent, such as
     /// "Bitcoin Cash Node 29.1.0".
     pub client: String,
+    /// The BIP 14 user agent the node reports, such as
+    /// "/Bitcoin Cash Node:29.1.0(EB32.0)/", for the node line of a
+    /// share-chain tag; `None` for a node without getnetworkinfo.
+    pub subversion: Option<String>,
     /// BCHN's chain name: "main" or "chip".
     pub chain: String,
     pub blocks: u64,
@@ -1665,14 +1669,18 @@ fn node_info_timed(url: &str, connect: Duration, read: Duration) -> Result<NodeI
     // node".
     let chain = rpc_call_timed(url, "getblockchaininfo", json!([]), connect, read)?;
     let network = rpc_call_timed(url, "getnetworkinfo", json!([]), connect, read).ok();
-    let client = network
+    let subversion = network
         .as_ref()
         .and_then(|network| network.get("subversion"))
-        .and_then(Value::as_str)
+        .and_then(Value::as_str);
+    let client = subversion
         .and_then(client_from_subversion)
         .unwrap_or_else(|| "BCH node".into());
     Ok(NodeInfo {
         client,
+        // Capped: text from the node, read again by the share-chain tag
+        // rules, which keep only what they take.
+        subversion: subversion.map(|subversion| subversion.chars().take(256).collect()),
         chain: chain
             .get("chain")
             .and_then(Value::as_str)
@@ -2562,6 +2570,10 @@ mod gbt_tests {
         let info = node_info(&url).unwrap();
         server.join().unwrap();
         assert_eq!(info.client, "Bitcoin Cash Node 29.1.0");
+        assert_eq!(
+            info.subversion.as_deref(),
+            Some("/Bitcoin Cash Node:29.1.0(EB32.0)/")
+        );
         assert_eq!(info.network(), Some(crate::config::MiningNetwork::Chipnet));
         assert_eq!(
             info.summary(),

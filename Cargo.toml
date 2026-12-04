@@ -28,7 +28,7 @@ browser-check = ["portable-wgpu"]
 # build since #32; the browser and portable builds choose their own features.
 # The server's device monitoring and control (asic-rs) and the
 # runtime it needs come with it.
-stratum-v2 = ["dep:stratum-core", "dep:asic-rs", "dep:tokio"]
+stratum-v2 = ["dep:stratum-core", "dep:asic-rs", "dep:tokio", "dep:p2poolv2_coinbase_tag"]
 # The OpenCL engine for GPUs the other engines cannot drive
 # (older integrated GPUs, older cards, ARM GPUs). The OpenCL library is loaded
 # at runtime, so builds with it run on machines without one.
@@ -43,6 +43,12 @@ gui-preview = ["gui", "dep:egui_kittest", "dep:image"]
 [dependencies]
 sha2 = "0.11"
 stratum-core = { version = "0.7.0", features = ["translation"], optional = true }
+# The coinbase tag rules of a BCH P2Pool v2 share chain, from the P2Pool
+# repository: no dependencies, the same code a P2Pool node runs, so the jobs
+# the Job Declaration client declares there carry the tag the node writes.
+# Pinned to a commit of CyberAshven/BitcoinCash-p2poolv2#236 until it is
+# merged.
+p2poolv2_coinbase_tag = { version = "0.0.1-alpha", git = "https://github.com/CyberAshven/BitcoinCash-p2poolv2.git", rev = "1ff1e56ffe48caeb04e4c94c14408a4b48153461", optional = true }
 ripemd = "0.2"
 hex = "0.4"
 secp256k1 = { version = "0.33.1", features = ["global-context"] }

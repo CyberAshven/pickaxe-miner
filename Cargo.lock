@@ -4173,6 +4173,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "p2poolv2_coinbase_tag"
+version = "0.0.1-alpha"
+source = "git+https://github.com/CyberAshven/BitcoinCash-p2poolv2.git?rev=1ff1e56ffe48caeb04e4c94c14408a4b48153461#1ff1e56ffe48caeb04e4c94c14408a4b48153461"
+
+[[package]]
 name = "p2poolv2_tui"
 version = "0.0.1-alpha"
 source = "git+https://github.com/CyberAshven/BitcoinCash-p2poolv2.git?rev=b896b251207086b45972172185d8736ae4872527#b896b251207086b45972172185d8736ae4872527"
@@ -4426,6 +4431,7 @@ dependencies = [
  "naga",
  "num-bigint",
  "num-traits",
+ "p2poolv2_coinbase_tag",
  "p2poolv2_tui",
  "pollster",
  "qrcode",

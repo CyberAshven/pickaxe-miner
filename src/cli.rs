@@ -523,8 +523,10 @@ pub enum StratumV2Command {
         /// refused. With --upstream only with --job-declaration, where this
         /// server builds the blocks: at a P2Pool pool, whose jobs name a
         /// share chain, the operator line of the share-chain tag instead,
-        /// such as MyPool, cut to 24 characters, and Unknown for a name with
-        /// other than letters, digits, spaces, '.', '_' and '-'. With
+        /// such as MyPool: spaces and slashes at its ends dropped, cut to
+        /// what the node line leaves (at least 24 characters), and Unknown
+        /// for a name with other than letters, digits, spaces, '.', '_' and
+        /// '-'. With
         /// --own-p2pool, the operator line of P2Pool, which P2Pool fits the
         /// same way.
         #[arg(long, value_name = "TEXT")]

@@ -342,18 +342,24 @@ counts as the overview line below.
   for the first job of the pool on the channel and reads its chain line. Every
   coinbase of the plan, declared and local, then carries the same tag right
   after the height, in place of `--pool-tag`:
+  - the node line from the user agent of your node, filled first: the
+    software and its version, at most 23 characters
+    (`/Bitcoin Cash Node:29.2.1(EB32.0)/` is `BCHN 29.2.1`, Knuth
+    `Knuth 1.7.0`), the version whole and the name cut to fit, and `Unknown`
+    without a user agent the rules take;
   - the operator line from `--pool-tag` (taken with `--upstream` only with
-    `--job-declaration`): spaces at its ends dropped, cut to 24 characters,
+    `--job-declaration`), cut last: spaces and slashes at its ends dropped
+    (`/MyPool/` is `MyPool`), cut to what the node line and the chain line
+    leave of the 64 bytes (at least 24 characters, 36 beside `BCHN 29.2.1`),
     and `Unknown` for none, for `P2Poolv2`, or for a name with other than
     letters, digits, spaces, `.`, `_` and `-` or with a word that may be an
     address, with a warning at start. Join a pool in the setup has no Pool
     name row, so its declared jobs name `Unknown`;
-  - the node line from the client and version of your node, as P2Pool fills
-    its own: `Bitcoin Cash Node 29.2.1` is written `Bitcoin Cash Nod 29.2.1`, the
-    version whole and the name cut to fit 23 characters, and `Unknown`
-    without a client the rules take;
   - the chain line copied from the job of the pool, never computed here.
 
+  These are the rules P2Pool runs, from its `p2poolv2_coinbase_tag` crate,
+  so a declared job carries the tag the pool writes for the same names; the
+  tests here check them against the examples P2Pool and Knuth test against.
   The coinbase flags of the node follow the tag when they fit beside the whole
   extranonce. No name is ever refused. A pool whose first job names no
   chain, or that sends none in time, gets `--pool-tag` as on the coinbases

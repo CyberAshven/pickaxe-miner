@@ -357,12 +357,14 @@ fn serve(
     }
     let serving = node.is_some() || header_work.is_some();
     // The node's client and version, such as "Bitcoin Cash Node 29.1.0",
-    // for check-node, the dashboard and the saved status.
-    let node_client = node
+    // for check-node, the dashboard and the saved status, and its user
+    // agent for the node line of a share-chain tag.
+    let node_info = node
         .as_ref()
         .and_then(|(nodes, _, _)| nodes.first())
-        .and_then(|rpc| rpc.info().ok())
-        .map(|info| info.client);
+        .and_then(|rpc| rpc.info().ok());
+    let node_subversion = node_info.as_ref().and_then(|info| info.subversion.clone());
+    let node_client = node_info.map(|info| info.client);
     // Whether the pool knows this server by another name than
     // the payout address, for the Advanced page.
     let custom_user = pool_mode
@@ -411,24 +413,22 @@ fn serve(
         Some(difficulty) => difficulty_target(difficulty)?,
     };
     // The share-chain tag in the jobs this server declares
-    // What: the operator line is the pool name, trimmed and cut to 24
-    // characters, or Unknown; the node line is the client and version of
-    // the node, as P2Pool fills its own (`jd::share_chain`). A name that is
-    // cut or left out is said once, when this server declares jobs.
+    // What: the node line is the software and version of the node, from its
+    // user agent, and the operator line is the pool name, trimmed and cut to
+    // what the node line leaves, or Unknown, by the rules P2Pool itself runs
+    // (`jd::share_chain`). A pool name that is cut or left out is said once,
+    // when this server declares jobs.
     // Why: a P2Pool pool attributes the blocks of a declared job to its
     // share chain by that tag; a name never stops the server.
     // Look here if: the operator or node line of a declared job is not the
     // one set.
     let tag_lines = {
-        let operator =
-            super::jd::share_chain::operator_line(pool_tag.as_deref().unwrap_or_default());
-        if let Some(change) = operator.change.as_ref().filter(|_| declaring) {
+        let (lines, change) =
+            super::jd::share_chain::lines(pool_tag.as_deref(), node_subversion.as_deref());
+        if let Some(change) = change.filter(|_| declaring) {
             eprintln!("Pool name: {change}");
         }
-        super::jd::share_chain::Lines {
-            operator: operator.line,
-            node: super::jd::share_chain::node_line(node_client.as_deref()),
-        }
+        lines
     };
     // The pool name in the coinbases this server builds: cut to fit or
     // left out, never refused (P2Pool fits its own with --own-p2pool).

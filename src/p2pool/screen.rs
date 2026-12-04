@@ -743,6 +743,7 @@ mod tests {
         let node = NodeCheck::Ready {
             info: NodeInfo {
                 client: "Bitcoin Cash Node 29.2.0".into(),
+                subversion: None,
                 chain: "chip".into(),
                 blocks: 328_500,
                 headers: 328_500,

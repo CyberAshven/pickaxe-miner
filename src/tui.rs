@@ -12605,6 +12605,7 @@ mod tests {
         let node = |client: &str| crate::node::NodeCheck::Ready {
             info: crate::node::NodeInfo {
                 client: client.into(),
+                subversion: None,
                 chain: "chip".into(),
                 blocks: 300_000,
                 headers: 300_000,
@@ -13370,6 +13371,7 @@ mod tests {
             assert_eq!(network, MiningNetwork::Chipnet);
             crate::node::LocalNode::Found(crate::node::NodeInfo {
                 client: "Bitcoin Cash Node 29.1.0".into(),
+                subversion: None,
                 chain: "chip".into(),
                 blocks: 326900,
                 headers: 326900,
@@ -13415,6 +13417,7 @@ mod tests {
         setup.probe_local_node = |_| {
             crate::node::LocalNode::Found(crate::node::NodeInfo {
                 client: "Bitcoin Cash Node 29.1.0".into(),
+                subversion: None,
                 chain: "main".into(),
                 blocks: 900000,
                 headers: 900000,
@@ -13456,6 +13459,7 @@ mod tests {
     ) -> crate::node::NodeInfo {
         crate::node::NodeInfo {
             client: "Bitcoin Cash Node 29.1.0".into(),
+            subversion: None,
             chain: match network {
                 MiningNetwork::Mainnet => "main",
                 MiningNetwork::Chipnet => "chip",
