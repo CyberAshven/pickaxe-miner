@@ -410,13 +410,14 @@ fn serve(
         None => compact_target(0x1b0ffff0)?,
         Some(difficulty) => difficulty_target(difficulty)?,
     };
-    // The pool's name, at most 20 printable characters.
-    let pool_tag: Vec<u8> = match pool_tag.as_deref().map(str::trim) {
-        None | Some("") => Vec::new(),
-        Some(tag) if tag.len() <= 20 && tag.chars().all(|c| c.is_ascii_graphic() || c == ' ') => {
-            tag.as_bytes().to_vec()
+    // The pool's name in the coinbases this server builds: cut to fit or
+    // left out, never refused (P2Pool fits its own with --own-p2pool).
+    let pool_tag: Vec<u8> = {
+        let fitted = config::fit_pool_tag(pool_tag.as_deref().unwrap_or_default());
+        if let Some(change) = &fitted.change {
+            eprintln!("Pool name: {change}");
         }
-        Some(_) => return Err("--pool-tag must be 1 to 20 printable characters".into()),
+        fitted.tag.into_bytes()
     };
     let donation = Arc::new(RwLock::new(
         donation.unwrap_or(config.bch_donation).for_this_build(),
@@ -4211,13 +4212,22 @@ mod tests {
         let operator = options.operator.unwrap();
         assert_eq!((operator.fee, operator.donation), (None, 100));
         assert!(!options.standalone);
-        // P2Pool's limits.
-        assert!(own_options(
-            &serve(&["--own-p2pool", "--pool-tag", "/SeventeenBytes!/"]),
-            &config
+        // P2Pool fits the pool signature itself: a long one goes as given.
+        let options = own_options(
+            &serve(&[
+                "--own-p2pool",
+                "--pool-tag",
+                " /A Pool Name Longer Than 24/ ",
+            ]),
+            &config,
         )
-        .unwrap_err()
-        .contains("16"));
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            options.operator.unwrap().signature.as_deref(),
+            Some("/A Pool Name Longer Than 24/")
+        );
+        // P2Pool's limits.
         assert!(own_options(
             &serve(&["--own-p2pool", "--public", "--pool-fee", "10.5"]),
             &config

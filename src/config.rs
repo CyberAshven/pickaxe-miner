@@ -613,6 +613,53 @@ impl RuntimeConfig {
     }
 }
 
+/// The most characters of the pool's name (`--pool-tag`) a server writes
+/// into the coinbases it builds: they fit the 100-byte coinbase script
+/// beside the height, the node's flags and the extranonce.
+pub const MAX_POOL_TAG_CHARS: usize = 20;
+
+/// A pool's name as a server writes it, and how it differs from the name
+/// given, for a warning.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FittedPoolTag {
+    /// The name written; empty writes none.
+    pub tag: String,
+    /// How the name given was cut or why it was left out.
+    pub change: Option<String>,
+}
+
+// The pool's name, cut to fit and never refused
+// What: the spaces at the ends of `--pool-tag` are dropped and the name is
+// cut to MAX_POOL_TAG_CHARS characters; a name with a character other than
+// printable ASCII is left out. The server starts either way.
+// Why: a name is only a tag, so it never stops a server; P2Pool and Knuth
+// fit their tags the same way.
+// Look here if: a block carries a shorter pool name than the one set, or
+// none.
+/// The pool's name (`--pool-tag`) as a server writes it into its own
+/// coinbases.
+pub fn fit_pool_tag(tag: &str) -> FittedPoolTag {
+    let trimmed = tag.trim();
+    let cut = match trimmed.char_indices().nth(MAX_POOL_TAG_CHARS) {
+        Some((end, _)) => trimmed[..end].trim_end(),
+        None => trimmed,
+    };
+    if !cut.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+        return FittedPoolTag {
+            tag: String::new(),
+            change: Some(format!(
+                "{trimmed:?} has a character other than printable ASCII; it is left out"
+            )),
+        };
+    }
+    FittedPoolTag {
+        tag: cut.to_owned(),
+        change: (cut != trimmed).then(|| {
+            format!("{trimmed:?} is cut to {cut:?}, the {MAX_POOL_TAG_CHARS} characters that fit")
+        }),
+    }
+}
+
 /// Validates a payout for the selected chain and returns its canonical CashAddr.
 /// An omitted prefix uses the selected chain's checksum, never another network's.
 /// A BCH coinbase payout for `network`: P2PKH (q) or P2SH (p), such as a pool
@@ -1280,13 +1327,6 @@ impl SavedServer {
             {
                 return Err("P2Pool pays the fee from the coinbase only".into());
             }
-            if self
-                .pool_tag
-                .as_deref()
-                .is_some_and(|tag| tag.trim().len() > 16)
-            {
-                return Err("P2Pool's pool signature is at most 16 characters".into());
-            }
             if self.accept_job_declaration.is_some() {
                 return Err("a pool running its own P2Pool takes no miners' templates".into());
             }
@@ -1323,15 +1363,8 @@ impl SavedServer {
         }) {
             return Err("a pool username is 1 to 255 printable characters".into());
         }
-        if let Some(tag) = &self.pool_tag {
-            let tag = tag.trim();
-            if tag.is_empty()
-                || tag.len() > 20
-                || !tag.chars().all(|c| c.is_ascii_graphic() || c == ' ')
-            {
-                return Err("a pool's name is 1 to 20 printable characters".into());
-            }
-        }
+        // A pool's name is cut to fit when it is written, never refused
+        // (fit_pool_tag; P2Pool fits its own).
         Ok(())
     }
 }
@@ -2116,6 +2149,30 @@ pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    // A pool's name is cut to fit or left out, never refused
+    // What: fit_pool_tag drops the spaces at the ends, cuts at 20
+    // characters without the space a cut leaves, and leaves out a name
+    // with a character other than printable ASCII, saying why.
+    // Why: a name is only a tag and never stops a server.
+    // Look here if: a pool name is refused or written longer than 20.
+    #[test]
+    fn a_pool_name_is_cut_to_fit_or_left_out() {
+        let fitted = super::fit_pool_tag("  /MyPool/  ");
+        assert_eq!((fitted.tag.as_str(), fitted.change), ("/MyPool/", None));
+        let fitted = super::fit_pool_tag("/A Pool Name Too Long For It/");
+        assert_eq!(fitted.tag, "/A Pool Name Too Lon");
+        assert!(fitted.change.unwrap().contains("is cut to"));
+        // The space the cut leaves at the end goes too.
+        assert_eq!(
+            super::fit_pool_tag("Nineteen characters and more").tag,
+            "Nineteen characters"
+        );
+        let fitted = super::fit_pool_tag("caf\u{e9}");
+        assert_eq!(fitted.tag, "");
+        assert!(fitted.change.unwrap().contains("left out"));
+        assert_eq!(super::fit_pool_tag("   "), super::FittedPoolTag::default());
+    }
+
     use super::*;
 
     const PAYOUT: &str = "bitcoincash:zphqsyxwagf5z2mnl66p2e4r6tgvu48pqys3lr2frh";
@@ -2730,14 +2787,14 @@ mod tests {
         );
         let back: SavedConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(back.server, Some(token.clone()));
+        // A long pool name saves: it is cut when it is written.
+        with(SavedServer {
+            pool_tag: Some("x".repeat(21)),
+            ..pool.clone()
+        })
+        .validate()
+        .unwrap();
         for (bad, why) in [
-            (
-                SavedServer {
-                    pool_tag: Some("x".repeat(21)),
-                    ..pool.clone()
-                },
-                "a 21-character pool name",
-            ),
             (
                 SavedServer {
                     join: None,
@@ -3121,6 +3178,16 @@ mod tests {
             .validate()
             .unwrap();
         assert!(with(Some(own), None).validate().is_err());
+        // P2Pool fits its own pool signature, so a long one saves.
+        with(
+            Some(SavedServer {
+                pool_tag: Some("/SeventeenBytes!/".into()),
+                ..pool.clone()
+            }),
+            Some(p2pool.clone()),
+        )
+        .validate()
+        .unwrap();
         for (server, p2pool, why) in [
             (
                 Some(SavedServer {
@@ -3137,14 +3204,6 @@ mod tests {
                 }),
                 Some(p2pool.clone()),
                 "a fee over 10%",
-            ),
-            (
-                Some(SavedServer {
-                    pool_tag: Some("/SeventeenBytes!/".into()),
-                    ..pool.clone()
-                }),
-                Some(p2pool.clone()),
-                "a 17-byte signature",
             ),
             (
                 Some(SavedServer {

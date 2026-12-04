@@ -261,7 +261,7 @@ pickaxe stratum-v2 serve --config pool.json --network chipnet \
   --node-rpc http://NODE:48332 --address bchtest:q... \
   --listen 0.0.0.0:3336 --sv1-listen 0.0.0.0:3333 \
   --own-p2pool --public --p2pool-standalone \
-  --pool-fee 1 --pool-fee-address bchtest:q... --pool-tag /MyPool/ \
+  --pool-fee 1 --pool-fee-address bchtest:q... --pool-tag MyPool \
   [--p2pool-donation 1] [--fallback-pool stratum2+tcp://HOST:PORT/KEY ...]
 ```
 
@@ -306,7 +306,7 @@ pickaxe stratum-v2 serve --config pool.json --network chipnet \
 | Flag | P2Pool's key | Limit |
 |---|---|---|
 | `--pool-fee`, `--pool-fee-address` (with `--public`) | `fee` (basis points), `fee_address` | at most 10%; paid in the coinbase, so `--pool-fee-mode work` or `both` is refused |
-| `--pool-tag` | `pool_signature` | at most 16 characters |
+| `--pool-tag` | `pool_signature`, the operator line of P2Pool's coinbase tag | never refused: P2Pool cuts it to 24 characters, and writes `Unknown` for none or for a name with other than letters, digits, spaces, `.`, `_` and `-` |
 | `--p2pool-donation PERCENT` | `donation` (basis points) | 0 to 10 in 0.5 steps; default 1, P2Pool's own |
 | `--p2pool-standalone` | its own share chain, P2P on this computer, no peers | without it, linked (P2Pool v2), as `p2pool run --standalone` (see "Finding other P2Pool servers") |
 | `--node-p2p HOST:PORT` | `node_p2p_address` | see Knuth below |

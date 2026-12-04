@@ -39,7 +39,9 @@ device toward 20 shares a minute from there.
 
 `--pool-tag` (the setup's Pool name row) writes your pool's name into the
 coinbase of every block the pool finds, as pools such as ViaBTC do, so block
-explorers show it: at most 20 printable characters. Without it no name is
+explorers show it. It is never refused: the spaces at its ends are dropped,
+a longer name is cut to 20 characters, and one with a character other than
+printable ASCII is left out, each with a warning. Without it no name is
 written.
 
 Add `--chipnet` to test on Chipnet first. Open ports 3333 (SV1) and 3336 (SV2)
@@ -58,8 +60,8 @@ block by their work: P2Pool runs inside, on its own share chain, alone.
 pool wallet either way: each block's coinbase pays everyone directly.
 
 In the setup, choose either as the **Mode**. The fee is paid in the coinbase,
-at most 10% (no fee source row); the pool name is P2Pool's pool signature, at
-most 16 characters. **Advanced** adds the **Pickaxe donation** (your server's
+at most 10% (no fee source row); the pool name is P2Pool's pool signature,
+which P2Pool cuts to 24 characters. **Advanced** adds the **Pickaxe donation** (your server's
 rate, mined as work), the **P2Pool donation** (P2Pool's own, 0% to 10%, 1% by
 default) and fallback pools; P2Pool v2 adds **Peers** on the main rows (yours,
 kept in P2Pool's settings as `pickaxe p2pool set --peer` keeps them; "no
@@ -74,7 +76,7 @@ profile keeps the mode and every row, and Start runs:
 pickaxe_miner stratum-v2 serve --config pool.json \
   --listen 0.0.0.0:3336 --sv1-listen 0.0.0.0:3333 \
   --own-p2pool --public [--p2pool-standalone] \
-  --pool-fee 1 --pool-fee-address <q or p address> --pool-tag /MyPool/ \
+  --pool-fee 1 --pool-fee-address <q or p address> --pool-tag MyPool \
   [--p2pool-donation 1] [--fallback-pool stratum2+tcp://HOST:PORT/KEY]
 ```
 
@@ -89,7 +91,10 @@ yours. Four cuts, each separate:
 | Operator fee | you, the host | `--pool-fee` (at most 10%, from what P2Pool's donation leaves) and `--pool-fee-address` | each block's coinbase only |
 | The rest | the miners | | each block's coinbase, by their work |
 
-`--pool-tag` is P2Pool's pool signature here (at most 16 characters).
+`--pool-tag` is P2Pool's pool signature here, the operator line of its
+coinbase tag. It is never refused: P2Pool cuts it to 24 characters and writes
+`Unknown` for none, or for a name with other than letters, digits, spaces,
+`.`, `_` and `-` (so `MyPool`, not `/MyPool/`).
 Details, fallback pools and nodes without ZMQ are in
 [p2pool.md](p2pool.md#pool-modes).
 

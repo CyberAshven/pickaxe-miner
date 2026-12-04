@@ -488,7 +488,7 @@ pub enum ServerSetup {
     /// own share chain, alone) or P2Pool v2 (linked with other P2Pool
     /// servers): people on your server share every block by their work.
     /// The fee is paid in the coinbase, at most 10%; `tag` is P2Pool's
-    /// pool signature, at most 16 characters.
+    /// pool signature, which P2Pool cuts to 24 characters.
     P2PoolPool {
         fee: crate::donation::bch::BchDonation,
         /// `None` is the payout address.
@@ -794,8 +794,8 @@ enum PoolKind {
 // names: a Public Solo Endpoint (`serve --public`), a Non-custodial Pool
 // (`serve --own-p2pool --public --p2pool-standalone`) or P2Pool v2
 // (`serve --own-p2pool --public`). The P2Pool modes take a coinbase fee of
-// at most 10%, a pool signature of at most 16 characters, P2Pool's own
-// donation, fallback pools and, linked, your peers.
+// at most 10%, a pool signature (P2Pool cuts it to 24 characters), P2Pool's
+// own donation, fallback pools and, linked, your peers.
 // Why: the server ran them (Pool modes) but the setup still said "P2Pool
 // v2 (coming soon)".
 // Look here if: a mode's rows, hint or started server change.
@@ -859,11 +859,11 @@ impl PoolMode {
 }
 
 /// P2Pool's own limits on its donation and on your fee
-/// (10%), its default donation (1%, `p2pool::launch::DEFAULT_DONATION_BPS`)
-/// and its pool signature's length.
+/// (10%), and its default donation (1%,
+/// `p2pool::launch::DEFAULT_DONATION_BPS`). P2Pool fits the pool name
+/// itself.
 const P2POOL_MAX_BPS: u16 = 1_000;
 const P2POOL_DONATION_DEFAULT_BPS: u16 = 100;
-const P2POOL_SIGNATURE_MAX: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SetupAction {
@@ -4382,8 +4382,8 @@ impl SetupFlow {
                 }
                 // Running a pool needs a payout and a valid fee address, and
                 // an ASIC pool the miner's own node.
-                // And P2Pool's limits on the fee and the
-                // pool signature.
+                // And P2Pool's limit on the fee; P2Pool fits the pool
+                // name itself.
                 SettingsRow::Start if self.mode == MiningMode::Pool => {
                     let p2pool = self.pool_target == 0 && self.pool_mode.p2pool();
                     if self.pool_target != 0 {
@@ -4437,11 +4437,6 @@ impl SetupFlow {
                             "P2Pool takes a fee of at most 10%, from the coinbase; lower the fee."
                                 .into();
                         self.open_settings(SettingsRow::PoolFee);
-                    } else if p2pool && self.pool_tag.trim().len() > P2POOL_SIGNATURE_MAX {
-                        self.status_line = format!(
-                            "P2Pool's pool signature is at most {P2POOL_SIGNATURE_MAX} characters; shorten the pool name."
-                        );
-                        self.open_settings(SettingsRow::PoolName);
                     } else if self.config.custom_node_endpoints().is_empty() {
                         self.connection_kind = ConnectionKind::Node;
                         self.connection_selected = self
@@ -4725,17 +4720,18 @@ impl SetupFlow {
                 Ok(String::new())
             }
             TextField::PoolName => {
-                // P2Pool's pool signature is shorter.
-                let (most, what) = if self.mode == MiningMode::Pool && self.pool_mode.p2pool() {
-                    (P2POOL_SIGNATURE_MAX, ": P2Pool's pool signature")
-                } else {
-                    (20, "")
-                };
-                if value.len() > most || !value.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
-                    return Err(format!("use up to {most} printable characters{what}"));
+                // Never refused. P2Pool fits its own pool signature; this
+                // server's own name is kept as it will be written.
+                if self.mode == MiningMode::Pool && self.pool_mode.p2pool() {
+                    self.pool_tag = value;
+                    return Ok(String::new());
                 }
-                self.pool_tag = value;
-                Ok(String::new())
+                let fitted = crate::config::fit_pool_tag(&value);
+                self.pool_tag = fitted.tag;
+                Ok(fitted
+                    .change
+                    .map(|change| format!("Pool name: {change}."))
+                    .unwrap_or_default())
             }
             // Your P2Pool peers and the node's P2P address
             // (empty: the usual one).
@@ -7340,9 +7336,9 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
                 state,
                 TextField::PoolName,
                 &state.pool_tag,
-                "P2Pool's pool signature in your blocks, such as /MyPool/",
+                "P2Pool's pool signature in your blocks, such as MyPool",
             ),
-            "[Enter]  at most 16 characters",
+            "[Enter]  P2Pool cuts it to 24 characters",
         ),
         SettingsRow::PoolName => (
             "Pool name",
@@ -7352,7 +7348,7 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
                 &state.pool_tag,
                 "written into your blocks, such as /MyPool/",
             ),
-            "[Enter]",
+            "[Enter]  cut to 20 characters",
         ),
         SettingsRow::FeeAddress => (
             "Fee address",
@@ -11891,14 +11887,19 @@ mod tests {
         setup.handle_key(key(KeyCode::Enter));
         type_text(&mut setup, &"x".repeat(21));
         setup.handle_key(key(KeyCode::Enter));
+        // A longer name is cut to fit, never refused.
+        assert_eq!(setup.pool_tag, "x".repeat(20));
         assert!(
-            setup.status_line.contains("20 printable"),
+            setup.status_line.contains("is cut to"),
             "{}",
             setup.status_line
         );
-        setup.handle_key(key(KeyCode::Esc));
+        // The field opens with the name it keeps.
         setup.open_settings(SettingsRow::PoolName);
         setup.handle_key(key(KeyCode::Enter));
+        for _ in 0..20 {
+            setup.handle_key(key(KeyCode::Backspace));
+        }
         type_text(&mut setup, "/MyPool/");
         setup.handle_key(key(KeyCode::Enter));
         assert!(setup_text(&setup).contains("/MyPool/"));
@@ -12222,7 +12223,7 @@ mod tests {
                     "1.00% of each block, to the P2Pool project (P2Pool's own; default 1%)",
                     "in its coinbase",
                     "at most 10%",
-                    "at most 16 characters",
+                    "P2Pool cuts it to 24 characters",
                 ] {
                     assert!(text.contains(words), "{mode:?} {words}: {text}");
                 }
@@ -12540,17 +12541,14 @@ mod tests {
             setup.handle_key(key(KeyCode::Left));
         }
         assert_eq!(setup.config.p2pool.donation, None);
-        // The pool name is P2Pool's pool signature: 16 characters.
+        // The pool name is P2Pool's pool signature, kept as typed: P2Pool
+        // fits it, so no name is refused.
         setup.open_settings(SettingsRow::PoolName);
         setup.handle_key(key(KeyCode::Enter));
-        type_text(&mut setup, "/SeventeenBytes!/");
+        type_text(&mut setup, "/A Pool Name Longer Than 24/");
         setup.handle_key(key(KeyCode::Enter));
-        assert!(
-            setup.status_line.contains("16 printable"),
-            "{}",
-            setup.status_line
-        );
-        setup.handle_key(key(KeyCode::Esc));
+        assert_eq!(setup.pool_tag, "/A Pool Name Longer Than 24/");
+        assert!(setup.status_line.is_empty(), "{}", setup.status_line);
         // A fee or a name a Public Solo Endpoint takes is refused at Start.
         setup.pool_mode = super::PoolMode::PublicSolo;
         setup.pool_fee = "12".parse().unwrap();
@@ -12561,9 +12559,15 @@ mod tests {
         assert_eq!(setup.current_row(), SettingsRow::PoolFee);
         assert!(setup.status_line.contains("at most 10%"));
         setup.pool_fee = "10".parse().unwrap();
-        assert_eq!(start(&mut setup), SetupAction::Continue);
-        assert_eq!(setup.current_row(), SettingsRow::PoolName);
-        assert!(setup.status_line.contains("16 characters"));
+        // A long pool name no longer stops Start.
+        setup.pool_tag = "/EighteenBytes!!/".into();
+        start(&mut setup);
+        assert_ne!(setup.current_row(), SettingsRow::PoolName);
+        assert!(
+            !setup.status_line.contains("pool name") && !setup.status_line.contains("signature"),
+            "{}",
+            setup.status_line
+        );
         setup.pool_tag = "/MyPool/".into();
         // Peers: P2P addresses P2Pool dials, each once.
         setup.open_settings(SettingsRow::Peers);
@@ -12665,10 +12669,6 @@ mod tests {
         assert_eq!(
             P2POOL_DONATION_DEFAULT_BPS,
             crate::p2pool::launch::DEFAULT_DONATION_BPS
-        );
-        assert_eq!(
-            P2POOL_SIGNATURE_MAX,
-            crate::p2pool::launch::MAX_SIGNATURE_BYTES
         );
         assert_eq!(P2POOL_MAX_BPS, crate::p2pool::launch::MAX_CUT_BPS);
     }
