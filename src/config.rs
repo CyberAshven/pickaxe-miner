@@ -613,12 +613,12 @@ impl RuntimeConfig {
     }
 }
 
-/// The most characters of the pool's name (`--pool-tag`) a server writes
+/// The most characters of the pool name (`--pool-tag`) a server writes
 /// into the coinbases it builds: they fit the 100-byte coinbase script
-/// beside the height, the node's flags and the extranonce.
+/// beside the height, the coinbase flags of the node and the extranonce.
 pub const MAX_POOL_TAG_CHARS: usize = 20;
 
-/// A pool's name as a server writes it, and how it differs from the name
+/// A pool name as a server writes it, and how it differs from the name
 /// given, for a warning.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FittedPoolTag {
@@ -628,7 +628,7 @@ pub struct FittedPoolTag {
     pub change: Option<String>,
 }
 
-// The pool's name, cut to fit and never refused
+// The pool name, cut to fit and never refused
 // What: the spaces at the ends of `--pool-tag` are dropped and the name is
 // cut to MAX_POOL_TAG_CHARS characters; a name with a character other than
 // printable ASCII is left out. The server starts either way.
@@ -636,7 +636,7 @@ pub struct FittedPoolTag {
 // fit their tags the same way.
 // Look here if: a block carries a shorter pool name than the one set, or
 // none.
-/// The pool's name (`--pool-tag`) as a server writes it into its own
+/// The pool name (`--pool-tag`) as a server writes it into its own
 /// coinbases.
 pub fn fit_pool_tag(tag: &str) -> FittedPoolTag {
     let trimmed = tag.trim();
@@ -1363,7 +1363,7 @@ impl SavedServer {
         }) {
             return Err("a pool username is 1 to 255 printable characters".into());
         }
-        // A pool's name is cut to fit when it is written, never refused
+        // A pool name is cut to fit when it is written, never refused
         // (fit_pool_tag; P2Pool fits its own).
         Ok(())
     }
@@ -2149,7 +2149,7 @@ pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    // A pool's name is cut to fit or left out, never refused
+    // A pool name is cut to fit or left out, never refused
     // What: fit_pool_tag drops the spaces at the ends, cuts at 20
     // characters without the space a cut leaves, and leaves out a name
     // with a character other than printable ASCII, saying why.

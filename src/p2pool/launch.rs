@@ -71,7 +71,7 @@ const UNUSED_ZMQ: &str = "tcp://127.0.0.1:28332";
 // What: the fee (P2Pool's `fee` in basis points and `fee_address`), the
 // pool's signature in its blocks (`pool_signature`) and P2Pool's own
 // donation (`donation`, basis points). The fee and the donation are checked
-// against P2Pool's own limits before P2Pool starts; the signature goes as
+// against the limits of P2Pool before P2Pool starts; the signature goes as
 // given, as P2Pool fits it to its operator line: cut to 24 characters, and
 // "Unknown" for a name its rules leave out.
 // Why: P2Pool refuses to start on a cut above 10%, and pays the fee in the
@@ -85,7 +85,7 @@ pub struct Operator {
     /// The fee in basis points of what P2Pool's donation leaves, and the
     /// address it pays; `None` takes none.
     pub fee: Option<(u16, String)>,
-    /// The pool's name in the coinbase of the blocks P2Pool builds, as
+    /// The pool name in the coinbase of the blocks P2Pool builds, as
     /// given: P2Pool fits it to its operator line.
     pub signature: Option<String>,
     /// P2Pool's own donation, in basis points (0 to 1,000 in steps of 50).
@@ -103,9 +103,9 @@ impl Default for Operator {
 }
 
 impl Operator {
-    /// Checks the fee and the donation against P2Pool's limits: each at
-    /// most 10%, the donation in 0.5% steps. The signature is P2Pool's to
-    /// fit, never refused here.
+    /// Checks the fee and the donation against the limits of P2Pool: each
+    /// at most 10%, the donation in 0.5% steps. P2Pool fits the signature;
+    /// it is never refused here.
     pub fn validate(&self) -> Result<(), String> {
         if let Some((bps, address)) = &self.fee {
             if *bps > MAX_CUT_BPS {
@@ -956,7 +956,7 @@ mod tests {
     // What: the operator's fee (basis points and address), P2Pool's own
     // donation and the pool signature reach P2Pool's [stratum] table as
     // set; without them the TOML has none of those lines (P2Pool's
-    // defaults). A fee or a donation over P2Pool's limits is refused
+    // defaults). A fee or a donation over the limits of P2Pool is refused
     // before it starts; the signature goes as given, for P2Pool to fit.
     // Look here if: Operator or `stratum_extra` change.
     #[test]

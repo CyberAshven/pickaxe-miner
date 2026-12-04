@@ -794,8 +794,8 @@ enum PoolKind {
 // names: a Public Solo Endpoint (`serve --public`), a Non-custodial Pool
 // (`serve --own-p2pool --public --p2pool-standalone`) or P2Pool v2
 // (`serve --own-p2pool --public`). The P2Pool modes take a coinbase fee of
-// at most 10%, a pool signature (P2Pool cuts it to 24 characters), P2Pool's
-// own donation, fallback pools and, linked, your peers.
+// at most 10%, a pool signature (P2Pool cuts it to 24 characters), the
+// P2Pool donation, fallback pools and, linked, your peers.
 // Why: the server ran them (Pool modes) but the setup still said "P2Pool
 // v2 (coming soon)".
 // Look here if: a mode's rows, hint or started server change.
@@ -4382,7 +4382,7 @@ impl SetupFlow {
                 }
                 // Running a pool needs a payout and a valid fee address, and
                 // an ASIC pool the miner's own node.
-                // And P2Pool's limit on the fee; P2Pool fits the pool
+                // And the P2Pool limit on the fee; P2Pool fits the pool
                 // name itself.
                 SettingsRow::Start if self.mode == MiningMode::Pool => {
                     let p2pool = self.pool_target == 0 && self.pool_mode.p2pool();
@@ -4720,8 +4720,8 @@ impl SetupFlow {
                 Ok(String::new())
             }
             TextField::PoolName => {
-                // Never refused. P2Pool fits its own pool signature; this
-                // server's own name is kept as it will be written.
+                // Never refused. P2Pool fits its own pool signature; the name
+                // of this server is kept as it will be written.
                 if self.mode == MiningMode::Pool && self.pool_mode.p2pool() {
                     self.pool_tag = value;
                     return Ok(String::new());
@@ -7336,7 +7336,7 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
                 state,
                 TextField::PoolName,
                 &state.pool_tag,
-                "P2Pool's pool signature in your blocks, such as MyPool",
+                "The pool signature of P2Pool in your blocks, such as MyPool",
             ),
             "[Enter]  P2Pool cuts it to 24 characters",
         ),
@@ -12541,7 +12541,7 @@ mod tests {
             setup.handle_key(key(KeyCode::Left));
         }
         assert_eq!(setup.config.p2pool.donation, None);
-        // The pool name is P2Pool's pool signature, kept as typed: P2Pool
+        // The pool name is the pool signature of P2Pool, kept as typed: P2Pool
         // fits it, so no name is refused.
         setup.open_settings(SettingsRow::PoolName);
         setup.handle_key(key(KeyCode::Enter));

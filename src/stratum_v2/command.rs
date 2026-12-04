@@ -410,7 +410,7 @@ fn serve(
         None => compact_target(0x1b0ffff0)?,
         Some(difficulty) => difficulty_target(difficulty)?,
     };
-    // The pool's name in the coinbases this server builds: cut to fit or
+    // The pool name in the coinbases this server builds: cut to fit or
     // left out, never refused (P2Pool fits its own with --own-p2pool).
     let pool_tag: Vec<u8> = {
         let fitted = config::fit_pool_tag(pool_tag.as_deref().unwrap_or_default());
@@ -4227,7 +4227,7 @@ mod tests {
             options.operator.unwrap().signature.as_deref(),
             Some("/A Pool Name Longer Than 24/")
         );
-        // P2Pool's limits.
+        // The limits of P2Pool.
         assert!(own_options(
             &serve(&["--own-p2pool", "--public", "--pool-fee", "10.5"]),
             &config
