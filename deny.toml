@@ -83,7 +83,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 required-git-spec = "rev"
 allow-git = [
-    "https://github.com/CyberAshven/UltrafastSecp256k1.git",
+    "https://github.com/shrec/UltrafastSecp256k1.git",
     # P2Pool's terminal UI views (p2poolv2_tui), pinned by rev.
     "https://github.com/CyberAshven/BitcoinCash-p2poolv2.git",
 ]
