@@ -2615,7 +2615,7 @@ mod tests {
     // copy it (`share_chain`).
     // Look here if: declared jobs at a P2Pool pool lack the share-chain tag.
     #[test]
-    fn the_chain_comes_from_the_pools_first_job() {
+    fn the_chain_comes_from_the_first_job_of_the_pool() {
         let secret = [7; 32];
         let public = crate::stratum_v2::server::authority_public(&secret).unwrap();
         let job = |channel_id: u32, head: &[u8]| {

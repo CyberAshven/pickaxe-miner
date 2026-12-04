@@ -288,7 +288,7 @@ mod tests {
     // declared job copies its chain line.
     // Look here if: a job declared to a P2Pool pool lacks the share-chain tag.
     #[test]
-    fn the_chain_line_is_read_from_a_pools_job() {
+    fn the_chain_line_is_read_from_a_pool_job() {
         let height = [3, 0x15, 0xf9, 0x04];
         let mut head = height.to_vec();
         head.extend(pool_tag("7k2m9q"));
@@ -387,7 +387,10 @@ mod tests {
         for left_out in ["/MyPool/", "pool@example.com", "qqs3e5fwjq7nq9c2ym4w6z3y"] {
             let fitted = fitted(left_out);
             assert_eq!(fitted.line, UNKNOWN);
-            assert!(fitted.change.unwrap().contains("operator line is Unknown"));
+            assert!(fitted
+                .change
+                .unwrap()
+                .contains("the operator line of a share chain is Unknown"));
         }
     }
 
