@@ -12,7 +12,7 @@ crate-type = ["rlib", "cdylib"]
 upstream-rust = ["dep:ufsecp-core"]
 
 [dependencies]
-ufsecp-core = { git = "https://github.com/CyberAshven/UltrafastSecp256k1.git", rev = "e346efe3239175ef5d8dc97ca6e46920658bdf97", optional = true }
+ufsecp-core = { git = "https://github.com/shrec/UltrafastSecp256k1.git", rev = "9789e74e53023bd725d5fed0dfe111fe34204497", optional = true } # v4.8.0
 # Exact pin: PHOTON's photon_rust.ptx must stay byte-identical to the GPU-validated
 # baseline (sha2 0.11.1 changes 16 signing kernels). Bump only after a GPU test.
 sha2 = { version = "=0.11.1", default-features = false }

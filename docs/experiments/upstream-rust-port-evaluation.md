@@ -1,13 +1,13 @@
 # Upstream-derived Rust backend experiment
 
-Pickaxe consumes `ufsecp-core` from the UltrafastSecp256k1 fork at
-`e346efe3239175ef5d8dc97ca6e46920658bdf97`. The crate is a direct MIT port of
+Pickaxe consumes `ufsecp-core` from upstream UltrafastSecp256k1 `v4.8.0`
+(`9789e74e53023bd725d5fed0dfe111fe34204497`). The crate is a direct MIT port of
 upstream public field/scalar/point arithmetic for portable CPU and NVIDIA GPU.
 It is distinct from the independent Pickaxe Rust engine in `rust-engine/src`.
 Both implementations remain available; the validated upstream-derived Rust backend is now the default CUDA miner.
 
 The port's source, independent oracle tests, provenance and scope live in
-[`rust/ufsecp-core`](https://github.com/CyberAshven/UltrafastSecp256k1/tree/e346efe3239175ef5d8dc97ca6e46920658bdf97/rust/ufsecp-core).
+[`rust/ufsecp-core`](https://github.com/shrec/UltrafastSecp256k1/tree/v4.8.0/rust/ufsecp-core).
 It uses Rust with inline PTX for the original GPU carry chains, without a C++
 runtime. This is a subset of the library, not a Rust rewrite of every upstream
 signature protocol, CT engine, GLV path or hardware backend.
@@ -106,8 +106,8 @@ and no native source/test policy was altered to hide this limitation.
 
 The validated upstream-derived Rust CUDA backend is selected by default. The
 independent historical sources were kept in
-`reference/legacy-engine-by-cyberashven/` (removed on 2026-11-20; see commit 9985f7c, the last dev commit that has it). Upstream acceptance and moving the
-fork pin to an accepted upstream revision remain separate steps. This work
+`reference/legacy-engine-by-cyberashven/` (removed on 2026-11-20; see commit 9985f7c, the last dev commit that has it). The pin has since moved
+to an accepted upstream release; see [Upstream v4.8.0 pin](#upstream-v480-pin). This work
 does not establish a CPU performance improvement or replace the existing
 constant-time Rust signer.
 
@@ -118,13 +118,64 @@ smoke run measured 123.8874 MH/s. That single run is not a controlled A/B result
 Live network submission and packaged executable checks are tracked on the
 [promotion PR](https://github.com/CyberAshven/pickaxe-miner/pull/2).
 
+## Upstream v4.8.0 pin
+
+On 2026-12-04 the pin moved from the fork's `e346efe3` to the signed upstream
+tag [`v4.8.0`](https://github.com/shrec/UltrafastSecp256k1/tree/v4.8.0/rust/ufsecp-core)
+(`9789e74e53023bd725d5fed0dfe111fe34204497`). `e346efe3` is an ancestor of the
+tag, and between them `rust/ufsecp-core` changes only `RESULTS.md` and
+`mining-results.json`. Source, manifest, lockfile and public API are unchanged;
+the crate stays `publish = false` and the PTX toolchain stays
+`nightly-2026-04-02`.
+
+Artifacts built on Linux from one Pickaxe commit, differing only in the pin:
+
+| Artifact | `e346efe3` SHA-256 | `v4.8.0` SHA-256 |
+|---|---|---|
+| `photon_rust.ptx` (sm_120) | `39a3870cd057569ac4d36d7171dde820f77d0dbc689d6aedc685ccffb6d30af5` | `34e586862fab34af36c1274e153b409a7eb5f90b9978e49ef1a912e7103122f7` |
+| `electric_rust.ptx` | `a77f3a669345de3af63156703248b674f551d7e5e15c9733d2d3ed895b6cd0d0` | same |
+| `photon_rust.hsaco` (gfx1100) | `c1fd78bc3908611b4f1340e8e0bb1f23491af1e33d0792fd0191a4af3fdff6e5` | `55360209216848573707c603f1da8ec7bbac23a06ad186c811ca868c752caaab` |
+
+The hashes differ only in compiler-generated names: Rust derives crate
+disambiguators (`Cs…_`) and anonymous-global hashes from a dependency's source
+URL and revision. With those renamed consistently the two PTX files are
+identical, instruction for instruction. Every loaded section of the HIP code
+object (`.text`, `.rodata`, `.note`, `.dynsym`) is byte-identical; only
+`.strtab` names differ. ELECTRIC does not use the crate, and the host
+executable does not depend on it (it is absent from the root `Cargo.lock`), so
+wgpu, OpenCL and the CPU paths are unaffected.
+
+Matched end-to-end A/B on an RTX 5060 Ti, driver 580.196.07: one host
+executable, `pickaxe benchmark --backend cuda --intensity 100`, a 45-second
+warm-up, then eight rounds of alternating 20-second trials (order swapped each
+round, one second settling). Aggregate = total candidates / total elapsed; no
+trial was removed.
+
+| Round | `e346efe3` (M candidates/s) | `v4.8.0` |
+|---|---:|---:|
+| 1 | 1344.10 | 1343.17 |
+| 2 | 1346.35 | 1346.15 |
+| 3 | 1345.76 | 1343.70 |
+| 4 | 1346.30 | 1345.53 |
+| 5 | 1336.38 | 1346.50 |
+| 6 | 1336.70 | 1346.11 |
+| 7 | 1342.88 | 1343.96 |
+| 8 | 1339.41 | 1342.13 |
+| **Aggregate** | **1342.24** | **1344.66 (+0.18%)** |
+
+Each side was faster in four rounds: parity, as identical instructions should
+give. Further checks on the new pin: `rust-engine` tests with `upstream-rust`
+(10 passed); CUDA `self-test` on both pins with identical settlement txids; HIP
+artifact verification for gfx1100; and the default host suite, 1,156 passed and
+34 ignored. Its one failure, `several_gpus_share_job_changes_pauses_and_stop_if_wgpu_present`,
+needs a second wgpu adapter (`wgpu:1: no hardware WGPU adapter`) that this
+machine lacks. No AMD GPU was available, so HIP still has no end-to-end baseline.
+
 ## Engine consistency
 
-The pinned `e346efe3` crate source, manifest and lockfile are identical to those
-in [upstream PR #444 at `c422cf39`](https://github.com/shrec/UltrafastSecp256k1/pull/444).
-Later PR commits add validation records and documentation, not arithmetic changes.
-Both Pickaxe lockfiles select that same immutable revision; upstream acceptance
-is still pending.
+The fork's `e346efe3` crate source, manifest and lockfile are identical to those
+in [upstream PR #444 at `c422cf39`](https://github.com/shrec/UltrafastSecp256k1/pull/444)
+and in upstream `v4.8.0`, which `rust-engine/Cargo.lock` now selects.
 
 The v0.0.1 archives from `a574126` contain the same Rust CUDA instructions and
 constants. Comparing their complete PTX after normalizing line endings and

@@ -298,6 +298,15 @@ pub enum P2poolCommand {
         #[arg(long)]
         no_peers: bool,
     },
+    /// P2Pool's own screens (its share chain, miners, PPLNS window, blocks
+    /// and peers) for a P2Pool node, read from its API; Esc or q quits.
+    /// `p` opens them on the P2Pool and ASIC server screens too.
+    View {
+        /// The node's API, such as http://127.0.0.1:46884 (its [api] port).
+        /// Default: the node `pickaxe p2pool run` starts.
+        #[arg(long, value_name = "URL")]
+        api: Option<String>,
+    },
 }
 
 /// `pickaxe update`'s subcommands.
@@ -509,10 +518,17 @@ pub enum StratumV2Command {
         #[arg(long, requires = "public")]
         pool_fee_address: Option<String>,
         /// The pool's name, written into the coinbase of every block this
-        /// server builds (at most 20 printable characters), such as /MyPool/.
-        /// Not with --upstream: the pool there builds the blocks. With
-        /// --own-p2pool, P2Pool's pool signature: at most 16 characters.
-        #[arg(long, value_name = "TEXT", conflicts_with = "upstream")]
+        /// server builds, such as /MyPool/: cut to 20 characters, and left
+        /// out if it has a character other than printable ASCII; never
+        /// refused. With --upstream only with --job-declaration: written into
+        /// no coinbase here, but sent as given with each payout request
+        /// (0x5052) or --p2pool-prepare-api preparation, from which a BCH
+        /// P2Pool pool writes the operator line of its coinbase tag.
+        /// With --own-p2pool, the operator line of P2Pool, such as MyPool: P2Pool
+        /// drops spaces and slashes at its ends, cuts it to what its node line
+        /// leaves (at least 24 characters) and writes Unknown for a name with
+        /// other than letters, digits, spaces, '.', '_' and '-'.
+        #[arg(long, value_name = "TEXT")]
         pool_tag: Option<String>,
         /// The share difficulty every device starts at (default 4096), for
         /// farms of fast ASICs; vardiff moves each device from there. With
@@ -586,6 +602,13 @@ pub enum StratumV2Command {
         /// commitments are prepared there, using the allocated pool token.
         #[arg(long, value_name = "URL", requires = "job_declaration")]
         p2pool_prepare_api: Option<String>,
+        /// The API of the P2Pool node joined at the first --upstream, for
+        /// P2Pool's screens on `p`: http://HOST:PORT, the node's [api] port.
+        /// Default: the --p2pool-prepare-api node's, or port 46884 on the
+        /// pool's host when the login names a share address (,p2p=). Read
+        /// with GETs only.
+        #[arg(long, value_name = "URL", requires = "upstream")]
+        p2pool_api: Option<String>,
         /// Take templates from an SV2 Template Provider, tried before your
         /// node: sv2tp://HOST:PORT/KEY, such as another Pickaxe's
         /// --tp-listen. Repeat for more, tried in order. The key may be left
@@ -904,6 +927,60 @@ mod tests {
 
     #[test]
     fn p2pool_peer_commands_parse() {
+        // P2Pool's screens: for the node `run` starts, or another one.
+        for (args, api) in [
+            (&["pickaxe", "p2pool", "view"][..], None),
+            (
+                &[
+                    "pickaxe",
+                    "p2pool",
+                    "view",
+                    "--api",
+                    "http://127.0.0.1:46884",
+                ][..],
+                Some("http://127.0.0.1:46884"),
+            ),
+        ] {
+            let Some(Commands::P2pool {
+                command: P2poolCommand::View { api: parsed },
+            }) = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("{args:?}");
+            };
+            assert_eq!(parsed.as_deref(), api);
+        }
+        let joined = Cli::try_parse_from([
+            "pickaxe",
+            "stratum-v2",
+            "serve",
+            "--sv1-listen",
+            "127.0.0.1:0",
+            "--upstream",
+            "stratum2+tcp://pool.example:3336/KEY",
+            "--p2pool-api",
+            "http://pool.example:46885",
+        ])
+        .unwrap();
+        assert!(matches!(
+            joined.command,
+            Some(Commands::StratumV2 {
+                command: StratumV2Command::Serve {
+                    p2pool_api: Some(ref api),
+                    ..
+                },
+            }) if api == "http://pool.example:46885"
+        ));
+        // A pool's API goes with the pool it reads.
+        assert!(Cli::try_parse_from([
+            "pickaxe",
+            "stratum-v2",
+            "serve",
+            "--sv1-listen",
+            "127.0.0.1:0",
+            "--p2pool-api",
+            "http://pool.example:46885",
+        ])
+        .is_err());
         let peers = Cli::try_parse_from(["pickaxe", "p2pool", "peers", "--check"]).unwrap();
         assert!(matches!(
             peers.command,
@@ -1731,7 +1808,7 @@ mod tests {
     }
 
     #[test]
-    fn a_server_names_its_blocks_but_a_pool_member_cannot() {
+    fn a_server_names_its_blocks_and_a_declaring_pool_member_its_pool() {
         let parse = |extra: &[&str]| {
             let mut args = vec!["pickaxe", "stratum-v2", "serve"];
             args.extend_from_slice(extra);
@@ -1746,17 +1823,20 @@ mod tests {
             panic!("serve options missing")
         };
         assert_eq!(pool_tag.as_deref(), Some("/MyPool/"));
+        // A pool member that declares its own jobs sends the name to the
+        // pool (`check_pool_flags` refuses it without --job-declaration).
         assert!(parse(&[
             "--pool-tag",
-            "/MyPool/",
+            "MyPool",
             "--upstream",
             "pool.example:3336",
             "--upstream-key",
             "key",
+            "--job-declaration",
             "--sv1-listen",
             "0.0.0.0:3333"
         ])
-        .is_err());
+        .is_ok());
     }
 
     #[test]

@@ -244,6 +244,7 @@ impl NodeRpc for Rpc {
                     Err("header temporarily unavailable".into())
                 }
             }
+            "getnetworkinfo" => Ok(json!({"subversion": "/Bitcoin Cash Node:29.1.0(EB32.0)/"})),
             _ => panic!("unexpected RPC method"),
         }
     }
@@ -380,6 +381,7 @@ impl Running {
                 retry: Duration::from_millis(500),
                 mode,
                 pickaxe_donation: donation.map(|rate| Arc::new(std::sync::RwLock::new(rate))),
+                operator_name: String::new(),
             }),
             Vec::new(),
         )
@@ -410,6 +412,7 @@ impl Running {
                 retry: Duration::from_millis(500),
                 mode,
                 pickaxe_donation: None,
+                operator_name: String::new(),
             }),
             Vec::new(),
         )
@@ -3846,6 +3849,7 @@ fn a_pool_without_job_declaration_leaves_the_local_server_without_work() {
             retry: Duration::from_millis(200),
             mode: super::jd::JdMode::FullTemplate,
             pickaxe_donation: None,
+            operator_name: String::new(),
         }],
         stop.clone(),
     );
