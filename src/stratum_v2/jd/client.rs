@@ -20,7 +20,7 @@ use crate::{
     p2pool::jd::Prepared,
     stratum_v2::{
         extensions::{
-            pages, DeclareMiningJobTransactions, ExtensionMessage, PayoutOutputsStale,
+            pages, str0_255, DeclareMiningJobTransactions, ExtensionMessage, PayoutOutputsStale,
             ProvideMissingTransactionsPositions, RequestExtensions, RequestExtensionsError,
             RequestExtensionsSuccess, RequestPayoutOutputs, RequestPayoutOutputsError,
             RequestPayoutOutputsSuccess, LARGE_TEMPLATES, NEGOTIATION, PAYOUT_OUTPUTS,
@@ -106,6 +106,10 @@ pub struct JdTarget {
     /// P2Pool, when the identity names a donation itself, and once the pool
     /// refused the option.
     pub pickaxe_donation: Option<Arc<RwLock<crate::donation::bch::BchDonation>>>,
+    /// The operator's name (`--pool-tag`) as given, which a P2Pool pool
+    /// writes the coinbase tag from (Requested Payout Outputs and
+    /// `/jd_prepare`); empty when none.
+    pub operator_name: String,
 }
 
 // The miner's donation at a Pickaxe pool
@@ -649,7 +653,7 @@ fn uplink(
     )?;
     let local_rates = first.local_rates;
     let (payouts, asks) = if granted.payouts {
-        let (door, asks) = Payouts::new(local_rates);
+        let (door, asks) = Payouts::new(local_rates, target.operator_name.clone());
         (Some(Arc::new(door)), Some(asks))
     } else {
         (None, None)
@@ -667,6 +671,7 @@ fn uplink(
                 api: api.clone(),
                 payout: payout.to_owned(),
                 share_owner: share_owner.to_owned(),
+                operator_name: target.operator_name.clone(),
                 tokens: std::sync::Mutex::new(VecDeque::from([first.bytes.clone()])),
                 consumed: std::sync::atomic::AtomicUsize::new(0),
             }))
@@ -1279,9 +1284,11 @@ struct Inflight {
 
 // What: one preparation's payout request (0x5052), served by the uplink: it
 // takes a held token (allocating its replacement), sends RequestPayoutOutputs
-// with the template's revenue, height, parent, bits and script head, and
-// answers the preparation with the coinbase the pool's answer makes
-// (`payouts::exact_coinbase`). One request is in flight at a time. A token
+// with the template's revenue, height, parent, bits and script head, the
+// operator's name and the node's subversion (each cut only to its field's
+// 255 bytes), and answers the preparation with the coinbase the pool's
+// answer makes (`payouts::exact_coinbase`), its script the prefix the pool
+// answered with the coinbase tag. One request is in flight at a time. A token
 // from before a PayoutOutputsStale (an answer or stale-payout-outputs on
 // it) asks again with a fresh token, at most 8 times. stale-payout-outputs
 // on a fresh token means the pool's node is on another block: that
@@ -1317,7 +1324,9 @@ impl PayoutWork {
             height: self.ask.height,
             prev_hash: self.ask.previous_hash,
             nbits: self.ask.bits,
-            coinbase_prefix: self.ask.head.clone(),
+            coinbase_script_head: self.ask.head.clone(),
+            operator_name: str0_255(&self.ask.operator_name).to_owned(),
+            node_subversion: str0_255(&self.ask.node_subversion).to_owned(),
         }
         .frame()?;
         self.inflight = Some(Inflight {
@@ -1717,7 +1726,9 @@ fn declare(
     token: &[u8],
     template: &BchTemplate,
 ) -> Result<(), String> {
-    let head = template.script_head();
+    // The script a prepared coinbase carries, the coinbase tag the pool
+    // wrote included (`BchTemplate::coinbase_script_prefix`).
+    let head = template.coinbase_script_prefix();
     // The outputs of the template's own plan (the session's:
     // templates on another plan are never declared), commitment and tickets
     // included (`BchTemplate::declared_outputs`).
@@ -1820,6 +1831,7 @@ mod tests {
             required: false,
             pickaxe_donation: donation
                 .map(|bps| Arc::new(RwLock::new(BchDonation::try_from(bps).unwrap()))),
+            operator_name: String::new(),
         };
         assert_eq!(target(None).login(), "bchtest:qq.rig");
         assert_eq!(
@@ -2091,6 +2103,7 @@ mod tests {
             p2pool_prepare_api: Some("http://127.0.0.1:1/jd_prepare".into()),
             required: true,
             pickaxe_donation: None,
+            operator_name: String::new(),
         };
         let (handle, _worker) = spawn_p2pool(
             vec![target],
@@ -2197,6 +2210,8 @@ mod tests {
                 p2pool_prepare_api: Some(config["api"].as_str().unwrap().into()),
                 required: true,
                 pickaxe_donation: None,
+                // P2Pool writes the coinbase tag from it.
+                operator_name: "Pickaxe JD test".into(),
             };
             let session_stop = Arc::new(AtomicBool::new(false));
             let guard = Stop(session_stop.clone());
@@ -2221,13 +2236,11 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
             };
             let mut personal = original.clone();
-            personal.tag(b"Pickaxe JD test");
             personal.declare(personal_plan);
             personal
                 .prepare_p2pool()
                 .expect("personal PPLNS bytes must prepare");
             let mut donation = original.clone();
-            donation.tag(b"Pickaxe JD test");
             donation.declare(donation_plan);
             donation
                 .prepare_p2pool()
@@ -2526,15 +2539,17 @@ mod tests {
 
     // What: the uplink's payout request for a preparation: it goes as
     // RequestPayoutOutputs with the token and the template's revenue,
-    // height, parent, bits and head; the pool's exact answer answers the
-    // preparation with that token and coinbase; an answer on a token from
-    // before a notice asks again (up to 8 times, then the session ends);
-    // stale-payout-outputs on a fresh token fails only the preparation; any
-    // other code fails both.
+    // height, parent, bits and head, the session's operator name and the
+    // template's node subversion (a name over 255 bytes cut between
+    // characters); the pool's exact answer answers the preparation with that
+    // token and coinbase, whose script is the prefix the pool answered; an
+    // answer on a token from before a notice asks again (up to 8 times, then
+    // the session ends); stale-payout-outputs on a fresh token fails only
+    // the preparation; any other code fails both.
     // Look here if: `PayoutWork` changes.
     #[test]
     fn a_payout_request_answers_its_preparation() {
-        let (door, asks) = Payouts::new(true);
+        let (door, asks) = Payouts::new(true, "MyPool".into());
         let preparation = thread::spawn(move || {
             door.prepare(
                 101,
@@ -2542,6 +2557,7 @@ mod tests {
                 [3; 32],
                 1_000,
                 vec![0x01, 0x65],
+                "/Knuth:1.9.0/".into(),
                 16,
                 1_700_000_000,
             )
@@ -2571,10 +2587,14 @@ mod tests {
                 height: 101,
                 prev_hash: [3; 32],
                 nbits: 0x207f_ffff,
-                coinbase_prefix: vec![0x01, 0x65],
+                coinbase_script_head: vec![0x01, 0x65],
+                operator_name: "MyPool".into(),
+                node_subversion: "/Knuth:1.9.0/".into(),
             }
         );
         let outputs = serialize_outputs(&[(1_000, vec![0x51])]);
+        // The head, then the push of the tag the pool wrote.
+        let tagged = [0x01, 0x65, 0x03, b't', b'a', b'g'];
         let answer = |id: u32| {
             RequestPayoutOutputsSuccess {
                 request_id: id,
@@ -2583,6 +2603,7 @@ mod tests {
                 sequence: u32::MAX,
                 locktime: 0,
                 outputs: outputs.clone(),
+                coinbase_prefix: tagged.to_vec(),
             }
             .frame()
             .unwrap()
@@ -2598,7 +2619,7 @@ mod tests {
         let prepared = preparation.join().unwrap().unwrap();
         assert_eq!(prepared.token, vec![0xaa; 26]);
         assert_eq!(prepared.coinbase.outputs, vec![(1_000, vec![0x51])]);
-        assert_eq!(prepared.coinbase.head, [0x01, 0x65]);
+        assert_eq!(prepared.coinbase.head, tagged);
         // stale-payout-outputs: on a fresh token only the preparation
         // fails; any other code ends the session.
         let error = |id: u32, code: &str| {
@@ -2616,12 +2637,19 @@ mod tests {
             previous_hash: [3; 32],
             value: 1_000,
             head: vec![0x01, 0x65],
+            // 400 bytes of two-byte characters.
+            operator_name: "é".repeat(200),
+            node_subversion: String::new(),
             extranonce: 16,
             min_time: 1_700_000_000,
             reply,
         };
         let mut work = PayoutWork::new(ask(reply));
-        work.request(7, token(1)).unwrap();
+        let mut sent = work.request(7, token(1)).unwrap();
+        let name = RequestPayoutOutputs::decode(sent.payload())
+            .unwrap()
+            .operator_name;
+        assert_eq!(name, "é".repeat(127));
         assert_eq!(
             work.receive(&mut error(7, STALE_PAYOUT_OUTPUTS), 1),
             Ok(Some(false))

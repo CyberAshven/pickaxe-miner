@@ -41,6 +41,10 @@ pub struct BchTemplate {
     /// The parent block's time, on a network that allows
     /// minimum-difficulty blocks (Chipnet); see `stale_bits`.
     pub parent_time: Option<u32>,
+    /// The BIP 14 subversion of the node that built the template, such as
+    /// "/Bitcoin Cash Node:29.1.0(EB32.0)/"; empty when unknown. Sent to a
+    /// P2Pool pool, which names the node in the coinbase tag it writes.
+    pub node_subversion: String,
     coinbase_flags: Vec<u8>,
     /// Shared, so a template's copies (with tokens, a plan or a
     /// pool's name) and the jobs a pool checks for Job Declaration clients
@@ -244,6 +248,7 @@ impl BchTemplate {
             size_limit,
             coinbase_value,
             parent_time: None,
+            node_subversion: String::new(),
             coinbase_flags,
             merkle_path: coinbase_path(&transaction_hashes).into(),
             transactions: transactions.into(),
@@ -338,6 +343,7 @@ impl BchTemplate {
                 + u64::from(provided.reserve),
             coinbase_value: provided.value,
             parent_time: None,
+            node_subversion: String::new(),
             coinbase_flags: prefix[push.len()..].to_vec(),
             transactions: provided.transactions.into(),
             txids: hashes.into(),
@@ -374,6 +380,7 @@ impl BchTemplate {
             size_limit: context.size_limit,
             coinbase_value: context.coinbase_value,
             parent_time: context.parent_time,
+            node_subversion: String::new(),
             coinbase_flags: Vec::new(),
             transactions: Vec::new().into(),
             txids: Vec::new().into(),
@@ -411,6 +418,7 @@ impl BchTemplate {
             size_limit: context.size_limit,
             coinbase_value: context.coinbase_value,
             parent_time: context.parent_time,
+            node_subversion: String::new(),
             coinbase_flags: Vec::new(),
             merkle_path: coinbase_path(&txids).into(),
             transactions: transactions.into(),
@@ -451,6 +459,7 @@ impl BchTemplate {
             size_limit: 1_000_000,
             coinbase_value: 0,
             parent_time: None,
+            node_subversion: String::new(),
             coinbase_flags: Vec::new(),
             transactions: Vec::new().into(),
             txids: Vec::new().into(),
@@ -606,6 +615,7 @@ impl BchTemplate {
                 &self.previous_hash,
                 self.coinbase_value,
                 &self.script_head(),
+                &self.node_subversion,
                 None,
             )?));
         } else if let (Some(plan), Some(payouts)) = (self.jd.as_ref(), self.payouts()) {
@@ -615,6 +625,7 @@ impl BchTemplate {
                 self.previous_hash,
                 self.coinbase_value,
                 self.script_head(),
+                self.node_subversion.clone(),
                 plan.upstream_prefix.len() + plan.rollable(),
                 self.min_time,
             )?));
@@ -691,11 +702,23 @@ impl BchTemplate {
     }
 
     /// The coinbase script's head: the BIP34 height push, the
-    /// node's flags and the pool's name; a custom job's `coinbase_prefix`.
+    /// node's flags and the pool's name (`tag`). Under Job Declaration it
+    /// carries no name and is what a payout request (0x5052) or P2Pool's
+    /// preparation sends; the pool answers the script before the extranonce.
     pub fn script_head(&self) -> Vec<u8> {
         let mut head = height_script(self.height);
         head.extend_from_slice(&self.coinbase_flags);
         head
+    }
+
+    /// The coinbase script before the extranonce, as a custom job declares
+    /// it (`coinbase_prefix`): the prepared coinbase's (the head and the tag
+    /// a P2Pool pool wrote), else `script_head`.
+    pub fn coinbase_script_prefix(&self) -> Vec<u8> {
+        match self.prepared_coinbase() {
+            Some(coinbase) => coinbase.head.clone(),
+            None => self.script_head(),
+        }
     }
 
     /// A custom job's template, without transactions.
@@ -1124,9 +1147,11 @@ impl BchTemplate {
     fn split(&self, coinbase: Coinbase, extranonce_len: usize) -> CoinbaseParts {
         // The coinbase script is at most 100 bytes, so its CompactSize is one
         // byte; a forwarder's extranonce follows its push and
-        // tag.
+        // tag, a prepared coinbase's the head the pool answered.
         let offset = if self.is_safa() {
             1 + TAG.len()
+        } else if let Some(prepared) = &self.p2pool {
+            prepared.coinbase.prefix.len()
         } else {
             4 + 1 + 32 + 4 + 1 + height_script(self.height).len() + self.coinbase_flags.len()
         };

@@ -171,7 +171,8 @@ row per device with its label, status, rate over 5 minutes and over
 share, current share difficulty, protocol and latest issue. Tab switches to the
 overview, the arrow keys, PgUp/PgDn, Home and End move the highlighted row
 (PR #42; the overview scrolls), Enter opens its Device panel, and `a` opens
-Advanced settings. An
+Advanced settings. While the server runs your own P2Pool or mines at a P2Pool
+node, `p` opens P2Pool's own screens (docs/p2pool.md, "P2Pool's screens"). An
 address-only worker still gets its own row and unique work. Both rates come
 from validated shares after a 30-second warm-up; they are statistical
 estimates, so compare the 1-hour rate with the device's own figure. Up to 64
@@ -567,7 +568,9 @@ answers only a `RequestExtensions` sent right after setup, Pickaxe answers
 one at any time after setup. 0x5052 and 0x4C54 are **experimental
 identifiers shared with Knuth**, not in the SV2 extension registry; both
 implementations use the same identifiers and byte layouts
-(`src/stratum_v2/extensions.rs`, Knuth's `docs/sv2.md`). Every integer is
+(`src/stratum_v2/extensions.rs`, Knuth's `docs/sv2.md`), 0x5052's with the
+coinbase tag fields BCH P2Pool defines
+([job-declaration.md](job-declaration.md#extensions)). Every integer is
 little-endian, a TLV field's type and length included, which the
 extension's own examples print big-endian.
 

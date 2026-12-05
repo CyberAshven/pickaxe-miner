@@ -383,6 +383,7 @@ fn serve(
         accept_job_declaration,
         job_declaration,
         p2pool_prepare_api,
+        p2pool_api,
         ..
     } = action
     else {
@@ -404,18 +405,29 @@ fn serve(
             return Err("P2Pool own templates need an upstream, Job Declaration and no pool-template fallback".into());
         }
     }
+    // The pool name under Job Declaration
+    // What: a server that declares its jobs to a pool sends --pool-tag to it
+    // as given, as the operator name (0x5052 or /jd_prepare) of the coinbase
+    // tag a P2Pool pool writes, and writes no name into the coinbases itself.
+    // Why: P2Pool fits the name by the shared tag rules into the scriptSig
+    // it answers, after a head of only the height push and the node's flags.
+    // Look here if: the blocks of a P2Pool pool name no operator, or the
+    // name is refused under Job Declaration.
+    let operator_name = pool_tag.clone().filter(|_| declaring).unwrap_or_default();
+    let pool_tag = pool_tag.filter(|_| !declaring);
     // Where each device's difficulty starts.
     let share_target = match start_difficulty {
         None => compact_target(0x1b0ffff0)?,
         Some(difficulty) => difficulty_target(difficulty)?,
     };
-    // The pool's name, at most 20 printable characters.
-    let pool_tag: Vec<u8> = match pool_tag.as_deref().map(str::trim) {
-        None | Some("") => Vec::new(),
-        Some(tag) if tag.len() <= 20 && tag.chars().all(|c| c.is_ascii_graphic() || c == ' ') => {
-            tag.as_bytes().to_vec()
+    // The pool name in the coinbases this server builds: cut to fit or
+    // left out, never refused (P2Pool fits its own with --own-p2pool).
+    let pool_tag: Vec<u8> = {
+        let fitted = config::fit_pool_tag(pool_tag.as_deref().unwrap_or_default());
+        if let Some(change) = &fitted.change {
+            eprintln!("Pool name: {change}");
         }
-        Some(_) => return Err("--pool-tag must be 1 to 20 printable characters".into()),
+        fitted.tag.into_bytes()
     };
     let donation = Arc::new(RwLock::new(
         donation.unwrap_or(config.bch_donation).for_this_build(),
@@ -604,6 +616,13 @@ fn serve(
             .collect::<Vec<_>>()
             .join(" → "),
     });
+    // The node whose P2Pool screens `p` opens, if any.
+    let p2pool_screens_api = p2pool_screens_api(
+        own_p2pool.is_some(),
+        p2pool_api.as_deref(),
+        p2pool_prepare_api.as_deref(),
+        pools.first(),
+    )?;
     // What the server started with, for its Advanced page.
     let started = started_text(&Started {
         sv2: bound,
@@ -611,7 +630,12 @@ fn serve(
         templates: tp_bound,
         start_difficulty: start_difficulty.unwrap_or(4096),
         join_start_difficulty: pools.first().and_then(|pool| pool.start_difficulty),
-        pool_tag: String::from_utf8_lossy(&pool_tag).into_owned(),
+        // Under Job Declaration, the name sent to the pool.
+        pool_tag: if declaring {
+            operator_name.clone()
+        } else {
+            String::from_utf8_lossy(&pool_tag).into_owned()
+        },
         pools: pool_address.clone(),
         custom_user,
         fee: public.as_ref().and_then(|public| {
@@ -677,6 +701,7 @@ fn serve(
                 pickaxe_donation: (p2pool_prepare_api.is_none()
                     && !super::sv1::names_donation(&pool.identity))
                 .then(|| donation.clone()),
+                operator_name: operator_name.clone(),
             })
             .collect();
         if p2pool_prepare_api.is_some() {
@@ -908,6 +933,8 @@ fn serve(
         let mut selection = Selection::default();
         let mut panel: Option<DevicePanel> = None;
         let mut connect: Option<ConnectPage> = None;
+        // P2Pool's screens, which `p` opens over the dashboard.
+        let mut p2pool_screens: Option<crate::p2pool::view::Screens> = None;
         // A view's Connection info, read again when the view asks, as
         // opening the page (`i`) does.
         let connect_page = |interfaces| ConnectPage {
@@ -996,7 +1023,9 @@ fn serve(
                 terminal
                     .terminal
                     .draw(|frame| {
-                        if let Some(page) = connect.as_ref() {
+                        if let Some(open) = p2pool_screens.as_ref() {
+                            open.draw(frame)
+                        } else if let Some(page) = connect.as_ref() {
                             render_connect(frame, page)
                         } else if let Some(view) = panel.as_ref() {
                             super::panel::render(frame, view)
@@ -1015,6 +1044,11 @@ fn serve(
                                 &overview_text,
                                 &devices,
                                 device_offset,
+                                if p2pool_screens_api.is_some() {
+                                    OVERVIEW_FOOTER_P2POOL
+                                } else {
+                                    OVERVIEW_FOOTER
+                                },
                                 &lights,
                             )
                         } else {
@@ -1023,7 +1057,7 @@ fn serve(
                                 &header,
                                 &lines,
                                 &mut selection.table,
-                                &serve_footer(update_said.as_deref()),
+                                &serve_footer(update_said.as_deref(), p2pool_screens_api.is_some()),
                                 &lights,
                             )
                         }
@@ -1032,6 +1066,18 @@ fn serve(
                 if event::poll(Duration::from_millis(500)).map_err(|_| "cannot read terminal")? {
                     if let Event::Key(key) = event::read().map_err(|_| "cannot read terminal")? {
                         if key.kind == KeyEventKind::Press {
+                            // P2Pool's screens take every key; Ctrl+C there
+                            // stops the server as everywhere.
+                            if let Some(open) = p2pool_screens.as_mut() {
+                                match open.handle_key(key) {
+                                    crate::p2pool::view::Step::Stay => {}
+                                    crate::p2pool::view::Step::Back => p2pool_screens = None,
+                                    crate::p2pool::view::Step::Quit => {
+                                        stop.store(true, Ordering::Relaxed)
+                                    }
+                                }
+                                continue;
+                            }
                             // On Connection info, a number copies
                             // that line.
                             if let Some(page) = connect.as_mut() {
@@ -1113,6 +1159,17 @@ fn serve(
                                     }
                                 }
                                 KeyCode::Char('a') | KeyCode::Char('A') => advanced = !advanced,
+                                KeyCode::Char('p') | KeyCode::Char('P') if !advanced => {
+                                    if let Some(api) = p2pool_screens_api.as_deref() {
+                                        p2pool_screens = crate::p2pool::view::Screens::open(
+                                            api,
+                                            config.network,
+                                            Some(config.payout_address.as_str()),
+                                            Some("the dashboard"),
+                                        )
+                                        .ok();
+                                    }
+                                }
                                 KeyCode::Char('i') | KeyCode::Char('I') if !advanced => {
                                     connect =
                                         Some(connect_page(crate::reach::Interfaces::detect()));
@@ -1298,7 +1355,8 @@ fn serve(
 // P2Pool (a Public Solo Endpoint mines your node, whose templates do not
 // fail over); with your own P2Pool, the fee only from the coinbase (P2Pool
 // pays it in each block) and no Job Declaration from miners (P2Pool builds
-// the jobs).
+// the jobs); the pool name with --upstream only with --job-declaration
+// (without it the pool builds the blocks and is told no name).
 // Look here if: a Pool-mode command is refused, or a Public Solo Endpoint
 // takes fallback pools.
 fn check_pool_flags(action: &StratumV2Command) -> Result<(), String> {
@@ -1308,11 +1366,21 @@ fn check_pool_flags(action: &StratumV2Command) -> Result<(), String> {
         fallback_pool,
         pool_fee_mode,
         accept_job_declaration,
+        upstream,
+        job_declaration,
+        pool_tag,
         ..
     } = action
     else {
         return Ok(());
     };
+    if pool_tag.is_some() && !upstream.is_empty() && job_declaration.is_none() {
+        return Err(
+            "--pool-tag with --upstream needs --job-declaration: without it the pool builds \
+             the blocks"
+                .into(),
+        );
+    }
     if *public && !own_p2pool && !fallback_pool.is_empty() {
         return Err(
             "--fallback-pool with --public needs --own-p2pool: a Public Solo Endpoint mines \
@@ -1881,6 +1949,46 @@ fn render_advanced(
 /// Look here if: a light's color disagrees with its text.
 type StatusLight = (&'static str, Light, String);
 
+/// What: the API whose P2Pool screens `p` opens: your own P2Pool node's; a joined
+/// node's as --p2pool-api names it, else the --p2pool-prepare-api node's,
+/// else port 46884 on the pool's host when the login names a share address
+/// (`,p2p=`, as the ASIC setup's Join P2Pool sends). `None` when the server
+/// neither runs nor joins P2Pool, and the dashboards then offer no `p`.
+/// Look here if: `p` opens another node than the one mined at, or none at
+/// a P2Pool node.
+fn p2pool_screens_api(
+    own: bool,
+    api: Option<&str>,
+    prepare: Option<&str>,
+    pool: Option<&super::sv1::Upstream>,
+) -> Result<Option<String>, String> {
+    use crate::p2pool::view;
+    if own {
+        return Ok(Some(view::own_api()));
+    }
+    if let Some(api) = api {
+        return view::api_base(api).map(Some);
+    }
+    let Some(pool) = pool else {
+        return Ok(None);
+    };
+    if let Some(base) = prepare.and_then(|url| {
+        url.trim()
+            .trim_end_matches('/')
+            .strip_suffix("/jd_prepare")
+            .and_then(|base| view::api_base(base).ok())
+    }) {
+        return Ok(Some(base));
+    }
+    let names_share = pool
+        .identity
+        .split_once([',', ' '])
+        .is_some_and(|(_, options)| options.contains("p2p="));
+    Ok(names_share
+        .then(|| view::joined_api(&pool.address))
+        .flatten())
+}
+
 fn status_lights(
     own: Option<&crate::p2pool::own::OwnNode>,
     joining: bool,
@@ -2092,6 +2200,7 @@ fn render_dashboard(
     status: &str,
     devices: &[DeviceSnapshot],
     offset: usize,
+    footer: &str,
     lights: &[StatusLight],
 ) {
     let lights = light_lines(lights, frame.area().width.saturating_sub(2));
@@ -2137,7 +2246,7 @@ fn render_dashboard(
         .block(Block::bordered().title(title)),
         areas[1],
     );
-    frame.render_widget(Paragraph::new("Tab  Workers · ↑/↓ PgUp/PgDn  Devices · a  Advanced settings · q  Stop server\nRate uses validated shares; 30s warm-up, up to 5m window."), areas[2]);
+    frame.render_widget(Paragraph::new(footer), areas[2]);
 }
 
 /// The overview's devices table: its columns, and a device's row.
@@ -2292,19 +2401,36 @@ fn render_workers(
 }
 
 // Enter opens the Device panel for the highlighted row.
-/// The workers page's footer: its keys, then what U last said about
-/// Pickaxe's own update in place of the note under them.
-fn serve_footer(update_said: Option<&str>) -> String {
+/// The workers page's footer: its keys (with `p` while the server runs or
+/// joins P2Pool), then what U last said about Pickaxe's own update in place
+/// of the note under them.
+fn serve_footer(update_said: Option<&str>, p2pool: bool) -> String {
+    let keys = if p2pool {
+        SERVE_FOOTER_P2POOL
+    } else {
+        SERVE_FOOTER
+    };
     match update_said {
         Some(said) => format!(
-            "{}\n{said}",
-            SERVE_FOOTER.lines().next().unwrap_or_default()
+            "{}
+{said}",
+            keys.lines().next().unwrap_or_default()
         ),
-        None => SERVE_FOOTER.to_owned(),
+        None => keys.to_owned(),
     }
 }
 
-const SERVE_FOOTER: &str ="Tab  Overview · ↑/↓ PgUp/PgDn  Select · Enter  Device panel · i  Connection info · a  Advanced settings · q  Stop server\nNow and 1 hour come from validated shares (30s warm-up); Device says, Temp and Fan are the device's own report.";
+const SERVE_FOOTER: &str ="Tab  Overview · ↑/↓ PgUp/PgDn  Select · Enter  Device panel · i  Connection info · a  Advanced settings · q  Stop server
+Now and 1 hour come from validated shares (30s warm-up); Device says, Temp and Fan are the device's own report.";
+// `p` opens P2Pool's screens while the server runs or joins P2Pool.
+const SERVE_FOOTER_P2POOL: &str = "Tab  Overview · ↑/↓  Select · Enter  Device panel · i  Connection info · p  P2Pool · a  Advanced settings · q  Stop server
+Now and 1 hour come from validated shares (30s warm-up); Device says, Temp and Fan are the device's own report.";
+const OVERVIEW_FOOTER: &str =
+    "Tab  Workers · ↑/↓ PgUp/PgDn  Devices · a  Advanced settings · q  Stop server
+Rate uses validated shares; 30s warm-up, up to 5m window.";
+const OVERVIEW_FOOTER_P2POOL: &str =
+    "Tab  Workers · ↑/↓ PgUp/PgDn  Devices · p  P2Pool · a  Advanced settings · q  Stop server
+Rate uses validated shares; 30s warm-up, up to 5m window.";
 const WATCH_FOOTER: &str = "↑/↓ PgUp/PgDn  Select · Enter  Device panel · q  Quit (the server keeps running)\nThe server's saved status; Now and 1 hour come from validated shares. Device actions go straight to the device.";
 
 /// One row of the workers table, from the live server or its saved status.
@@ -3928,12 +4054,78 @@ mod tests {
 
     #[test]
     fn what_u_says_about_an_update_takes_the_workers_notes_line() {
-        assert_eq!(serve_footer(None), SERVE_FOOTER);
-        let said = serve_footer(Some("Downloading Pickaxe v0.0.5…"));
+        assert_eq!(serve_footer(None, false), SERVE_FOOTER);
+        let said = serve_footer(Some("Downloading Pickaxe v0.0.5…"), false);
         let lines: Vec<&str> = said.lines().collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], SERVE_FOOTER.lines().next().unwrap());
         assert_eq!(lines[1], "Downloading Pickaxe v0.0.5…");
+    }
+
+    // What: `p` reads your own P2Pool's API, a joined node's as given, its
+    // preparation node's, or port 46884 on the pool's host when the login
+    // names a share address; at a pool that is not P2Pool there is no `p`,
+    // and the footers say whether there is.
+    // Look here if: p2pool_screens_api or the footers change.
+    #[test]
+    fn p_opens_the_screens_of_the_p2pool_node_this_server_runs_or_joins() {
+        let pool = |identity: &str| super::super::sv1::Upstream {
+            address: "pool.example:3336".into(),
+            authority: [0; 32],
+            identity: identity.into(),
+            remote: true,
+            donation: None,
+            public: false,
+            prefer: None,
+            fixed_version: false,
+            miners: None,
+            serving: None,
+            start_difficulty: None,
+        };
+        let share = pool("bchtest:qpayout,p2p=bchtest:qshare");
+        let plain = pool("bchtest:qpayout");
+        assert_eq!(
+            p2pool_screens_api(true, None, None, Some(&share)).unwrap(),
+            Some("http://127.0.0.1:46860".into())
+        );
+        assert_eq!(
+            p2pool_screens_api(
+                false,
+                Some("http://pool.example:46885/"),
+                None,
+                Some(&plain)
+            )
+            .unwrap(),
+            Some("http://pool.example:46885".into())
+        );
+        assert!(p2pool_screens_api(false, Some("pool.example:46885"), None, Some(&plain)).is_err());
+        assert_eq!(
+            p2pool_screens_api(
+                false,
+                None,
+                Some("https://pool.example/api/jd_prepare"),
+                Some(&share)
+            )
+            .unwrap(),
+            Some("https://pool.example/api".into())
+        );
+        assert_eq!(
+            p2pool_screens_api(false, None, None, Some(&share)).unwrap(),
+            Some("http://pool.example:46884".into())
+        );
+        assert_eq!(
+            p2pool_screens_api(false, None, None, Some(&plain)).unwrap(),
+            None
+        );
+        assert_eq!(p2pool_screens_api(false, None, None, None).unwrap(), None);
+        for footer in [SERVE_FOOTER_P2POOL, OVERVIEW_FOOTER_P2POOL] {
+            assert!(footer.contains("p  P2Pool"), "{footer}");
+        }
+        for footer in [SERVE_FOOTER, OVERVIEW_FOOTER] {
+            assert!(!footer.contains("P2Pool"), "{footer}");
+        }
+        assert_eq!(serve_footer(None, true), SERVE_FOOTER_P2POOL);
+        assert!(serve_footer(Some("Downloading…"), true).starts_with("Tab  Overview · ↑/↓  Select"));
     }
 
     /// A `stratum-v2 serve` command line.
@@ -3960,8 +4152,9 @@ mod tests {
     // and P2Pool's own settings become P2Pool's fee in basis points, fee
     // address, signature and donation; fee modes work and both, a
     // signature over 16 bytes, a fee over 10% and miners' own templates
-    // are refused with --own-p2pool, and fallback pools with --public only
-    // with --own-p2pool.
+    // are refused with --own-p2pool, fallback pools with --public only
+    // with --own-p2pool, and --pool-tag with --upstream only with
+    // --job-declaration.
     // Look here if: `check_pool_flags` or `own_options` change.
     #[test]
     fn pool_mode_flags_reach_p2pools_config_and_what_p2pool_cannot_do_is_refused() {
@@ -4008,6 +4201,12 @@ mod tests {
             "--accept-job-declaration"
         ]))
         .is_err());
+        // The pool name at a pool only with Job Declaration, which sends it.
+        let at_pool = ["--upstream", "pool.example:3336", "--pool-tag", "MyPool"];
+        assert!(check_pool_flags(&serve(&at_pool))
+            .unwrap_err()
+            .contains("--job-declaration"));
+        check_pool_flags(&serve(&[&at_pool[..], &["--job-declaration"]].concat())).unwrap();
         // The operator's settings, as P2Pool takes them.
         config.p2pool = config::SavedP2Pool {
             donation: Some("0.5".parse().unwrap()),
@@ -4047,13 +4246,22 @@ mod tests {
         let operator = options.operator.unwrap();
         assert_eq!((operator.fee, operator.donation), (None, 100));
         assert!(!options.standalone);
-        // P2Pool's limits.
-        assert!(own_options(
-            &serve(&["--own-p2pool", "--pool-tag", "/SeventeenBytes!/"]),
-            &config
+        // P2Pool fits the pool signature itself: a long one goes as given.
+        let options = own_options(
+            &serve(&[
+                "--own-p2pool",
+                "--pool-tag",
+                " /A Pool Name Longer Than 24/ ",
+            ]),
+            &config,
         )
-        .unwrap_err()
-        .contains("16"));
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            options.operator.unwrap().signature.as_deref(),
+            Some("/A Pool Name Longer Than 24/")
+        );
+        // The limits of P2Pool.
         assert!(own_options(
             &serve(&["--own-p2pool", "--public", "--pool-fee", "10.5"]),
             &config
@@ -5483,6 +5691,7 @@ mod tests {
                         "Chipnet · Node Ready · Donation 1.5%",
                         &rows,
                         0,
+                        OVERVIEW_FOOTER,
                         &[],
                     )
                 })
@@ -5511,6 +5720,7 @@ mod tests {
                         "Chipnet · Node Ready",
                         &rows,
                         1,
+                        OVERVIEW_FOOTER,
                         &[],
                     )
                 })

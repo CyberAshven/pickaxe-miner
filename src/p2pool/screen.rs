@@ -149,6 +149,18 @@ pub fn command(
             no_update,
             standalone,
         } => run(cfg, config_path, plain, *no_update, *standalone),
+        // P2Pool's screens: for any node, read from its API.
+        P2poolCommand::View { api } => {
+            let api = api.clone().unwrap_or_else(super::view::own_api);
+            if plain {
+                return Err(format!(
+                    "P2Pool's screens need a terminal; its web dashboard is at {}/dashboard",
+                    super::view::api_base(&api)?
+                ));
+            }
+            let own = crate::config::validate_payout_address(cfg.network, &cfg.payout_address).ok();
+            super::view::run(&api, cfg.network, own.as_deref())
+        }
     }
 }
 
@@ -482,21 +494,29 @@ fn screen(
     let mut terminal =
         Terminal::new(CrosstermBackend::new(std::io::stdout())).map_err(|e| e.to_string())?;
     let mut status = String::new();
+    // P2Pool's screens, which `p` opens over this screen.
+    let mut screens: Option<super::view::Screens> = None;
     while !stop.load(Ordering::Relaxed) {
-        let shown = Shown {
-            view,
-            state: supervisor.state(),
-            running_for: supervisor.running_for(),
-            restarts: supervisor.restarts(),
-            node: node_watch.check(),
-            update: &*update,
-            auto_update: settings.auto_update,
-            log: supervisor.log(40),
-            status: &status,
-        };
-        terminal
-            .draw(|area| draw(area, &shown))
-            .map_err(|e| e.to_string())?;
+        if let Some(open) = screens.as_ref() {
+            terminal
+                .draw(|frame| open.draw(frame))
+                .map_err(|e| e.to_string())?;
+        } else {
+            let shown = Shown {
+                view,
+                state: supervisor.state(),
+                running_for: supervisor.running_for(),
+                restarts: supervisor.restarts(),
+                node: node_watch.check(),
+                update: &*update,
+                auto_update: settings.auto_update,
+                log: supervisor.log(40),
+                status: &status,
+            };
+            terminal
+                .draw(|area| draw(area, &shown))
+                .map_err(|e| e.to_string())?;
+        }
         if !event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
             continue;
         }
@@ -506,12 +526,29 @@ fn screen(
         if key.kind != KeyEventKind::Press {
             continue;
         }
+        if let Some(open) = screens.as_mut() {
+            match open.handle_key(key) {
+                super::view::Step::Stay => {}
+                super::view::Step::Back => screens = None,
+                super::view::Step::Quit => return Ok(Exit::Quit),
+            }
+            continue;
+        }
         status.clear();
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return Ok(Exit::Quit),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Ok(Exit::Quit)
             }
+            KeyCode::Char('p') | KeyCode::Char('P') => match super::view::Screens::open(
+                &super::view::own_api(),
+                view.network,
+                Some(&view.plan.bootstrap_address),
+                Some("the P2Pool screen"),
+            ) {
+                Ok(open) => screens = Some(open),
+                Err(error) => status = error,
+            },
             KeyCode::Char('r') => supervisor.restart(),
             KeyCode::Char('u') => match update {
                 Update::Available(release) => return Ok(Exit::Update(release.clone())),
@@ -656,7 +693,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &Shown<'_>) {
         areas[1],
     );
     frame.render_widget(
-        Paragraph::new("u install update · a auto-update on/off · r restart P2Pool · q quit"),
+        Paragraph::new(
+            "p P2Pool's screens · u install update · a auto-update on/off · r restart P2Pool · q quit",
+        ),
         areas[2],
     );
 }

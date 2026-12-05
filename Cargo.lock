@@ -4173,6 +4173,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "p2poolv2_tui"
+version = "0.0.1-alpha"
+source = "git+https://github.com/CyberAshven/BitcoinCash-p2poolv2.git?rev=b896b251207086b45972172185d8736ae4872527#b896b251207086b45972172185d8736ae4872527"
+dependencies = [
+ "ratatui",
+ "serde",
+]
+
+[[package]]
 name = "palette"
 version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4397,7 +4406,7 @@ dependencies = [
 
 [[package]]
 name = "pickaxe_miner"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "asic-rs",
  "clap",
@@ -4417,6 +4426,7 @@ dependencies = [
  "naga",
  "num-bigint",
  "num-traits",
+ "p2poolv2_tui",
  "pollster",
  "qrcode",
  "rand 0.10.4",
@@ -4820,6 +4830,7 @@ dependencies = [
  "instability",
  "ratatui-core",
  "ratatui-crossterm",
+ "ratatui-macros",
  "ratatui-termina",
  "ratatui-termwiz",
  "ratatui-widgets",
@@ -4858,6 +4869,16 @@ dependencies = [
  "crossterm",
  "instability",
  "ratatui-core",
+]
+
+[[package]]
+name = "ratatui-macros"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed7dc68daa7498a43e4d68e0eb078427e10c38fbcfbb1e42d955f1fa2140d814"
+dependencies = [
+ "ratatui-core",
+ "ratatui-widgets",
 ]
 
 [[package]]

@@ -14,6 +14,7 @@ pub mod own;
 pub mod peers;
 pub mod release;
 pub mod screen;
+pub mod view;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
