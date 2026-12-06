@@ -94,7 +94,7 @@ tokio = { version = "1.50", optional = true, features = ["rt-multi-thread", "syn
 # Screen readers (eframe's `accesskit`) wait for AccessKit's move off the
 # unmaintained zbus 5 crates that its Linux support needs (deny.toml).
 eframe = { version = "0.37", optional = true, default-features = false, features = ["clipboard", "default_fonts", "wayland", "wgpu_no_default_features", "x11"] }
-egui_kittest = { version = "0.37", optional = true, features = ["wgpu"] }
+egui_kittest = { version = "0.38", optional = true, features = ["wgpu"] }
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 
 # The desktop window on Linux loads Wayland and X11 when it opens, so the one
