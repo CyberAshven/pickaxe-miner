@@ -782,7 +782,7 @@ mod tests {
             "P2Pool   ● running · share chain tip 1234 · 0 peers · up 1m 15s",
             "Node     ● Bitcoin Cash Node 29.2.0 · synced at height 328500",
             "Version  v0.0.1-alpha · auto-update off · v0.0.2 is available · press u to install",
-            "Chain    mini share chain · linked · no peers to dial yet · no seeds yet",
+            "Chain    mini share chain · linked · no peers to dial yet",
             &format!("Devices  {}", view.device_url),
             "1 restart",
             "Stratum V2 listening on",
@@ -814,8 +814,11 @@ mod tests {
         // Linked with peers to dial, and alone.
         let mut linked = plan.clone();
         linked.dial = vec!["/ip4/203.0.113.7/tcp/6884".to_owned(); 2].into();
+        assert_eq!(linked_text(&linked), "linked · dials 2 peers");
+        let mut mainnet_linked = linked.clone();
+        mainnet_linked.network = MiningNetwork::Mainnet;
         assert_eq!(
-            linked_text(&linked),
+            linked_text(&mainnet_linked),
             "linked · dials 2 peers · no seeds yet"
         );
         let mut alone = linked;
@@ -833,13 +836,15 @@ mod tests {
         let report = peers_report(MiningNetwork::Chipnet, &settings, &home, None);
         for expected in [
             "P2Pool peers on chipnet\n",
-            "Seeds: none yet (they come with Pickaxe releases)\n",
+            "Seeds:\n  /dns4/p2poolv2-chipnet.realbitcoin.cash/tcp/6886  not checked yet\n",
             "Yours:\n  /ip4/203.0.113.7/tcp/6884  not checked yet\n",
             "Known (P2Pool was connected to them): none yet\n",
             "`pickaxe p2pool peers --check` checks them now.",
         ] {
             assert!(report.contains(expected), "{expected}: {report}");
         }
+        assert!(peers_report(MiningNetwork::Mainnet, &settings, &home, None)
+            .contains("Seeds: none yet (they come with Pickaxe releases)\n"));
         let dial = vec!["/ip4/203.0.113.7/tcp/6884".to_owned()];
         assert!(
             peers_report(MiningNetwork::Chipnet, &settings, &home, Some(&dial))

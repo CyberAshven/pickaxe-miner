@@ -294,7 +294,6 @@ zmqpubhashblock = {zmq}
 version_mask = \"1fffffe0\"
 chain = \"bitcoin-cash\"
 bitcoin_cash_network = \"{network}\"
-bch_share_chain = \"{chain}\"
 wait_for_chain_sync = {wait}
 sv2_port = {SV2_PORT}
 sv2_authority_public_key = {public}
@@ -318,7 +317,6 @@ port = {API_PORT}
             zmq = toml_string(&self.zmq),
             stratum_extra = self.stratum_extra(),
             network = self.network.as_str(),
-            chain = self.settings.share_chain.as_str(),
             // With no peers this node is the share chain; waiting for a
             // current chain would keep its ports closed for good.
             wait = !dial.is_empty(),
@@ -1093,7 +1091,6 @@ mod tests {
             "zmqpubhashblock = \"tcp://node.example:28332\"",
             "chain = \"bitcoin-cash\"",
             "bitcoin_cash_network = \"chipnet\"",
-            "bch_share_chain = \"mini\"",
             "wait_for_chain_sync = false",
             "sv2_port = 3361",
             &format!("sv2_authority_public_key = \"{public}\""),
@@ -1103,6 +1100,7 @@ mod tests {
         ] {
             assert!(toml.contains(expected), "{expected}:\n{toml}");
         }
+        assert!(!toml.contains("bch_share_chain"));
         assert!(!toml.contains(&secret) && !toml.contains("s3cret") && !toml.contains("p2pool\""));
         let env = plan.environment().unwrap();
         assert!(env.contains(&("P2POOL_STRATUM__SV2_AUTHORITY_SECRET_KEY".into(), secret)));
@@ -1171,13 +1169,16 @@ mod tests {
             "/dns4/localhost/tcp/{}",
             listener.local_addr().unwrap().port()
         );
-        let plan = plan_for(&home, vec![yours.clone()], None);
+        let mut plan = plan_for(&home, vec![yours.clone()], None);
+        // Use Mainnet here so the test only dials the loopback listener without
+        // touching live Chipnet seed servers.
+        plan.network = MiningNetwork::Mainnet;
         let toml = plan.config_toml().unwrap();
         assert!(toml.contains(&format!("dial_peers = [{}]", toml_string(&yours))));
         assert_eq!(plan.dial.get(), Some(&vec![yours.clone()]));
         // The check was kept for `pickaxe p2pool peers`.
         let kept =
-            super::super::peers::load(&super::super::peers::file(MiningNetwork::Chipnet, &home));
+            super::super::peers::load(&super::super::peers::file(MiningNetwork::Mainnet, &home));
         assert_eq!(kept.len(), 1);
         assert!(kept[0].address == yours && kept[0].millis.is_some());
         std::fs::remove_dir_all(home).unwrap();
