@@ -78,9 +78,10 @@ bchtest:...` writes `p2pool/<network>.toml` at each start:
   only; P2P 6860 on every interface (on this computer only when standalone).
   They differ from P2Pool's defaults so a node run by hand and Pickaxe's
   ASIC server can run beside it.
-- **Share chain:** mini by default (shares 256 times easier, for smaller
-  miners) or main: `pickaxe p2pool set --share-chain main`. Each network and
-  chain has its own store in `p2pool/`.
+- **Share chain:** Bitcoin Cash P2Pool uses a single share chain (post-fork
+  P2Pool rejects the removed `bch_share_chain` config key, so Pickaxe no
+  longer writes it to `p2pool/<network>.toml`). Existing `settings.json`
+  files that still contain `share_chain` continue to load cleanly.
 - **Peers:** as "Finding other P2Pool servers" below says. With peers
   to dial, P2Pool waits for their share chain before taking miners. With
   none, it starts its own and takes miners at once (it would otherwise wait
@@ -110,11 +111,12 @@ its first connection it finds the others itself (libp2p identify and
 Kademlia), so one server that answers is enough. Pickaxe gives it that
 first contact from three lists (`src/p2pool/peers.rs`):
 
-- **Seeds:** compiled into Pickaxe per network, `SEEDS_MAINNET` and
-  `SEEDS_CHIPNET`. **None yet.** The owner adds one as a libp2p address,
-  `/ip4/A.B.C.D/tcp/PORT`, `/ip6/.../tcp/PORT` or a DNS name
-  `/dns4/pool.example.com/tcp/PORT` (looked up at each start, so the server
-  can move), without `/p2p/<id>`; the next release carries it.
+- **Seeds:** compiled into Pickaxe per network, `SEEDS_MAINNET` (none yet)
+  and `SEEDS_CHIPNET` (`/dns4/p2poolv2-chipnet.realbitcoin.cash/tcp/6886`).
+  The owner adds seeds as libp2p addresses, `/ip4/A.B.C.D/tcp/PORT`,
+  `/ip6/.../tcp/PORT` or a DNS name `/dns4/pool.example.com/tcp/PORT`
+  (looked up at each start, so the server can move), without `/p2p/<id>`;
+  the next release carries them.
 - **Yours:** `pickaxe p2pool set --peer ADDRESS` (repeatable, same forms;
   `--no-peers` forgets them). Always dialed, first.
 - **Known:** the servers P2Pool dialed out to, read from its API's
