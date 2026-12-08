@@ -32,8 +32,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// The next Pickaxe release carries the list; each start checks every seed
 /// and dials the fastest that answer.
 pub const SEEDS_MAINNET: &[&str] = &[];
-/// Chipnet's seeds, added as [`SEEDS_MAINNET`] says. None yet.
-pub const SEEDS_CHIPNET: &[&str] = &[];
+/// Chipnet's seeds, added as [`SEEDS_MAINNET`] says.
+pub const SEEDS_CHIPNET: &[&str] = &["/dns4/p2poolv2-chipnet.realbitcoin.cash/tcp/6886"];
 
 /// Entries the known-peers file keeps.
 pub const FILE_CAP: usize = 64;
@@ -614,12 +614,13 @@ mod tests {
         let yours = std::slice::from_ref(&address);
         assert!(dial_list(MiningNetwork::Chipnet, yours, true, &home).is_empty());
         assert!(!file(MiningNetwork::Chipnet, &home).exists());
-        // Linked, the same peer is dialed and its check kept.
+        // Linked on Mainnet (no built-in seeds yet), only the local peer is dialed
+        // and its check kept without touching live Chipnet seed servers.
         assert_eq!(
-            dial_list(MiningNetwork::Chipnet, yours, false, &home),
+            dial_list(MiningNetwork::Mainnet, yours, false, &home),
             yours
         );
-        let kept = load(&file(MiningNetwork::Chipnet, &home));
+        let kept = load(&file(MiningNetwork::Mainnet, &home));
         assert_eq!(kept.len(), 1);
         assert!(!kept[0].learned && kept[0].millis.is_some());
         std::fs::remove_dir_all(home).unwrap();
@@ -861,7 +862,12 @@ mod tests {
             &["/ip4/203.0.113.8/tcp/6884".into()],
             &home,
         );
-        assert!(listing.seeds.is_empty() && listing.known.is_empty());
+        assert_eq!(listing.seeds.len(), SEEDS_CHIPNET.len());
+        assert_eq!(
+            listing.seeds[0].address,
+            "/dns4/p2poolv2-chipnet.realbitcoin.cash/tcp/6886"
+        );
+        assert!(listing.known.is_empty());
         assert_eq!(listing.yours.len(), 1);
         std::fs::remove_dir_all(home).unwrap();
     }
