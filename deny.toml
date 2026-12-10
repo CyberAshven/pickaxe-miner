@@ -52,7 +52,7 @@ allow = ["BSL-1.0"]
 # https://spdx.org/licenses/Ubuntu-font-1.0.html. Scope to this crate.
 [[licenses.exceptions]]
 name = "epaint_default_fonts"
-version = "=0.37.0"
+version = "=0.38.0"
 allow = ["OFL-1.1", "Ubuntu-font-1.0"]
 
 # P2Pool's own screens: P2Pool's terminal UI views, ported from upstream's
