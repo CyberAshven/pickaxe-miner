@@ -1000,6 +1000,30 @@ struct Lane {
 }
 
 impl Lane {
+    /// Return accepted work in submission order, including across U32 wrap.
+    fn acknowledge(&mut self, last: u32) -> Vec<Pending> {
+        // A replay, expired verdict, or unsent sequence proves no new work.
+        if !self.pending.contains_key(&last) {
+            return Vec::new();
+        }
+        // Pending work is bounded and expires; distance from the next sequence
+        // orders it without treating wrapped sequence zero as the oldest share.
+        let boundary = self.sequence.wrapping_sub(last);
+        let mut sequences: Vec<_> = self
+            .pending
+            .keys()
+            .copied()
+            .filter(|sequence| self.sequence.wrapping_sub(*sequence) >= boundary)
+            .collect();
+        sequences.sort_unstable_by_key(|sequence| {
+            std::cmp::Reverse(self.sequence.wrapping_sub(*sequence))
+        });
+        sequences
+            .into_iter()
+            .filter_map(|sequence| self.pending.remove(&sequence))
+            .collect()
+    }
+
     // The pool's granted target, clamped to the start difficulty once, at
     // the channel's open: the harder (smaller) of the two wins, so a pool
     // that ignores the declared rate, floors its rounding or applies a
@@ -1854,7 +1878,14 @@ impl Bridge {
                     }
                     if lane.pending.len() >= MAX_PENDING {
                         // Remote only: the oldest verdict is no longer awaited.
-                        lane.pending.pop_first();
+                        if let Some(oldest) = lane
+                            .pending
+                            .keys()
+                            .copied()
+                            .max_by_key(|sequence| lane.sequence.wrapping_sub(*sequence))
+                        {
+                            lane.pending.remove(&oldest);
+                        }
                     }
                     lane.pending.insert(
                         lane.sequence,
@@ -2073,18 +2104,16 @@ impl Bridge {
                 if self.remote {
                     let donation =
                         self.on_lane(ack.channel_id, "unexpected share acknowledgement")?;
-                    let mut accepted = Vec::new();
                     let lane = self
                         .lane_mut(donation)
                         .ok_or("unexpected share acknowledgement")?;
                     // Pools may acknowledge a batch: every share up to the
                     // last sequence number that has no error is accepted.
-                    while let Some(entry) = lane.pending.first_entry() {
-                        if *entry.key() > ack.last_sequence_number {
-                            break;
-                        }
-                        accepted.push(entry.remove());
-                    }
+                    let accepted = if ack.new_submits_accepted_count == 0 {
+                        Vec::new()
+                    } else {
+                        lane.acknowledge(ack.last_sequence_number)
+                    };
                     if donation && !accepted.is_empty() {
                         self.donation_refusals = 0;
                     }
@@ -2191,7 +2220,8 @@ impl Bridge {
         let owned = self.owned;
         let lane = self.lane_mut(donation).ok_or("unknown mining channel")?;
         // Keep active targets for delayed shares and lane switches.
-        // SetTarget applies only to the next job (Mining Protocol 5.3.21).
+        // Snapshot the target at activation. Later SetTarget messages do not
+        // retarget active jobs (Mining Protocol 5.3.21).
         lane.active.insert(job.job_id, (job.version, lane.target));
         while lane.active.len() > MAX_ACTIVE_JOBS {
             lane.active.pop_first();
@@ -3494,6 +3524,93 @@ mod tests {
         bridge.upstream(ack(1)).unwrap();
         assert!(bridge.allocation.pool_donation_work(rate));
         assert!(bridge.upstream(ack(1)).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn remote_acknowledgements_preserve_work_order_across_sequence_wrap() {
+        for split_batch in [false, true] {
+            let mut bridge = ready_for(true);
+            bridge.user.sequence = u32::MAX - 1;
+            let mut targets = Vec::new();
+            for id in 0..4 {
+                let mut target = [255; 32];
+                target[31] >>= id;
+                bridge.user.active.get_mut(&4).unwrap().1 = target;
+                targets.push(target);
+                bridge.request(remote_submit(100 + id)).unwrap();
+            }
+            let ack = |last_sequence_number, new_submits_accepted_count| {
+                encoded(
+                    SubmitSharesSuccess {
+                        channel_id: 3,
+                        last_sequence_number,
+                        new_submits_accepted_count,
+                        new_shares_sum: 0,
+                    },
+                    MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS,
+                    true,
+                )
+                .unwrap()
+            };
+            let mut credited = Vec::new();
+            if split_batch {
+                let verdicts = bridge.upstream(ack(u32::MAX, 2)).unwrap().1;
+                assert_eq!(verdicts.len(), 2);
+                credited.extend(verdicts);
+                assert_eq!(
+                    bridge.user.pending.keys().copied().collect::<Vec<_>>(),
+                    vec![0, 1]
+                );
+                assert!(bridge.upstream(ack(u32::MAX, 2)).unwrap().1.is_empty());
+            }
+            credited.extend(
+                bridge
+                    .upstream(ack(1, if split_batch { 2 } else { 4 }))
+                    .unwrap()
+                    .1,
+            );
+            assert_eq!(credited.len(), targets.len());
+            for (verdict, expected) in credited.iter().zip(targets) {
+                assert!(matches!(verdict, ShareEvent::Accepted(target) if *target == expected));
+            }
+            assert!(bridge.user.pending.is_empty());
+            assert!(bridge.upstream(ack(1, 4)).unwrap().1.is_empty());
+        }
+    }
+
+    #[test]
+    fn remote_pending_limit_discards_oldest_work_across_sequence_wrap() {
+        let mut bridge = ready_for(true);
+        bridge.user.sequence = u32::MAX - 2;
+        for id in 0..MAX_PENDING as u64 + 3 {
+            bridge.request(remote_submit(100 + id)).unwrap();
+        }
+        assert_eq!(bridge.user.pending.len(), MAX_PENDING);
+        assert_eq!(
+            bridge.user.pending.keys().copied().collect::<Vec<_>>(),
+            (0..MAX_PENDING as u32).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn remote_unknown_or_empty_acknowledgements_do_not_credit_pending_shares() {
+        let mut bridge = ready_for(true);
+        bridge.request(remote_submit(100)).unwrap();
+        for (last_sequence_number, new_submits_accepted_count) in [(5, 1), (0, 0)] {
+            let ack = encoded(
+                SubmitSharesSuccess {
+                    channel_id: 3,
+                    last_sequence_number,
+                    new_submits_accepted_count,
+                    new_shares_sum: 0,
+                },
+                MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS,
+                true,
+            )
+            .unwrap();
+            assert!(bridge.upstream(ack).unwrap().1.is_empty());
+            assert_eq!(bridge.user.pending.len(), 1);
+        }
     }
 
     #[test]
