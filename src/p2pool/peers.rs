@@ -600,6 +600,16 @@ mod tests {
         open().1
     }
 
+    // What: `count` addresses on closed ports, all different.
+    // Why: a port freed by `closed()` can be handed out again by the next
+    // bind, and the dial list drops a repeated address, so a test comparing
+    // lists failed now and then. Every listener stays open until all are bound.
+    // Look here if: a test that dials several closed peers fails with one missing.
+    fn closed_ports(count: usize) -> Vec<String> {
+        let held: Vec<_> = (0..count).map(|_| open()).collect();
+        held.into_iter().map(|(_, address)| address).collect()
+    }
+
     fn learned(address: &str, reached: u64) -> Known {
         Known {
             reached: Some(reached),
@@ -633,7 +643,7 @@ mod tests {
         let now = unix_now();
         let (_seed, seed) = open();
         let (_known, known) = open();
-        let (silent_seed, silent_known, yours) = (closed(), closed(), closed());
+        let [silent_seed, silent_known, yours]: [String; 3] = closed_ports(3).try_into().unwrap();
         save(
             &path,
             &[learned(&silent_known, now), learned(&known, now - 10)],
@@ -674,7 +684,7 @@ mod tests {
         assert_eq!(dial.len(), MAX_DIAL);
         assert_eq!(dial[0], yours);
         // Ten of yours: all of them, and nothing else.
-        let many: Vec<String> = (0..MAX_DIAL + 2).map(|_| closed()).collect();
+        let many = closed_ports(MAX_DIAL + 2);
         let dial = dial_from(&[], &many, &path, TIMEOUT);
         assert_eq!(dial, many);
         std::fs::remove_dir_all(home).unwrap();
@@ -684,7 +694,7 @@ mod tests {
     fn when_nothing_answers_every_configured_peer_is_dialed_anyway() {
         let home = test_dir("peers-silent");
         let path = home.join("peers.json");
-        let (yours, seed, known) = (closed(), closed(), closed());
+        let [yours, seed, known]: [String; 3] = closed_ports(3).try_into().unwrap();
         save(&path, &[learned(&known, unix_now())]).unwrap();
         assert_eq!(
             dial_from(
