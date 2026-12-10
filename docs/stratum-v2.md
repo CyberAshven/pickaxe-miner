@@ -883,7 +883,11 @@ to each donation or pool-fee job. It issues donation work while that quota is
 owed, then returns to personal work. A late share keeps its original job's
 payout policy and the target under which it was accepted; rejected, duplicate
 and unacknowledged shares do not repay a quota. Remote-pool replies use the target and donation rate saved when
-the share was submitted, including batched acknowledgements.
+the share was submitted, including batched acknowledgements. Batches retain
+submission order across the 32-bit sequence-number wrap; a replay, an unknown
+sequence, or a zero-count acknowledgement credits no new work. When pending
+verdicts reach their limit, the oldest submission is discarded even across wrap,
+and missing or expired verdicts are never counted as accepted work.
 
 Before the first accepted share, the existing randomly phased eligible-time
 schedule supplies a startup choice. That phase then stays a fraction of the
