@@ -244,5 +244,16 @@ against a 20% fee window) and 3 the donation; none paid anyone else, and all
 95 confirmed. Chipnet's PHOTON target was about six times harder than in the
 first test.
 
-Not yet tested live: rigs on separate machines, a backup coordinator taking
-over, and more than two rigs.
+Backup coordinators, live on Chipnet on 2026-10-18: one CUDA rig given a
+primary and a backup coordinator, each `--rigs-only` with its own state,
+claim journal and Fulcrum connection, and each killed in turn three times
+during live claims, then restarted 45 s later with the same key. With both
+coordinators on the rig's PC (PR #53), the rig moved to the survivor in
+2–4 s every time, with 24 unique claims and none rejected. With the backup
+on a second computer, a Linux machine reached over Tailscale (PR #57), the
+rig moved to it in 4.3 s and back to the primary in 2.2 s every time; its 16
+winners became 16 distinct claims (6 by the primary, 10 by the backup) in one
+baton chain, none claimed twice, and all 16 confirmed.
+
+Not yet tested live: a rig on a computer with neither coordinator, rigs on
+different computers from each other, and more than two rigs.
