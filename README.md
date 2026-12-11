@@ -21,7 +21,7 @@ Download it, then double-click **pickaxe-gui** for the window, or run
 **pickaxe** in a terminal.
 
 [Download the latest release](https://github.com/CyberAshven/pickaxe-miner/releases/latest)
- · **[Step-by-step guide with screenshots](docs/guide.md)** · [All guides](docs/README.md) · [Container guide](docs/container.md) · [Development and releases](docs/development.md)
+ · **[Step-by-step guide with screenshots](docs/guide.md)** · [All guides](docs/README.md) · [Container guide](docs/container.md) · [Development and releases](docs/development.md) · [GitLab mirror](https://gitlab.com/CyberAshven/gh-pickaxe-miner)
 
 This README describes the current branch. For a downloaded build, its release
 notes describe the features included in that package.
