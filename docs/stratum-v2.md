@@ -866,7 +866,9 @@ saved profile keeps them. ASIC mining can also mine an ASIC-exclusive token
 instead of BCH, once one is registered (see [asic-tokens.md](asic-tokens.md#in-the-setup)).
 
 `--donation 2` selects 2%; the dashboard's Advanced settings (`a`, then `d`
-to open the donation) change the saved setting in 0.5% steps. 1% is the
+to open the donation) change the saved setting in 0.5% steps. A change is
+saved at once and applies after a restart; the running server keeps its
+donation until then. 1% is the
 minimum in every build; a lower flag or saved rate runs at 1%. Merge-mined tokens share this
 setting: two thirds as a split in each token claim, and one third through the
 same donation work. GPU token policies remain separate.
@@ -913,8 +915,7 @@ remote pools acknowledged as
 `pool_work` (pool mode and fallback pools, compared with the whole setting),
 each with `donation_fraction` and `fee_fraction`. `work` is null for an
 ASIC-exclusive token and as a Job Declaration client, whose donations are
-not this work share. The opened donation in Advanced settings shows
-"Validated work: donation x% · fee y%".
+not this work share.
 Over a session it should approach its target; the remaining difference is
 about one share's work, so it shrinks as shares accumulate.
 

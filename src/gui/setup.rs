@@ -593,7 +593,7 @@ fn hint_words(hint: &str) -> String {
         "[Enter] change",
         "[Enter] list",
         "[Enter] done",
-        "[Enter] hide",
+        "[Enter] close",
         "[Enter]",
         "< >",
         "·",

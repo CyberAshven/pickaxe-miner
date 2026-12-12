@@ -130,8 +130,8 @@ Choose **Running a pool** in step 2. The settings then start with its **Mode**:
 2. **Pool fee**: your operator fee, taken in the block's coinbase.
 3. **Peers**: other P2Pool servers to link with (P2Pool v2).
 4. Under **Advanced**: the SV1 and SV2 ports, block notices, fallback pools,
-   the **P2Pool donation** and the **Pickaxe donation** (open its row to see
-   or raise it).
+   the **P2Pool donation** and the **Pickaxe donation** (closed, ▸, until you
+   press Enter on its row).
 5. **Start** starts the node connection, P2Pool and the server. Miners then
    connect as in step 6.
 

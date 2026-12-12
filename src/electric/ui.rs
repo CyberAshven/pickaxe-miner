@@ -26,9 +26,6 @@ pub struct Monitor {
     /// minable, so ELECTRIC wants its share of the GPUs.
     pub searching: AtomicBool,
     pub intensity: AtomicU8,
-    /// A UI change is consumed while reserving the next GPU batch.
-    donation_change: Mutex<Option<crate::donation::Scheme>>,
-    donation_changed: AtomicBool,
     pub hashes: AtomicU64,
     view: Mutex<View>,
     plain: bool,
@@ -64,6 +61,9 @@ pub struct Summary {
     pub paused: bool,
     /// Effective donation of the schedule created by the mining loop.
     pub donation: Option<crate::donation::TokenDonation>,
+    /// The donation chosen while mining, for the next start (see
+    /// `Monitor::request_donation`).
+    pub next_donation: Option<crate::donation::TokenDonation>,
     pub difficulty: Option<u8>,
     pub pending: bool,
     pub endpoint: Option<String>,
@@ -87,6 +87,7 @@ struct View {
     claims: u64,
     pot: Option<PotView>,
     donation: Option<crate::donation::TokenDonation>,
+    next_donation: Option<crate::donation::TokenDonation>,
     difficulty: Option<u8>,
     pending: bool,
     endpoint: Option<String>,
@@ -176,8 +177,6 @@ impl Monitor {
             held_gpus: (0..MAX_HELD_GPUS).map(|_| AtomicBool::new(false)).collect(),
             searching: AtomicBool::new(false),
             intensity: AtomicU8::new(intensity),
-            donation_change: Mutex::new(None),
-            donation_changed: AtomicBool::new(false),
             hashes: AtomicU64::new(0),
             view: Mutex::new(View {
                 state: "Connecting".into(),
@@ -188,6 +187,7 @@ impl Monitor {
                 claims: 0,
                 pot: None,
                 donation: None,
+                next_donation: None,
                 difficulty: None,
                 pending: false,
                 endpoint: None,
@@ -212,46 +212,14 @@ impl Monitor {
             .get_or_insert(crate::donation::TokenDonation::from_bps(total));
     }
 
-    /// Only future mining work changes; saved claims keep their
-    /// original recipient and signed transaction.
-    pub fn request_donation(
-        &self,
-        network: crate::config::MiningNetwork,
-        value: crate::donation::TokenDonation,
-    ) -> Result<(), String> {
-        let deployment = super::Deployment::select(network, None, None, None, None)?;
-        let scheme = deployment.donation_policy(Some(value)).scheme;
-        *self
-            .donation_change
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(scheme);
-        self.donation_changed
-            .store(true, std::sync::atomic::Ordering::Release);
-        let total = scheme.work().into_iter().sum();
-        self.view.lock().unwrap_or_else(|e| e.into_inner()).donation =
-            Some(crate::donation::TokenDonation::from_bps(total));
-        Ok(())
-    }
-
-    pub(super) fn apply_donation(
-        &self,
-        schedule: &mut crate::donation::Schedule,
-    ) -> Result<(), String> {
-        if !self
-            .donation_changed
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
-            return Ok(());
-        }
-        if let Some(scheme) = self
-            .donation_change
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            schedule.set_scheme(scheme)?;
-        }
-        Ok(())
+    // What: a donation chosen while mining is kept for the next start; it
+    // is saved with the session at stop and the mining loop never sees it.
+    // Why: the owner's rule (2026-12-12): a donation change takes a restart.
+    // Look here if: an ELECTRIC donation change reaches the running schedule,
+    // or is lost at the next start.
+    pub fn request_donation(&self, value: crate::donation::TokenDonation) {
+        let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        view.next_donation = (Some(value) != view.donation).then_some(value);
     }
 
     /// Connection and claim-cost details belong to ELECTRIC,
@@ -449,6 +417,7 @@ impl Monitor {
             intensity: self.intensity.load(Relaxed),
             paused,
             donation: view.donation,
+            next_donation: view.next_donation,
             difficulty: view.difficulty,
             pending: view.pending,
             endpoint: view.endpoint.clone(),
@@ -528,34 +497,18 @@ fn rates(samples: &VecDeque<(Instant, usize, u32, Duration)>, now: Instant) -> (
 mod tests {
     use super::*;
     #[test]
-    fn donation_changes_keep_reserved_recipients_and_apply_to_future_batches() {
-        use crate::donation::{Recipient, Schedule, Scheme, TokenDonation};
+    fn a_donation_change_waits_for_the_next_start() {
+        use crate::donation::{Scheme, TokenDonation};
         let monitor = Monitor::new(100, false, "test".into());
-        let mut schedule = Schedule::new(Scheme::Work([200, 200]), 7, 48 * 7).unwrap();
-        let reserved_recipient = schedule.recipient();
-        let reserved_count = schedule.limit_batch(100);
-        schedule.record(reserved_count).unwrap();
-        monitor
-            .request_donation(
-                crate::config::MiningNetwork::Mainnet,
-                TokenDonation::from_bps(450),
-            )
-            .unwrap();
-        // Initialization must not overwrite a UI change made while connecting.
         monitor.set_donation_display(Scheme::Work([200, 200]));
-        assert_eq!(monitor.summary().donation.unwrap().bps(), 450);
-        monitor.apply_donation(&mut schedule).unwrap();
-        assert_eq!(reserved_recipient, Recipient::Project);
-        assert_eq!(reserved_count, 7);
-        let mut counts = [0u64; 3];
-        let mut remaining = 200 * 7;
-        while remaining > 0 {
-            let count = schedule.limit_batch(remaining);
-            counts[schedule.recipient() as usize] += u64::from(count);
-            schedule.record(count).unwrap();
-            remaining -= count;
-        }
-        assert_eq!(counts, [191 * 7, 5 * 7, 4 * 7]);
+        monitor.request_donation(TokenDonation::from_bps(450));
+        let summary = monitor.summary();
+        // The running schedule keeps 4%; 4.5% is for the next start.
+        assert_eq!(summary.donation.map(|d| d.bps()), Some(400));
+        assert_eq!(summary.next_donation.map(|d| d.bps()), Some(450));
+        // Choosing the running donation again leaves nothing pending.
+        monitor.request_donation(TokenDonation::from_bps(400));
+        assert_eq!(monitor.summary().next_donation, None);
         monitor.pending(true);
         monitor.accepted();
         assert!(!monitor.summary().pending);

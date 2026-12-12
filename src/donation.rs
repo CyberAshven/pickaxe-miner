@@ -407,8 +407,28 @@ pub fn describe_host_work(scheme: Scheme, host_bps: u16) -> String {
     }
 }
 
+// What: a donation as a page shows it while mining: the one chosen, with
+// "restart to apply" while it differs from the running one.
+// Why: the owner's rule (2026-12-12): a donation change takes a restart.
+// Look here if: a page shows a changed donation as already in effect.
+pub fn donation_label<T: fmt::Display + PartialEq>(now: T, next: Option<T>) -> String {
+    match next {
+        Some(next) if next != now => format!("{next} · restart to apply"),
+        _ => now.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_changed_donation_says_restart_to_apply() {
+        let four = TokenDonation::from_bps(400);
+        let five = TokenDonation::from_bps(500);
+        assert_eq!(donation_label(four, None), "4.00%");
+        assert_eq!(donation_label(four, Some(four)), "4.00%");
+        assert_eq!(donation_label(four, Some(five)), "5.00% · restart to apply");
+    }
+
     use super::*;
 
     #[test]

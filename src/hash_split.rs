@@ -686,9 +686,10 @@ pub fn run_with_pot_mode(
         final_cfg.intensity = snapshot.search.intensity;
         final_cfg
             .token_donations
-            .insert(runtime.token.name().into(), snapshot.token_donation);
+            .insert(runtime.token.name().into(), snapshot.saved_donation());
     }
-    if let Some(donation) = monitor.summary().donation {
+    let summary = monitor.summary();
+    if let Some(donation) = summary.next_donation.or(summary.donation) {
         final_cfg
             .token_donations
             .insert("ELECTRIC".into(), donation);

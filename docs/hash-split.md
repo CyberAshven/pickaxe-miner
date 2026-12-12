@@ -151,9 +151,10 @@ payout is supplied; `F` reopens it during mining. A terminal too small for
 the full QR asks to be enlarged rather than displaying a clipped code.
 The QR encodes the pot's address, never its recovery key.
 
-Live split shares, intensity and each token's donation adjust the current
-session. A donation change affects future GPU batches; existing proofs and
-signed claims retain their recipients. `B` records the final shares, intensity,
+Live split shares and intensity adjust the current session. A token's
+donation changed in Advanced settings is saved with the session and applies
+from the next start; the running session keeps its donation, and existing
+proofs and signed claims retain their recipients. `B` records the final shares, intensity,
 per-token donations and ELECTRIC pot mode in a profile before returning to
 the picker in the same app process. Esc can cancel the return while rewards
 are settling. Owner pots reopen with the same key and address. Older profile

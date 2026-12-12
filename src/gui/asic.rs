@@ -812,13 +812,11 @@ fn step_button(ui: &mut egui::Ui, enabled: bool, up: bool, name: &str) -> egui::
 fn advanced(ui: &mut egui::Ui, frame: &ServerFrame, board: &AsicBoard, link: &AsicLink) {
     let can = board.live && board.steerable();
     let shown = donation_shown(ui.ctx());
+    // The server's settings first; the donation, closed until opened, last.
+    group(ui, |ui| text_lines(ui, &frame.started));
+    ui.add_space(8.0);
     group(ui, |ui| {
-        let header = format!("{} Donation", if shown { "▾" } else { "▸" });
-        if ui
-            .add(egui::Button::selectable(shown, header).frame_when_inactive(false))
-            .on_hover_text(if shown { "Hide" } else { "Open" })
-            .clicked()
-        {
+        if super::style::collapse_toggle(ui, "Donation", shown) {
             show_donation(ui.ctx(), !shown);
         }
         if !shown {
@@ -829,23 +827,26 @@ fn advanced(ui: &mut egui::Ui, frame: &ServerFrame, board: &AsicBoard, link: &As
             if step_button(ui, can, false, "Lower the donation by 0.5%").clicked() {
                 link.send(ServerControl::Donation { up: false });
             }
-            ui.label(super::style::number(frame.donation.to_string(), 18.0));
+            let next = frame.next_donation.filter(|next| *next != frame.donation);
+            ui.label(super::style::number(
+                next.unwrap_or(frame.donation).to_string(),
+                18.0,
+            ));
             if step_button(ui, can, true, "Raise the donation by 0.5%").clicked() {
                 link.send(ServerControl::Donation { up: true });
+            }
+            if next.is_some() {
+                ui.weak("restart to apply");
             }
         });
         super::style::keys(
             ui,
-            "Left/Right or +/-  Change donation · d  Hide · a or Esc  Back",
+            "Left/Right or +/-  Change donation · d  Close · a or Esc  Back",
         );
-        ui.add_space(4.0);
-        ui.label(&frame.advanced);
         if let Some(error) = frame.setting_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
     });
-    ui.add_space(8.0);
-    group(ui, |ui| text_lines(ui, &frame.started));
 }
 
 /// A Device panel line that names keys, such as "1  Restart" or "Tab  Next
@@ -1023,10 +1024,10 @@ mod tests {
             devices: Vec::new(),
             lights: Vec::new(),
             donation: Default::default(),
+            next_donation: None,
             setting_error: None,
             header: String::new(),
             overview: String::new(),
-            advanced: String::new(),
             started: String::new(),
             devices_hint: String::new(),
             connect: ConnectInfo::default(),

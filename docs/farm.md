@@ -107,8 +107,8 @@ GPU mining keeps its farm values under **Advanced** on the settings page:
   coordinator (off by default; Left/Right turns port 3340 on, Enter types
   another), **This PC** (shown while the port is on) chooses whether it mines
   with its own GPUs too or only coordinates (`--rigs-only`), and the token
-  **Donation** (4% for PHOTON and ELECTRIC, which is also the minimum; open
-  the row to see or raise it).
+  **Donation** (4% for PHOTON and ELECTRIC, which is also the minimum;
+  closed, ▸, until opened).
 - **Join a GPU pool or farm** (a rig): **Backups** takes backup coordinators,
   each `stratum2+tcp://HOST:3340/KEY`, tried in order after the main one,
   and **Rig name** names the rig on the coordinator's dashboard (the

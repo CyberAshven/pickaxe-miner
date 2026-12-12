@@ -93,11 +93,13 @@ Pickaxe is free. A small share of mining funds its development:
   block reward (shown as 0.34% and 0.67%, rounded up).
 
 These are also the minimums, in every build. You can raise either in 0.5%
-steps: in the setup, open **Advanced** and then **Donation**; while mining,
-press `a` for **Advanced settings** and then `d` (or click **Donation** in
-the window). The ASIC server also takes `stratum-v2 serve --donation
-<percent>`. Changes are saved. Other assets keep their own donation
-policies. Actual rewards depend on which work wins.
+steps under **Advanced settings**, where the donation stays hidden until you
+open it: in the setup, open **Advanced**, then Enter (or a click) on the
+**Donation ▸** row; while mining, press `a` (or the window's **Advanced
+settings** button), then `d` (or the window's **▸ Donation** arrow). The ASIC
+server also takes `stratum-v2 serve --donation <percent>`. A change made while
+mining, up or down, is saved and needs a restart to apply. Other assets
+keep their own donation policies. Actual rewards depend on which work wins.
 
 ## ASICs and pools
 

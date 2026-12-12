@@ -18,8 +18,9 @@ can raise it in 0.5% steps in the mining dashboard's Advanced settings (`a`,
 then `d` for the donation), with `--token-donation PERCENT`, or in a saved
 profile. Anything above the default is more of the work for the project's
 donation address (`TokenDonation::work_shares`, `fee_policy_at`). A change
-applies to every GPU at its next batch and to every rig of a coordinator at
-once. BCH and its merge-mined tokens keep their own policy
+made while mining is saved with the session at stop and applies from the next
+start (`RuntimeSnapshot::next_donation`); the running GPUs and rigs keep the
+donation they started with. BCH and its merge-mined tokens keep their own policy
 (`donation/bch.rs`): 1% by default and at least 1% in every build
 (`MINIMUM_BPS`), one third mining work and two thirds the block reward.
 Addresses are validated before mining; each network may use different recipients.

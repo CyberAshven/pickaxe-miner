@@ -3002,6 +3002,13 @@ pub struct RuntimeSnapshot {
     /// Advanced settings.
     pub token_donation: crate::donation::TokenDonation,
     pub donation_default: crate::donation::TokenDonation,
+    // What: a donation chosen in Advanced settings while mining; it is saved
+    // to the profile at stop and mines from the next start.
+    // Why: the owner's rule (2026-12-12): a donation change takes a restart;
+    // the running session keeps the donation it started with.
+    // Look here if: a donation change reaches the running GPUs or rigs, or is
+    // lost at the next start.
+    pub next_donation: Option<crate::donation::TokenDonation>,
     /// The first mining GPU; `gpus` lists every one.
     pub gpu_backend: String,
     pub gpu_device: u32,
@@ -3037,6 +3044,14 @@ pub struct RuntimeSnapshot {
     pub job_source: crate::job_source::JobSourceStatus,
     /// When mining started, in unix seconds.
     pub started_at: u64,
+}
+
+impl RuntimeSnapshot {
+    /// The donation the next start mines with: the one chosen while mining,
+    /// or else this session's.
+    pub fn saved_donation(&self) -> crate::donation::TokenDonation {
+        self.next_donation.unwrap_or(self.token_donation)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3290,6 +3305,7 @@ impl RuntimeSupervisor {
             rigs: rigs.as_ref().map(RigHub::summary),
             token_donation: cfg.token_donation(),
             donation_default: cfg.token.donation_default(),
+            next_donation: None,
             job_source: if session.is_node() {
                 crate::job_source::JobSourceStatus::Node
             } else {
@@ -3379,8 +3395,8 @@ impl RuntimeSupervisor {
         self.request(|reply| SupervisorCommand::SetIntensity(value, reply))
     }
 
-    /// Changes the token donation from Advanced settings; it is never lower
-    /// than the token's minimum and reaches every GPU and rig at once.
+    /// Chooses the token donation for the next start from Advanced settings;
+    /// the running session keeps its own (see `RuntimeSnapshot::next_donation`).
     pub fn set_donation(&self, value: crate::donation::TokenDonation) -> Result<(), String> {
         self.request(|reply| SupervisorCommand::SetDonation(value, reply))
     }
@@ -3568,15 +3584,13 @@ fn run_supervisor(
                     let _ = reply.send(result);
                 }
                 Ok(SupervisorCommand::SetDonation(value, reply)) => {
-                    let mut next = cfg.clone();
-                    next.token_donation = Some(value);
-                    let result = search.set_work_fee(next.fee_policy()).map(|()| {
-                        cfg.token_donation = next.token_donation;
-                        if let Some(rigs) = rigs.as_ref() {
-                            rigs.set_donation(cfg.token_donation());
-                        }
-                    });
-                    let _ = reply.send(result);
+                    // Only remembered for the next start; the GPUs and rigs
+                    // keep the donation this session started with.
+                    let mut shared = shared_snapshot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    shared.next_donation = (value != cfg.token_donation()).then_some(value);
+                    let _ = reply.send(Ok(()));
                 }
                 Ok(SupervisorCommand::Pause(reply)) => {
                     user_paused = true;
