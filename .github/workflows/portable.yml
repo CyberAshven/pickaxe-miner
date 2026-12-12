@@ -113,11 +113,11 @@ jobs:
           test "$(uname -m)" = arm64
           cargo clippy --locked --all-targets --no-default-features --features portable-wgpu -- -D warnings
           cargo test --locked --no-default-features --features portable-wgpu -- --skip if_cuda --skip if_wgpu
-          PICKAXE_RELEASE_DONATION_FLOOR=1 cargo build --locked --release --no-default-features --features portable-wgpu
+          cargo build --locked --release --no-default-features --features portable-wgpu
           target/release/pickaxe_miner --version
           target/release/pickaxe_miner --help
           cp target/release/pickaxe_miner target/release/pickaxe_cli
-          PICKAXE_RELEASE_DONATION_FLOOR=1 cargo build --locked --release --features gui
+          cargo build --locked --release --features gui
           target/release/pickaxe_miner --help | grep -q gui
           cp target/release/pickaxe_miner target/release/pickaxe_gui
           mv target/release/pickaxe_cli target/release/pickaxe_miner

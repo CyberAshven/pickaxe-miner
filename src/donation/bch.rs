@@ -10,15 +10,12 @@ use std::{fmt, str::FromStr};
 /// Pickaxe's BCH donation when no flag or saved rate is set: 1% (100 basis points).
 pub const DEFAULT_BPS: u16 = 100;
 
-pub const RELEASE_MINIMUM_BPS: u16 = DEFAULT_BPS;
-
-pub const fn minimum_bps() -> u16 {
-    if cfg!(pickaxe_release_donation_floor) {
-        RELEASE_MINIMUM_BPS
-    } else {
-        0
-    }
-}
+/// What: the lowest BCH donation a live setting can choose: the 1% default.
+/// Why: the owner's rule (2026-12-12): every build keeps at least the
+/// default, so the donation funds the project for every user who does not
+/// change the source.
+/// Look here if: a saved, flagged or stepped rate ends up below 1%.
+pub const MINIMUM_BPS: u16 = DEFAULT_BPS;
 
 /// Where the BCH ASIC donation goes on mainnet.
 pub const MAINNET_ADDRESS: &str = "bitcoincash:qze95tc2dqrnltvxfa5yhunwx5952f34fvw4g6365k";
@@ -110,30 +107,26 @@ impl fmt::Display for BchDonation {
 const STEP_BPS: u16 = 50;
 
 impl BchDonation {
-    /// The rate a live setting uses. Parsing and stored payouts stay at the
-    /// rate they were given.
-    pub(crate) const fn for_build(self, release_binary: bool) -> Self {
-        let floor = if release_binary {
-            RELEASE_MINIMUM_BPS
+    /// The rate a live setting uses: never below [`MINIMUM_BPS`]. Parsing
+    /// and stored payouts stay at the rate they were given.
+    pub(crate) const fn at_least_minimum(self) -> Self {
+        Self(if self.0 < MINIMUM_BPS {
+            MINIMUM_BPS
         } else {
-            0
-        };
-        Self(if self.0 < floor { floor } else { self.0 })
+            self.0
+        })
     }
 
-    /// [`for_build`](Self::for_build) for the binary being compiled.
-    pub(crate) const fn for_this_build(self) -> Self {
-        self.for_build(cfg!(pickaxe_release_donation_floor))
-    }
-
-    /// The next 0.5% step up or down, up to 100%.
+    /// The next 0.5% step up or down, 0% to 100%. The same type carries a
+    /// pool fee and P2Pool's own donation, so the step takes no minimum; the
+    /// Pickaxe donation's callers add [`at_least_minimum`](Self::at_least_minimum).
     pub fn adjusted(self, increase: bool) -> Self {
         let next = if increase {
             (self.0 / STEP_BPS + 1).saturating_mul(STEP_BPS).min(10_000)
         } else {
             self.0.div_ceil(STEP_BPS).saturating_sub(1) * STEP_BPS
         };
-        Self(next).for_this_build()
+        Self(next)
     }
 
     /// The work share: one third of the total (shown as 0.34% of mining work
@@ -447,21 +440,35 @@ mod tests {
     #[test]
     fn the_setting_moves_in_half_percent_steps_from_zero_to_one_hundred() {
         let step = |bps: u16, up: bool| u16::from(BchDonation::try_from(bps).unwrap().adjusted(up));
-        let floor = if cfg!(pickaxe_release_donation_floor) {
-            100
-        } else {
-            0
-        };
         assert_eq!(step(150, true), 200);
         assert_eq!(step(150, false), 100);
-        assert_eq!(step(50, false), floor);
-        assert_eq!(step(0, false), floor);
-        assert_eq!(step(0, true), floor.max(50));
+        // A pool fee and P2Pool's own donation share the step and reach 0%.
+        assert_eq!(step(50, false), 0);
+        assert_eq!(step(0, false), 0);
+        assert_eq!(step(0, true), 50);
         assert_eq!(step(10_000, true), 10_000);
         // A setting saved between steps snaps to the neighbouring steps.
         assert_eq!(step(201, true), 250);
         assert_eq!(step(201, false), 200);
         assert_eq!(u16::from(BchDonation::default()), DEFAULT_BPS);
+    }
+
+    #[test]
+    fn the_pickaxe_donation_steps_stop_at_one_percent() {
+        let step = |bps: u16, up: bool| {
+            u16::from(
+                BchDonation::try_from(bps)
+                    .unwrap()
+                    .adjusted(up)
+                    .at_least_minimum(),
+            )
+        };
+        // The minimum and one step either side of it.
+        assert_eq!(step(100, false), 100);
+        assert_eq!(step(150, false), 100);
+        assert_eq!(step(100, true), 150);
+        assert_eq!(step(50, true), 100);
+        assert_eq!(step(0, false), 100);
     }
 
     #[test]
@@ -479,38 +486,25 @@ mod tests {
     }
 
     #[test]
-    fn a_release_binary_does_not_go_below_one_percent() {
-        for bps in [0, 50] {
+    fn every_build_keeps_at_least_one_percent() {
+        assert_eq!(MINIMUM_BPS, 100);
+        for (bps, live) in [
+            (0, 100),
+            (50, 100),
+            (99, 100),
+            (100, 100),
+            (101, 101),
+            (150, 150),
+            (10_000, 10_000),
+        ] {
             let rate = BchDonation::try_from(bps).unwrap();
-            assert_eq!(u16::from(rate.for_build(true)), 100);
-            assert_eq!(u16::from(rate.for_build(false)), bps);
+            assert_eq!(u16::from(rate.at_least_minimum()), live, "{bps} bps");
         }
-        for bps in [100, 150, 10_000] {
-            let rate = BchDonation::try_from(bps).unwrap();
-            assert_eq!(rate.for_build(true), rate);
-            assert_eq!(rate.for_build(false), rate);
-        }
-        let zero = BchDonation::try_from(0).unwrap();
         assert_eq!(
-            zero.for_this_build(),
-            zero.for_build(cfg!(pickaxe_release_donation_floor))
-        );
-        let stepped = BchDonation::default().adjusted(false);
-        let expected = if cfg!(pickaxe_release_donation_floor) {
+            u16::from(BchDonation::default().adjusted(false).at_least_minimum()),
             100
-        } else {
-            50
-        };
-        assert_eq!(u16::from(stepped), expected);
-        assert_eq!(
-            minimum_bps(),
-            if cfg!(pickaxe_release_donation_floor) {
-                100
-            } else {
-                0
-            }
         );
-        // A stored 0 still reads as 0. The floor applies when a live setting is chosen.
+        // A stored 0 still reads as 0. The minimum applies when a live setting is chosen.
         let stored: BchDonation = serde_json::from_str("0").unwrap();
         assert_eq!(u16::from(stored), 0);
     }

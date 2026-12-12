@@ -37,6 +37,16 @@ pub fn answer(ui: &mut egui::Ui, text: &str, error: bool) {
     ui.add(egui::Label::new(text).wrap());
 }
 
+// What: a section that opens and closes with an arrow, ▸ closed and ▾ open;
+// true when clicked.
+// Why: the owner chose an arrow over Show/Hide for the donation (2026-12-12).
+// Look here if: the donation section has no arrow or does not toggle.
+pub fn collapse_toggle(ui: &mut egui::Ui, label: &str, open: bool) -> bool {
+    let arrow = if open { "▾" } else { "▸" };
+    ui.add(egui::Button::new(format!("{arrow} {label}")).frame(false))
+        .clicked()
+}
+
 /// The terminal's keys for a screen, shown when the pointer rests on
 /// "Keyboard"; mouse users don't need them in the way.
 pub fn keys(ui: &mut egui::Ui, keys: &str) {

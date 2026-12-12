@@ -1028,6 +1028,13 @@ struct SetupFlow {
     pool_tag: String,
     /// The Advanced section and its values.
     advanced_open: bool,
+    // What: the Pickaxe donation rows in Advanced show their rate only once
+    // opened (Enter or a click); closing Advanced closes them again.
+    // Why: the owner's rule (2026-12-12): the donation is documented and
+    // one step away for anyone who wants it, but not shown on every setup.
+    // Look here if: a donation row shows its rate unopened, or < > change
+    // a rate the miner has not seen.
+    donation_shown: bool,
     /// `None` is the server's default start difficulty (4096).
     start_difficulty: Option<u64>,
     sv1_port: u16,
@@ -1322,6 +1329,7 @@ impl SetupFlow {
             pool_fee_address: String::new(),
             pool_tag: String::new(),
             advanced_open: false,
+            donation_shown: false,
             start_difficulty: None,
             sv1_port: DEFAULT_SV1_PORT,
             sv2_port: DEFAULT_SV2_PORT,
@@ -2098,13 +2106,16 @@ impl SetupFlow {
             MiningNetwork::Chipnet => crate::protocol::CHIPNET_FULCRUM_WSS_BOOTSTRAP.len(),
         };
         let yours = self.sources.list(network, ConnectionKind::Fulcrum).len();
+        // "Added" are the servers the miner typed in, which may be on
+        // another computer; "this computer's Fulcrum" is the local one.
         match (self.fulcrum_used_here(), yours) {
-            (None, _) => format!("{builtin} built-in + {yours} yours ({label})"),
+            (None, _) => format!("{builtin} built-in servers · {yours} added ({label})"),
             (Some(_), 0) => {
-                format!("this computer's Fulcrum first, then {builtin} built-in ({label})")
+                format!("this computer's Fulcrum first, then {builtin} built-in servers ({label})")
             }
             (Some(_), _) => format!(
-                "{yours} yours, then this computer's Fulcrum, then {builtin} built-in ({label})"
+                "{yours} added, then this computer's Fulcrum, then {builtin} built-in servers \
+                 ({label})"
             ),
         }
     }
@@ -2723,6 +2734,7 @@ impl SetupFlow {
     /// header.
     fn toggle_advanced(&mut self) {
         self.advanced_open = !self.advanced_open;
+        self.donation_shown = false;
         if let Some(index) = self
             .settings_rows()
             .iter()
@@ -3224,6 +3236,7 @@ impl SetupFlow {
         self.pool_fee_address.clear();
         self.pool_tag.clear();
         self.advanced_open = false;
+        self.donation_shown = false;
         self.start_difficulty = None;
         self.sv1_port = DEFAULT_SV1_PORT;
         self.sv2_port = DEFAULT_SV2_PORT;
@@ -3936,6 +3949,11 @@ impl SetupFlow {
             KeyCode::Left | KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('-') => {
                 let forward = matches!(key.code, KeyCode::Right | KeyCode::Char('+'));
                 match row {
+                    // An unopened donation row opens; the rate changes
+                    // only once the miner sees it.
+                    SettingsRow::Donation | SettingsRow::TokenDonation if !self.donation_shown => {
+                        self.donation_shown = true;
+                    }
                     SettingsRow::Network => self.toggle_network(),
                     // Left/Right moves a single choice to the next GPU; with
                     // several ticked, the list keeps them.
@@ -4024,8 +4042,11 @@ impl SetupFlow {
                     // The Advanced section.
                     SettingsRow::Advanced => self.toggle_advanced(),
                     SettingsRow::Donation => {
-                        self.config.bch_donation =
-                            self.config.bch_donation.adjusted(forward).for_this_build()
+                        self.config.bch_donation = self
+                            .config
+                            .bch_donation
+                            .adjusted(forward)
+                            .at_least_minimum()
                     }
                     SettingsRow::StartDifficulty => {
                         self.start_difficulty = step_difficulty(self.start_difficulty, forward)
@@ -4199,11 +4220,12 @@ impl SetupFlow {
                 | SettingsRow::PoolMode
                 | SettingsRow::PoolFee
                 | SettingsRow::FeeFrom
-                | SettingsRow::Donation
                 | SettingsRow::P2PoolDonation
-                | SettingsRow::AsicToken
-                | SettingsRow::TokenDonation => {
+                | SettingsRow::AsicToken => {
                     self.status_line = "Use Left/Right to change this row.".into();
+                }
+                SettingsRow::Donation | SettingsRow::TokenDonation => {
+                    self.donation_shown = !self.donation_shown;
                 }
                 SettingsRow::ProfileName => {
                     let value = self.profile_name_input.clone();
@@ -5112,6 +5134,9 @@ struct TuiState {
     settings_mode: bool,
     /// Advanced settings (`a`), where the donation is set.
     advanced_mode: bool,
+    /// The donation line in Advanced settings, opened with `d`; hidden
+    /// each time Advanced opens (`SetupFlow::donation_shown`'s rule).
+    donation_shown: bool,
     profiles_requested: bool,
     profile_idle_since: Option<Instant>,
     profile_was_paused: bool,
@@ -5173,6 +5198,7 @@ impl TuiState {
             show_help: false,
             settings_mode: false,
             advanced_mode: false,
+            donation_shown: false,
             profiles_requested: false,
             profile_idle_since: None,
             profile_was_paused: false,
@@ -5362,6 +5388,7 @@ impl TuiState {
         self.show_help = false;
         self.settings_mode = false;
         self.advanced_mode = false;
+        self.donation_shown = false;
         self.logs_mode = false;
         self.connect = None;
     }
@@ -5865,6 +5892,7 @@ pub(crate) fn benchmark_render_load(stop: Arc<AtomicBool>) -> Result<u64, String
         started_at: 0,
         token_donation: crate::donation::TokenDonation::from_bps(400),
         donation_default: crate::donation::TokenDonation::from_bps(400),
+        next_donation: None,
     };
     snapshot.search.intensity = 100;
     snapshot.search.rate = 500_000.0;
@@ -5982,19 +6010,24 @@ fn handle_key(
         }
     }
 
-    // Advanced settings: Left/Right move the token donation in 0.5% steps,
-    // never below the token's minimum. It applies to every GPU and rig at
-    // once and is saved to the profile when mining stops.
+    // Advanced settings: d shows the token donation; then Left/Right move
+    // it in 0.5% steps, never below the token's minimum. It applies to
+    // every GPU and rig at once and is saved to the profile when mining
+    // stops.
     if state.advanced_mode {
         match key.code {
             KeyCode::Esc | KeyCode::Char('a') | KeyCode::Char('A') => state.advanced_mode = false,
+            KeyCode::Char('d') | KeyCode::Char('D') => state.donation_shown = !state.donation_shown,
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('-') | KeyCode::Char('+')
+                if !state.donation_shown =>
+            {
+                state.donation_shown = true;
+            }
             KeyCode::Left | KeyCode::Right | KeyCode::Char('-') | KeyCode::Char('+') => {
                 let raise = matches!(key.code, KeyCode::Right | KeyCode::Char('+'));
-                let next = snapshot
-                    .token_donation
-                    .adjusted(raise)
-                    .raised_to(snapshot.donation_default);
-                if next == snapshot.token_donation {
+                let current = snapshot.saved_donation();
+                let next = current.adjusted(raise).raised_to(snapshot.donation_default);
+                if next == current {
                     state.status_line = if raise {
                         "The donation is at its highest.".into()
                     } else {
@@ -6003,7 +6036,7 @@ fn handle_key(
                 } else {
                     apply_result(
                         supervisor.set_donation(next),
-                        &format!("Donation {next}"),
+                        &format!("Donation {next} · restart to apply"),
                         state,
                     );
                 }
@@ -6077,6 +6110,7 @@ fn handle_key(
         }
         KeyCode::Char('a') | KeyCode::Char('A') => {
             state.advanced_mode = true;
+            state.donation_shown = false;
             state.settings_mode = false;
             Ok(false)
         }
@@ -7092,6 +7126,13 @@ fn settings_kind(state: &SetupFlow, row: SettingsRow) -> ItemKind {
         SettingsRow::Advanced => ItemKind::Toggle {
             on: state.advanced_open,
         },
+        // A click opens an unopened donation row, as Enter does.
+        SettingsRow::Donation | SettingsRow::TokenDonation if !state.donation_shown => {
+            ItemKind::Action
+        }
+        SettingsRow::Donation | SettingsRow::TokenDonation => ItemKind::Cycle {
+            enter: Some("Hide"),
+        },
         SettingsRow::Templates => ItemKind::Toggle {
             on: state.template_port.is_some(),
         },
@@ -7105,12 +7146,10 @@ fn settings_kind(state: &SetupFlow, row: SettingsRow) -> ItemKind {
         | SettingsRow::PoolMode
         | SettingsRow::PoolFee
         | SettingsRow::FeeFrom
-        | SettingsRow::Donation
         | SettingsRow::P2PoolDonation
         | SettingsRow::JobDeclaration
         | SettingsRow::AcceptJd
         | SettingsRow::AsicToken
-        | SettingsRow::TokenDonation
         | SettingsRow::Intensity
         | SettingsRow::AutoUpdate
         | SettingsRow::Share(_) => ItemKind::Cycle { enter: None },
@@ -7139,6 +7178,15 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
     // The server runs its own P2Pool.
     let p2pool = state.runs_p2pool();
     match row {
+        SettingsRow::Donation | SettingsRow::TokenDonation if !state.donation_shown => (
+            if p2pool && row == SettingsRow::Donation {
+                "Pickaxe donation"
+            } else {
+                "Donation"
+            },
+            Piece::plain("▸"),
+            "[Enter]",
+        ),
         SettingsRow::Network => (
             "Network",
             Piece::plain(network_label(state.config.network)),
@@ -7198,12 +7246,12 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
         SettingsRow::TokenDonation => (
             "Donation",
             match state.token_donation_terms() {
-                None => Piece::dim("the token's own, by default"),
+                None => Piece::dim("▾ the token's own, by default"),
                 Some((name, donation, default)) => Piece::plain(format!(
-                    "{donation} of {name} mining work (default {default})"
+                    "▾ {donation} of {name} mining work (default {default})"
                 )),
             },
-            "< >  0.5% steps",
+            "< >  0.5% steps  [Enter] close",
         ),
         // The GPU farm's and pool's rigs, and a rig.
         SettingsRow::RigPort => (
@@ -7422,9 +7470,9 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
         SettingsRow::Advanced => (
             "Advanced",
             Piece::plain(if state.advanced_open {
-                "▾ open: server options below".to_owned()
+                "▾ ports, start difficulty and more".to_owned()
             } else {
-                "▸ closed: ports, start difficulty, donation and more".to_owned()
+                "▸ ports, start difficulty and more".to_owned()
             }),
             "[Enter] < >",
         ),
@@ -7433,10 +7481,10 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
         SettingsRow::Donation if p2pool => (
             "Pickaxe donation",
             Piece::plain(format!(
-                "{} of each miner's work, mined for Pickaxe (your server's rate)",
+                "▾ {} of each miner's work, mined for Pickaxe (your server's rate)",
                 state.config.bch_donation
             )),
-            "< >  0% to 100%",
+            "< >  1% to 100%  [Enter] close",
         ),
         SettingsRow::P2PoolDonation => (
             "P2Pool donation",
@@ -7489,11 +7537,11 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
             (
                 "Donation",
                 Piece::plain(format!(
-                    "{} of BCH and merge-mined CashTokens ({reward} of rewards and wins · \
+                    "▾ {} of BCH and merge-mined CashTokens ({reward} of rewards and wins · \
                          {work} of work)",
                     state.config.bch_donation
                 )),
-                "< >  0% to 100%",
+                "< >  1% to 100%  [Enter] close",
             )
         }
         SettingsRow::StartDifficulty => (
@@ -7740,7 +7788,8 @@ fn render_setup_settings(frame: &mut Frame<'_>, area: Rect, state: &SetupFlow) {
             }
             _ => {
                 let hint = dim(item.hint.clone());
-                let mut row = item_line(format!("{marker} {:<14}", item.label), item);
+                // A space always follows the label, however long.
+                let mut row = item_line(format!("{marker} {:<14} ", item.label), item);
                 row.spans.extend([Span::raw("   "), hint]);
                 lines.push(row);
             }
@@ -8500,7 +8549,7 @@ fn render(frame: &mut Frame<'_>, snapshot: &RuntimeSnapshot, state: &TuiState) {
         render_settings(frame, area, snapshot);
     }
     if state.advanced_mode {
-        render_advanced(frame, area, snapshot);
+        render_advanced(frame, area, snapshot, state.donation_shown);
     }
     if state.logs_mode {
         render_logs(frame, area, state);
@@ -9513,36 +9562,39 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, snapshot: &RuntimeSnapshot
     frame.render_widget(settings, popup);
 }
 
-/// Advanced settings: the token donation, a share of the mining work.
-fn render_advanced(frame: &mut Frame<'_>, area: Rect, snapshot: &RuntimeSnapshot) {
-    render_advanced_with_scope(frame, area, snapshot, None);
-}
-
-fn render_advanced_with_scope(
+/// Advanced settings: the token donation, a share of the mining work,
+/// shown once opened with `d`, and a coordinator's start values.
+fn render_advanced(
     frame: &mut Frame<'_>,
     area: Rect,
     snapshot: &RuntimeSnapshot,
-    session_note: Option<&str>,
+    donation_shown: bool,
 ) {
-    let popup = centered_rect(82, if session_note.is_some() { 70 } else { 50 }, area);
+    let popup = centered_rect(82, 80, area);
     frame.render_widget(Clear, popup);
     let dim = |text: String| Line::from(Span::styled(text, Style::default().fg(Color::DarkGray)));
-    let lines = vec![
-        Line::from(vec![
-            Span::raw(format!("{}   {}   ", if session_note.is_some() { "PHOTON donation" } else { "Donation" }, snapshot.token_donation)),
-            Span::styled("[←/→] change", Style::default().fg(Color::DarkGray)),
-        ]),
-        Line::from(""),
-        dim(format!(
-            "A share of the mining work itself mines for the Pickaxe donation address. This token's default is {}; change it in 0.5% steps, down to its default.",
-            snapshot.donation_default
+    // What: Advanced settings lists this session's settings and where each
+    // changes, then the donation, hidden until D.
+    // Why: the owner's rule (2026-12-12): Advanced holds every setting, not a
+    // page with the donation alone on it.
+    // Look here if: Advanced settings shows the donation by itself.
+    let mut lines = vec![
+        Line::from(format!(
+            "Address    {}",
+            shorten(&snapshot.payout_address, 48)
         )),
-        dim(session_note.unwrap_or("It applies to every GPU and rig at once and is saved to your profile when you stop.").into()),
+        Line::from(format!("Intensity  {}%", snapshot.search.intensity)),
+        Line::from(format!(
+            "Fulcrum    {}",
+            shorten(&redact_endpoint(&snapshot.endpoint), 48)
+        )),
+        dim("Address, intensity and Fulcrum server change in Settings [S], while mining.".into()),
+        Line::from(""),
+        Line::from(format!("Network    {}", network_label(snapshot.network))),
+        Line::from(format!("GPU        {}", gpu_list(snapshot))),
     ];
     // A coordinator's start values, read-only.
-    let mut lines = lines;
     if let Some(rigs) = snapshot.rigs.as_ref() {
-        lines.push(Line::from(""));
         lines.push(Line::from(format!("Rigs join on {}", rigs.listen)));
         if let Some(fee) = rigs.fee_bps {
             lines.push(Line::from(format!(
@@ -9554,10 +9606,27 @@ fn render_advanced_with_scope(
         if snapshot.gpus.is_empty() {
             lines.push(Line::from("This PC: only the rigs mine"));
         }
-        lines.push(dim(
-            "Set at start (the setup's Advanced section or the command line); applies after a restart."
-                .into(),
-        ));
+    }
+    lines.push(dim(
+        "Network, GPUs, rigs: set in setup or on the command line · restart to apply".into(),
+    ));
+    lines.push(Line::from(""));
+    if donation_shown {
+        lines.extend([Line::from(vec![
+            Span::raw(format!(
+                "▾ Donation   {}   ",
+                crate::donation::donation_label(snapshot.token_donation, snapshot.next_donation)
+            )),
+            Span::styled(
+                "[←/→] change  [D] close",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])]);
+    } else {
+        lines.push(Line::from(vec![
+            Span::raw("▸ Donation   "),
+            Span::styled("[D]", Style::default().fg(Color::DarkGray)),
+        ]));
     }
     lines.extend([Line::from(""), Line::from("[A/Esc] close")]);
     frame.render_widget(
@@ -9884,6 +9953,7 @@ mod tests {
             started_at: 0,
             token_donation: crate::donation::TokenDonation::from_bps(400),
             donation_default: crate::donation::TokenDonation::from_bps(400),
+            next_donation: None,
         }
     }
 
@@ -10110,7 +10180,7 @@ mod tests {
         assert!(rows.contains(&SettingsRow::Advanced));
         assert!(!rows.contains(&SettingsRow::Sv1Port));
         setup.open_settings(SettingsRow::Advanced);
-        assert!(setup_text(&setup).contains("ports, start difficulty, donation"));
+        assert!(setup_text(&setup).contains("ports, start difficulty and more"));
         setup.handle_key(key(KeyCode::Enter));
         assert!(setup.advanced_open);
         assert_eq!(setup.current_row(), SettingsRow::Advanced);
@@ -10123,6 +10193,17 @@ mod tests {
         ] {
             assert!(setup.settings_rows().contains(&row), "{row:?}");
         }
+        // The donation row names itself but shows its rate only once opened.
+        let screen = setup_text(&setup);
+        assert!(screen.contains("Donation       ▸"), "{screen}");
+        assert!(!screen.contains("Show"), "{screen}");
+        assert!(!screen.contains("1.00% of BCH"), "{screen}");
+        assert!(screen.contains("4,096 (default"), "{screen}");
+        // A step key on the unopened row opens it and changes nothing.
+        setup.open_settings(SettingsRow::Donation);
+        setup.handle_key(key(KeyCode::Left));
+        assert!(setup.donation_shown);
+        assert_eq!(setup.config.bch_donation.to_string(), "1.00%");
         let screen = setup_text(&setup);
         assert!(
             screen.contains(
@@ -10131,15 +10212,21 @@ mod tests {
             ),
             "{screen}"
         );
-        assert!(screen.contains("4,096 (default"), "{screen}");
-        // The donation reaches 0%.
-        setup.open_settings(SettingsRow::Donation);
+        // Enter hides it again; opened, it stops at 1% in every build.
+        setup.handle_key(key(KeyCode::Enter));
+        assert!(!setup.donation_shown);
+        setup.handle_key(key(KeyCode::Enter));
         for _ in 0..3 {
             setup.handle_key(key(KeyCode::Left));
         }
-        assert_eq!(setup.config.bch_donation.to_string(), "0.00%");
+        assert_eq!(setup.config.bch_donation.to_string(), "1.00%");
         setup.handle_key(key(KeyCode::Right));
-        assert_eq!(setup.config.bch_donation.to_string(), "0.50%");
+        assert_eq!(setup.config.bch_donation.to_string(), "1.50%");
+        setup.handle_key(key(KeyCode::Left));
+        // Closing Advanced closes the donation too.
+        setup.toggle_advanced();
+        setup.toggle_advanced();
+        assert!(!setup.donation_shown);
         // The start difficulty halves, doubles and is typed.
         setup.open_settings(SettingsRow::StartDifficulty);
         setup.handle_key(key(KeyCode::Right));
@@ -10686,7 +10773,7 @@ mod tests {
         setup.handle_key(key(KeyCode::Enter));
         assert!(setup_text(&setup).contains("Start the ASIC token server"));
         setup.open_settings(SettingsRow::AsicToken);
-        assert!(setup_text(&setup).contains(&format!("{:<14}Pickaxe ASIC test token", "Token")));
+        assert!(setup_text(&setup).contains(&format!("{:<14} Pickaxe ASIC test token", "Token")));
         setup.handle_key(key(KeyCode::Right));
         assert_eq!(setup.chosen_asic_token().unwrap().name, "Fixed test token");
         assert!(setup_text(&setup).contains("keeps the block version fixed"));
@@ -10716,6 +10803,7 @@ mod tests {
         setup.asic_target = 1;
         setup.config.payout_address = chipnet_payout(3);
         setup.open_settings(SettingsRow::TokenDonation);
+        setup.handle_key(key(KeyCode::Enter));
         assert!(setup.advanced_open);
         assert!(
             setup_text(&setup)
@@ -11855,6 +11943,7 @@ mod tests {
     fn gpu_donation_row_steps_from_its_default_down_to_zero() {
         let mut setup = setup_for(MiningMode::Gpu);
         setup.open_settings(SettingsRow::TokenDonation);
+        setup.handle_key(key(KeyCode::Enter));
         assert!(
             setup_text(&setup).contains("4.00% of PHOTON mining work (default 4.00%)"),
             "{}",
@@ -12217,9 +12306,10 @@ mod tests {
             assert_eq!(rows.contains(&Peers), linked, "{mode:?}");
             if mode.p2pool() {
                 // Two donations, never confused, and P2Pool's limits.
+                // The Pickaxe donation shows its rate only once opened.
+                assert!(!text.contains("mined for Pickaxe"), "{text}");
                 for words in [
                     "Pickaxe donation",
-                    "of each miner's work, mined for Pickaxe",
                     "P2Pool donation",
                     "1.00% of each block, to the P2Pool project (P2Pool's own; default 1%)",
                     "in its coinbase",
@@ -13773,7 +13863,7 @@ mod tests {
         let screen = wide_text(&setup);
         assert!(
             screen.contains(&format!(
-                "this computer's Fulcrum first, then {} built-in (Chipnet)",
+                "this computer's Fulcrum first, then {} built-in servers (Chipnet)",
                 builtin.len()
             )),
             "{screen}"
@@ -13806,7 +13896,7 @@ mod tests {
         assert_eq!(
             settings_line(&setup, SettingsRow::Fulcrum).1.text,
             format!(
-                "1 yours, then this computer's Fulcrum, then {} built-in (Chipnet)",
+                "1 added, then this computer's Fulcrum, then {} built-in servers (Chipnet)",
                 builtin.len()
             )
         );
@@ -13820,7 +13910,7 @@ mod tests {
         );
         assert_eq!(
             settings_line(&setup, SettingsRow::Fulcrum).1.text,
-            format!("{} built-in + 1 yours (Chipnet)", builtin.len())
+            format!("{} built-in servers · 1 added (Chipnet)", builtin.len())
         );
     }
 
@@ -13900,7 +13990,7 @@ mod tests {
         setup.config.set_network(MiningNetwork::Chipnet);
         setup.step = SetupStep::Settings;
         assert!(setup_text(&setup).contains(&format!(
-            "{} built-in + 0 yours (Chipnet)",
+            "{} built-in servers · 0 added (Chipnet)",
             crate::protocol::CHIPNET_FULCRUM_WSS_BOOTSTRAP.len()
         )));
         setup.step = SetupStep::Connections;
@@ -14161,9 +14251,11 @@ mod tests {
         setup.electric = true;
         setup.config.token_donation = Some(crate::donation::TokenDonation::from_bps(550));
         setup.open_settings(SettingsRow::TokenDonation);
+        setup.handle_key(key(KeyCode::Enter));
         assert!(setup_text(&setup).contains("5.50% of ELECTRIC mining work"));
         setup.split = true;
         setup.electric = false;
+        // Still open from above.
         setup.open_settings(SettingsRow::TokenDonation);
         assert!(setup_text(&setup).contains("PHOTON + ELECTRIC"));
         setup.handle_key(key(KeyCode::Left));
@@ -14784,6 +14876,28 @@ mod tests {
         let mut state = TuiState::new(&snapshot);
         state.advanced_mode = true;
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+        let screen = |terminal: &Terminal<ratatui::backend::TestBackend>| -> String {
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+        // Unopened, the page names the donation but not its rate.
+        terminal
+            .draw(|frame| render(frame, &snapshot, &state))
+            .unwrap();
+        let text = screen(&terminal);
+        assert!(text.contains("▸ Donation   [D]"), "{text}");
+        assert!(!text.contains("Show"), "{text}");
+        assert!(!text.contains("5.50%"), "{text}");
+        // The page holds the session's settings too, not the donation alone.
+        for expected in ["Intensity", "Fulcrum", "Network", "Settings [S]"] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        state.donation_shown = true;
         terminal
             .draw(|frame| render(frame, &snapshot, &state))
             .unwrap();
@@ -14796,8 +14910,21 @@ mod tests {
             .collect();
         assert!(text.contains("Advanced settings"), "{text}");
         assert!(text.contains("Donation   5.50%"), "{text}");
-        assert!(text.contains("default is 4.00%"), "{text}");
+
         assert!(!text.contains("Rigs join on"), "{text}");
+        // A change shows beside the running donation until a restart.
+        let mut changed = snapshot.clone();
+        changed.next_donation = Some(crate::donation::TokenDonation::from_bps(600));
+        assert_eq!(changed.saved_donation().bps(), 600);
+        assert_eq!(snapshot.saved_donation().bps(), 550);
+        terminal
+            .draw(|frame| render(frame, &changed, &state))
+            .unwrap();
+        let text = screen(&terminal);
+        assert!(
+            text.contains("Donation   6.00% · restart to apply"),
+            "{text}"
+        );
         // A coordinator's start values.
         let mut pool = snapshot.clone();
         pool.gpus.clear();
@@ -15308,6 +15435,7 @@ mod tests {
             started_at: 0,
             token_donation: crate::donation::TokenDonation::from_bps(400),
             donation_default: crate::donation::TokenDonation::from_bps(400),
+            next_donation: None,
         };
         let mut state = TuiState::new(&snapshot);
         for i in 0..(EVENT_HISTORY_CAP + 20) {

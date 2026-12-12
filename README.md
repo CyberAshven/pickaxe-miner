@@ -83,19 +83,23 @@ See [template sources](docs/stratum-v2.md#template-sources).
 
 ## Donations
 
-PHOTON and ELECTRIC each default to a **4% mining-work donation**, adjustable
-per token in Advanced settings, including 0%. At the default, 96% of completed
-candidate hashes mine for your wallet; each win pays its selected recipient
-directly. The donation is based on work, not guaranteed rewards, so short
-sessions can have different outcomes because wins are random.
+Pickaxe is free. A small share of mining funds its development:
 
-The BCH ASIC server has its own **1% donation** by default: one third is
-mining work and two thirds is each block reward (shown as 0.34% and 0.67%,
-rounded up). Leave the flag unset to keep that default, or set another rate
-in 0.5% steps with `stratum-v2 serve --donation <percent>` or in the
-dashboard's **Advanced settings** (`a`); changes are saved. Shown percentages
-are rounded up to two decimals. Other assets keep their own donation
-policies. Actual rewards depend on which work wins.
+- **PHOTON and ELECTRIC: 4% of mining work.** 96% of completed candidate
+  hashes mine for your wallet; each win pays its recipient directly. The
+  donation is work, not a share of guaranteed rewards, so short sessions can
+  differ because wins are random.
+- **BCH ASIC server: 1%.** One third is mining work and two thirds is each
+  block reward (shown as 0.34% and 0.67%, rounded up).
+
+These are also the minimums, in every build. You can raise either in 0.5%
+steps under **Advanced settings**, where the donation stays hidden until you
+open it: in the setup, open **Advanced**, then Enter (or a click) on the
+**Donation ▸** row; while mining, press `a` (or the window's **Advanced
+settings** button), then `d` (or the window's **▸ Donation** arrow). The ASIC
+server also takes `stratum-v2 serve --donation <percent>`. A change made while
+mining, up or down, is saved and needs a restart to apply. Other assets
+keep their own donation policies. Actual rewards depend on which work wins.
 
 ## ASICs and pools
 

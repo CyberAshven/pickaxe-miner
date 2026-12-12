@@ -400,7 +400,8 @@ fn session(
         } else if args.signed_pot {
             final_cfg.choose_electric_pot(Some(crate::config::ElectricPotMode::Signed));
         }
-        if let Some(value) = monitor.summary().donation {
+        let summary = monitor.summary();
+        if let Some(value) = summary.next_donation.or(summary.donation) {
             final_cfg.token_donations.insert("ELECTRIC".into(), value);
         }
         crate::tui::remember_token_session(&final_cfg, devices, config_path, Vec::new(), true);
