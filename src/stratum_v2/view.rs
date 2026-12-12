@@ -125,14 +125,14 @@ pub struct ServerFrame {
     /// The lights over both dashboard pages: name, color and what it means.
     pub lights: Vec<(&'static str, Light, String)>,
     pub donation: BchDonation,
+    /// The donation chosen for the next start, if it differs.
+    pub next_donation: Option<BchDonation>,
     /// Why the last donation change was not saved.
     pub setting_error: Option<&'static str>,
     /// The workers page's header, ending with where devices connect.
     pub header: String,
     /// The overview page's status.
     pub overview: String,
-    /// What the donation pays and how it changes (Advanced settings).
-    pub advanced: String,
     /// What the server started with (Advanced settings).
     pub started: String,
     /// Where to point devices.

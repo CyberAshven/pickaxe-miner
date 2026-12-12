@@ -1,0 +1,33 @@
+Pickaxe Miner
+Copyright (C) 2026 CyberAshven
+https://github.com/CyberAshven/pickaxe-miner
+
+Pickaxe Miner is free software: you can redistribute it and/or modify it
+under the terms of the GNU Affero General Public License, version 3 only
+(see LICENSE). It comes with NO WARRANTY, to the extent permitted by law.
+
+Additional terms under section 7 of the GNU AGPL v3
+
+These terms apply to the material of Pickaxe Miner whose copyright is
+held by CyberAshven. They bind anyone who conveys Pickaxe Miner, or a
+work based on it, and anyone who runs a modified version for users
+interacting with it over a network.
+
+1. Attribution (section 7(b)). Keep this attribution, unchanged:
+
+       Pickaxe Miner by CyberAshven
+       https://github.com/CyberAshven/pickaxe-miner
+
+   a) in the Appropriate Legal Notices the program displays (its
+      --help output, the terminal Help screen and the window's Updates
+      panel, or their equivalents in a modified version), and
+   b) in the documentation or "about" text of any product that includes
+      or ships Pickaxe Miner, including one that runs it as a separate
+      program.
+
+2. Origin (section 7(c)). A modified version must be marked as changed
+   from the original, and must not present itself as the official
+   Pickaxe Miner or its releases.
+
+Third-party components keep their own licenses (for example
+LICENSE-UFSECP-CORE and the files under third_party/).

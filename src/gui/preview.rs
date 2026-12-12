@@ -46,6 +46,32 @@ fn save(name: &str, size: [f32; 2], ui: impl FnMut(&mut egui::Ui)) {
     println!("wrote {}", path.display());
 }
 
+/// As `save`, after clicking each label in turn, as a person would.
+fn save_after(name: &str, size: [f32; 2], clicks: &[&str], ui: impl FnMut(&mut egui::Ui)) {
+    use egui_kittest::kittest::Queryable;
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(size)
+        .with_context_setup(super::setup_context)
+        .wgpu()
+        .build_ui(ui);
+    harness.run_steps(4);
+    for label in clicks {
+        match harness.query_by_label(label) {
+            Some(node) => node.click(),
+            None => harness
+                .query_all_by_label_contains(label)
+                .next()
+                .unwrap_or_else(|| panic!("no {label:?} on the screen"))
+                .click(),
+        }
+        harness.run_steps(4);
+    }
+    let image = harness.render().expect("render the screen");
+    let path = out_dir().join(name);
+    image.save(&path).unwrap();
+    println!("wrote {}", path.display());
+}
+
 fn gpu(index: u32, name: &str, backend: BackendKind, integrated: bool, gb: u64) -> GpuDevice {
     GpuDevice {
         index,
@@ -96,6 +122,7 @@ fn snapshot() -> RuntimeSnapshot {
         started_at: 0,
         token_donation: crate::donation::TokenDonation::from_bps(400),
         donation_default: crate::donation::TokenDonation::from_bps(400),
+        next_donation: None,
     }
 }
 
@@ -138,6 +165,7 @@ fn board() -> Board {
                 rewards: 3,
                 state: "Mining · height 948201".into(),
                 donation: Some(crate::donation::TokenDonation::from_bps(400)),
+                next_donation: Some(crate::donation::TokenDonation::from_bps(450)),
                 runtime: true,
             },
             TokenLine {
@@ -147,6 +175,7 @@ fn board() -> Board {
                 rewards: 1,
                 state: "Searching at difficulty 3".into(),
                 donation: Some(crate::donation::TokenDonation::from_bps(400)),
+                next_donation: None,
                 runtime: false,
             },
         ],
@@ -297,30 +326,23 @@ fn asic_board() -> AsicBoard {
             "templates ready · height 298114".into(),
         )],
         donation: crate::donation::bch::BchDonation::default(),
+        next_donation: Some("1.5".parse().unwrap()),
         setting_error: None,
-        header: "chipnet · Node Ready (Bitcoin Cash Node 29.1.0) · Height 298114 · Donation 1.00% \
-                 (0.34% of work · 0.67% of block rewards and token wins)\n2 of 3 workers online · \
+        header: "chipnet · Node Ready (Bitcoin Cash Node 29.1.0) · Height 298114\n2 of 3 workers \
+                 online · \
                  7.30 TH/s · Shares 2568 accepted / 6 rejected · Blocks 1 accepted / 1 pending\n\
                  Point devices at: SV1 stratum+tcp://192.168.1.20:3333 · SV2 192.168.1.20:3336"
             .into(),
         overview:
-            "chipnet · Node Ready (Bitcoin Cash Node 29.1.0) · Height 298114 · Donation 1.00% \
-                   (0.34% of work · 0.67% of block rewards and token wins)\nDevices 2 · Sessions 5 \
-                   · Shares 2568 accepted / 6 rejected (0 at SV1 adapter)\nValidated work: \
-                   donation 0.51% · fee 0.00%\nBlocks 1 accepted / 1 pending / 0 rejected · \
+            "chipnet · Node Ready (Bitcoin Cash Node 29.1.0) · Height 298114\nDevices 2 · Sessions \
+                   5 · Shares 2568 accepted / 6 rejected (0 at SV1 adapter)\nBlocks 1 accepted / 1 \
+                   pending / 0 rejected · \
                    Retries 0 · Last accepted\nConnection errors: SV2 0 / SV1 1\nTemplate errors 0 \
                    · Last None · ZMQ 14 notices\nSV2 0.0.0.0:3336 · SV1 0.0.0.0:3333\nAuthority \
                    9fXpAuthorityKeyExampleOnly2kq\nBest share 2.50M by rig1 #1 · Recent blocks \
                    #298113 rig1 #1 accepted 12m ago"
                 .into(),
-        advanced: "0.34% of mining work and 0.67% of each block reward and merge-mined token win \
-                   go to the Pickaxe donation address. A token whose covenant takes no split \
-                   gives the whole 1.00% as mining work instead.\nThe default is 1.00%; any \
-                   setting from 0% to 100% works, in 0.5% steps. Changes apply to new jobs and \
-                   are saved."
-            .into(),
-        started: "Set when the server started (change them in the setup's Advanced section or on \
-                  the command line; they apply after a restart):\nListening  SV2 0.0.0.0:3336 · \
+        started: "Set at start (change in setup or on the command line · restart to apply):\nListening  SV2 0.0.0.0:3336 · \
                   SV1 0.0.0.0:3333 · Templates 0.0.0.0:48442\nStart difficulty  4,096; vardiff \
                   then moves each device toward 20 shares a minute\n"
             .into(),
@@ -376,6 +398,18 @@ fn gui_preview() {
     save("dashboard.png", TALL, |ui| {
         dashboard::show(ui, &board, &link)
     });
+    save_after(
+        "dashboard-advanced.png",
+        TALL,
+        &["Advanced settings"],
+        |ui| dashboard::show(ui, &board, &link),
+    );
+    save_after(
+        "dashboard-donation.png",
+        TALL,
+        &["Advanced settings", "▸ Donation"],
+        |ui| dashboard::show(ui, &board, &link),
+    );
     let coordinator = coordinator_board();
     save("coordinator.png", TALL, |ui| {
         dashboard::show(ui, &coordinator, &link)
@@ -790,6 +824,9 @@ fn setup_previews() {
     };
     shot("setup-settings.png", TALL, settings());
     let mut driver = settings();
+    click(&mut driver, "Donation");
+    shot("setup-donation-open.png", TALL, driver);
+    let mut driver = settings();
     click(&mut driver, "Address");
     driver.act(SetupInput::SetText(crate::config::DONATION_ADDRESS.into()));
     shot("setup-editing.png", SIZE, driver);
@@ -828,6 +865,12 @@ fn gui_preview_asic() {
             asic::show(ui, &asic, &servers)
         });
     }
+    // As a click on Donation (or d) leaves it.
+    save("asic-advanced-donation.png", SIZE, |ui| {
+        asic::open_page(ui.ctx(), Page::Advanced);
+        asic::show_donation(ui.ctx(), true);
+        asic::show(ui, &asic, &servers)
+    });
     if let Some(frame) = asic.frame.as_mut() {
         frame.panel = Some(crate::stratum_v2::view::PanelFrame {
             text: "Worker  rig1 #1 · Online\nAvalonminer AvalonNano3s · firmware 2025.03 · 140 \
@@ -841,4 +884,41 @@ fn gui_preview_asic() {
         });
     }
     save("asic-panel.png", SIZE, |ui| asic::show(ui, &asic, &servers));
+}
+
+/// The GPU dashboard keeps the token donations on its Advanced settings
+/// page, behind Show.
+#[test]
+fn the_dashboard_donation_opens_only_when_clicked() {
+    use egui_kittest::kittest::Queryable;
+    let board = board();
+    let link = Link::default();
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(TALL)
+        .with_context_setup(super::setup_context)
+        .build_ui(|ui| dashboard::show(ui, &board, &link));
+    harness.run_steps(2);
+    let lower = format!("Lower the {} donation", board.tokens[0].name);
+    assert!(harness.query_by_label(&lower).is_none());
+    // The bar's button opens the page, with the donation hidden.
+    harness.get_by_label("Advanced settings").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label(&lower).is_none());
+    assert!(harness
+        .query_all_by_label_contains("Hash rate")
+        .next()
+        .is_none());
+    harness.get_by_label("▸ Donation").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label(&lower).is_some());
+    harness.get_by_label("▾ Donation").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label(&lower).is_none());
+    // Back to the dashboard and in again: hidden once more.
+    harness.get_by_label("Back").click();
+    harness.run_steps(2);
+    assert!(harness
+        .query_all_by_label_contains("Hash rate")
+        .next()
+        .is_some());
 }

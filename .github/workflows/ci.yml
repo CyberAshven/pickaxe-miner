@@ -390,8 +390,6 @@ jobs:
         run: bash tools/check-rust-deps.sh
 
       - name: Release build
-        env:
-          PICKAXE_RELEASE_DONATION_FLOOR: "1"
         run: cargo build --locked --release
 
       - name: Verify interactive TUI binary

@@ -463,6 +463,18 @@ fn token_key(key: KeyEvent, miners: &Miners<'_>, state: &mut TuiState) -> Result
             tokens.detail_page = 0;
             return Ok(false);
         }
+        if matches!(key.code, KeyCode::Char('d' | 'D')) {
+            state.donation_shown = !state.donation_shown;
+            return Ok(false);
+        }
+        if matches!(
+            key.code,
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('+' | '-')
+        ) && !state.donation_shown
+        {
+            state.donation_shown = true;
+            return Ok(false);
+        }
         if matches!(
             key.code,
             KeyCode::Left | KeyCode::Right | KeyCode::Char('+' | '-')
@@ -472,26 +484,27 @@ fn token_key(key: KeyEvent, miners: &Miners<'_>, state: &mut TuiState) -> Result
             if let Some((_, runtime)) = miners.runtimes.iter().find(|(t, _)| *t == token) {
                 let snapshot = runtime.snapshot();
                 let next = snapshot
-                    .token_donation
+                    .saved_donation()
                     .adjusted(up)
                     .raised_to(snapshot.donation_default);
                 apply_result(
                     runtime.set_donation(next),
-                    &format!("Donation {next}"),
+                    &format!("Donation {next} · restart to apply"),
                     state,
                 );
             } else if token == SplitToken::Electric {
                 if let Some(monitor) = miners.electric {
-                    let current = monitor
-                        .summary()
-                        .donation
-                        .unwrap_or(crate::electric::DONATION_DEFAULT);
-                    let next = current
+                    let summary = monitor.summary();
+                    let next = summary
+                        .next_donation
+                        .or(summary.donation)
+                        .unwrap_or(crate::electric::DONATION_DEFAULT)
                         .adjusted(up)
                         .raised_to(crate::electric::DONATION_DEFAULT);
+                    monitor.request_donation(next);
                     apply_result(
-                        monitor.request_donation(miners.network, next),
-                        &format!("ELECTRIC donation {next}"),
+                        Ok(()),
+                        &format!("ELECTRIC donation {next} · restart to apply"),
                         state,
                     );
                 }
@@ -584,7 +597,10 @@ fn token_key(key: KeyEvent, miners: &Miners<'_>, state: &mut TuiState) -> Result
         KeyCode::Char('g' | 'G') => state.apply_chart_request(ChartRequest::Toggle),
         KeyCode::Char('o' | 'O') => state.apply_chart_request(ChartRequest::Options),
         KeyCode::Char('s' | 'S') => state.settings_mode = true,
-        KeyCode::Char('a' | 'A') => state.advanced_mode = true,
+        KeyCode::Char('a' | 'A') => {
+            state.advanced_mode = true;
+            state.donation_shown = false;
+        }
         KeyCode::Char('l' | 'L') => state.logs_mode = true,
         KeyCode::Char('?') => state.show_help = true,
         KeyCode::Char('f' | 'F') => tokens.show_pot = true,
@@ -611,12 +627,11 @@ fn token_details(tokens: &Tokens, row: &TokenRow, width: u16) -> Vec<Line<'stati
     let value_width = (width.saturating_sub(2) as usize).saturating_sub(RUNTIME_LABEL_WIDTH);
     let field =
         |name: &str, value: String| RuntimeField::new(name, wrap_value(&value, value_width), 0);
-    let (pending, odds, hashes, donation) = if let Some(snapshot) = &row.runtime {
+    let (pending, odds, hashes) = if let Some(snapshot) = &row.runtime {
         (
             snapshot.pending_winners,
             win_probability(&snapshot.photon_target_le, snapshot.network).map(|p| 1.0 / p),
             snapshot.search.candidates,
-            Some(snapshot.token_donation),
         )
     } else if row.token == SplitToken::Electric {
         let Some(e) = &tokens.electric else {
@@ -626,7 +641,6 @@ fn token_details(tokens: &Tokens, row: &TokenRow, width: u16) -> Vec<Line<'stati
             u64::from(e.pending),
             e.difficulty.map(|d| 256f64.powi(i32::from(d))),
             e.hashes,
-            e.donation,
         )
     } else {
         return Vec::new();
@@ -644,10 +658,6 @@ fn token_details(tokens: &Tokens, row: &TokenRow, width: u16) -> Vec<Line<'stati
             ),
         ),
         field("Work", format!("{hashes} hashes")),
-        field(
-            "Donation",
-            donation.map_or_else(|| "Reading policy".into(), |d| d.to_string()),
-        ),
     ];
     if let Some(snapshot) = &row.runtime {
         fields.extend(
@@ -869,34 +879,57 @@ fn render_miners(frame: &mut Frame<'_>, state: &TuiState) {
         ));
         popup(frame, area, " Settings · hash split ", lines);
     }
+    // What: Advanced settings lists what this session can change and where,
+    // then the donation, hidden until D.
+    // Why: the owner's rule (2026-12-12): Advanced holds every setting, not a
+    // page with the donation alone on it.
+    // Look here if: Advanced settings shows the donation by itself.
     if state.advanced_mode {
         let mut lines = vec![
-            Line::from("↑/↓ or Tab selects a token · ←/→ changes its donation"),
-            Line::from(""),
+            Line::from(format!("Network    {}", network_label(tokens.network))),
+            Line::from("Shares     S (Enter unlocks; arrows adjust)"),
+            Line::from("Intensity  + / -"),
+            Line::from("Fee pot    F"),
         ];
-        for (i, row) in tokens.split.iter().enumerate() {
-            let donation = row
-                .runtime
-                .as_ref()
-                .map(|s| s.token_donation)
-                .or_else(|| tokens.electric.as_ref().and_then(|e| e.donation));
-            lines.push(Line::from(format!(
-                "{} {} donation {}",
-                if i == tokens.selected { ">" } else { " " },
-                row.name,
-                donation.map_or_else(|| "loading".into(), |d| d.to_string())
-            )));
-        }
-        lines.extend([
-            Line::from(""),
-            Line::from("Changes apply to future mining work for this session."),
-            Line::from("B on the dashboard saves this session and returns to profiles."),
-            Line::from("Existing proofs, payouts and the fee pot keep their recipients."),
-            Line::from("A / Esc closes; mining continues. PgUp/PgDn pages token details."),
-        ]);
         if !tokens.layout.is_empty() {
             lines.push(Line::from(format!("GPU allocation: {}", tokens.layout)));
         }
+        lines.push(Line::from(
+            "Token, GPUs, servers, nodes: set in setup · restart to apply",
+        ));
+        lines.push(Line::from(""));
+        if state.donation_shown {
+            lines.push(Line::from(
+                "▾ Donation   ↑/↓ or Tab selects a token · ←/→ changes · D closes",
+            ));
+            for (i, row) in tokens.split.iter().enumerate() {
+                let (now, next) = row
+                    .runtime
+                    .as_ref()
+                    .map(|s| (Some(s.token_donation), s.next_donation))
+                    .unwrap_or_else(|| {
+                        tokens
+                            .electric
+                            .as_ref()
+                            .map_or((None, None), |e| (e.donation, e.next_donation))
+                    });
+                lines.push(Line::from(format!(
+                    "{} {} donation {}",
+                    if i == tokens.selected { ">" } else { " " },
+                    row.name,
+                    now.map_or_else(
+                        || "loading".into(),
+                        |now| crate::donation::donation_label(now, next)
+                    )
+                )));
+            }
+        } else {
+            lines.push(Line::from("▸ Donation   [D]"));
+        }
+        lines.extend([
+            Line::from(""),
+            Line::from("A / Esc closes; mining continues. PgUp/PgDn pages token details."),
+        ]);
         popup(frame, area, " Advanced settings ", lines);
     }
     if state.logs_mode {
@@ -913,6 +946,9 @@ fn render_miners(frame: &mut Frame<'_>, state: &TuiState) {
                 Line::from("F fee pot / QR · P pause · +/- intensity · Q quit"),
                 Line::from("/split · /electric · /pot · /chart options · /status"),
                 Line::from("Esc closes a panel. Only Q or Ctrl+C stops mining."),
+                Line::from(""),
+                Line::from(crate::attribution::LINE),
+                Line::from(crate::attribution::LICENSE),
             ],
         );
     }
@@ -1071,15 +1107,27 @@ pub(super) mod tests {
         state.tokens.as_mut().unwrap().split.remove(0);
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         token_key(key(KeyCode::Char('a')), &miners, &mut state).unwrap();
+        // Unopened, a step key opens the donation and changes nothing.
         token_key(key(KeyCode::Right), &miners, &mut state).unwrap();
-        assert_eq!(monitor.summary().donation.unwrap().bps(), 450);
-        token_key(key(KeyCode::Left), &miners, &mut state).unwrap();
-        token_key(key(KeyCode::Left), &miners, &mut state).unwrap();
+        assert!(state.donation_shown);
         assert_eq!(monitor.summary().donation.unwrap().bps(), 400);
+        token_key(key(KeyCode::Char('d')), &miners, &mut state).unwrap();
+        assert!(!state.donation_shown);
+        token_key(key(KeyCode::Char('d')), &miners, &mut state).unwrap();
+        // A step is for the next start; the running 4% stays.
+        token_key(key(KeyCode::Right), &miners, &mut state).unwrap();
+        let summary = monitor.summary();
+        assert_eq!(summary.donation.unwrap().bps(), 400);
+        assert_eq!(summary.next_donation.unwrap().bps(), 450);
+        assert!(state.status_line.contains("restart to apply"));
+        token_key(key(KeyCode::Left), &miners, &mut state).unwrap();
+        token_key(key(KeyCode::Left), &miners, &mut state).unwrap();
+        assert_eq!(monitor.summary().next_donation, None);
         for _ in 0..8 {
             token_key(key(KeyCode::Left), &miners, &mut state).unwrap();
         }
         assert_eq!(monitor.summary().donation.unwrap().bps(), 400);
+        assert_eq!(monitor.summary().next_donation, None);
         assert!(!monitor.stopped());
         token_key(key(KeyCode::Esc), &miners, &mut state).unwrap();
         assert!(!token_key(key(KeyCode::Char('b')), &miners, &mut state).unwrap());
@@ -1171,16 +1219,20 @@ pub(super) mod tests {
                 .collect::<String>()
         };
         let photon = text(token_details(tokens, &tokens.split[0], 70));
-        for expected in ["photon.invalid", "reconnects 7", "5.00%"] {
+        for expected in ["photon.invalid", "reconnects 7"] {
             assert!(photon.contains(expected), "{expected}: {photon}");
         }
+        // The donation stays in Advanced settings, off the details.
+        assert!(
+            !photon.contains("Donation") && !photon.contains("5.00%"),
+            "{photon}"
+        );
         assert!(!photon.contains("Fee pot") && !photon.contains("Pot key"));
         assert!(!photon.contains("electric.invalid"));
         let electric = text(token_details(tokens, &tokens.split[1], 70));
         for expected in [
             "electric.invalid",
             "reconnects 2",
-            "4.00%",
             "Fee pot",
             "only-electric.pot-key",
             "~2234 sats",
@@ -1456,6 +1508,7 @@ pub(super) mod tests {
                 (name == "04-advanced").then(super::super::tests::test_snapshot);
             state.chart_options = (name == "03-chart-options").then_some(0);
             state.advanced_mode = name == "04-advanced";
+            state.donation_shown = state.advanced_mode;
             state.tokens.as_mut().unwrap().show_pot = name == "05-pot-funding";
             for (width, height) in [(80, 24), (140, 48)] {
                 let mut terminal =
@@ -1479,7 +1532,8 @@ pub(super) mod tests {
                 }
                 if name == "04-advanced" && width == 140 {
                     assert_eq!(text.matches("Advanced settings").count(), 1);
-                    assert!(text.contains("for this session"));
+                    assert!(text.contains("restart to apply"));
+                    assert!(text.contains("Shares     S"));
                     assert!(text.contains("ELECTRIC donation 4.00%"));
                     assert!(!text.contains("saved to your profile when you stop"));
                 }

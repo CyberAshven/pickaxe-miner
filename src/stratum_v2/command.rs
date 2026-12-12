@@ -430,7 +430,7 @@ fn serve(
         fitted.tag.into_bytes()
     };
     let donation = Arc::new(RwLock::new(
-        donation.unwrap_or(config.bch_donation).for_this_build(),
+        donation.unwrap_or(config.bch_donation).at_least_minimum(),
     ));
     // A public pool that accepts miners' own templates; with
     // Full-Template, its first node checks the declared ones
@@ -910,9 +910,14 @@ fn serve(
         }
         let mut device_offset = 0usize;
         let mut setting_error = None;
+        // A donation chosen on Advanced settings: saved, and mined from the
+        // next start (see `step_donation`).
+        let mut next_donation: Option<BchDonation> = None;
         // What U last said about Pickaxe's own update, until the next key.
         let mut update_said: Option<String> = None;
         let mut advanced = false;
+        // Advanced settings show the donation once D opens it.
+        let mut donation_shown = false;
         // The workers table opens first; Tab switches to the overview.
         let mut overview = false;
         let status_file = status_path(config_path);
@@ -1000,7 +1005,6 @@ fn serve(
                 declaring,
                 node_client: node_client.as_deref(),
                 snapshot: &snapshot,
-                donation: donation_value,
                 pool_suffix: &pool_suffix,
                 sv2: bound,
                 sv1: sv1_bound,
@@ -1032,9 +1036,8 @@ fn serve(
                         } else if advanced {
                             render_advanced(
                                 frame,
-                                donation_value,
+                                donation_shown.then_some((donation_value, next_donation)),
                                 setting_error,
-                                pool_address.is_some(),
                                 &started,
                             )
                         } else if overview {
@@ -1158,7 +1161,13 @@ fn serve(
                                         ));
                                     }
                                 }
-                                KeyCode::Char('a') | KeyCode::Char('A') => advanced = !advanced,
+                                KeyCode::Char('a') | KeyCode::Char('A') => {
+                                    advanced = !advanced;
+                                    donation_shown = false;
+                                }
+                                KeyCode::Char('d') | KeyCode::Char('D') if advanced => {
+                                    donation_shown = !donation_shown;
+                                }
                                 KeyCode::Char('p') | KeyCode::Char('P') if !advanced => {
                                     if let Some(api) = p2pool_screens_api.as_deref() {
                                         p2pool_screens = crate::p2pool::view::Screens::open(
@@ -1176,7 +1185,18 @@ fn serve(
                                 }
                                 KeyCode::Esc => advanced = false,
                                 KeyCode::Tab if !advanced => overview = !overview,
-                                // The donation changes only in Advanced settings.
+                                // The donation changes only in Advanced
+                                // settings, once D has opened it; a step
+                                // key there first opens it.
+                                KeyCode::Char('+')
+                                | KeyCode::Char('=')
+                                | KeyCode::Char('-')
+                                | KeyCode::Left
+                                | KeyCode::Right
+                                    if advanced && !donation_shown =>
+                                {
+                                    donation_shown = true;
+                                }
                                 KeyCode::Char('+')
                                 | KeyCode::Char('=')
                                 | KeyCode::Char('-')
@@ -1185,7 +1205,8 @@ fn serve(
                                     if advanced =>
                                 {
                                     step_donation(
-                                        &donation,
+                                        donation_value,
+                                        &mut next_donation,
                                         matches!(
                                             key.code,
                                             KeyCode::Char('+')
@@ -1195,7 +1216,7 @@ fn serve(
                                         config_path,
                                         profile,
                                         &mut setting_error,
-                                    )?;
+                                    );
                                 }
                                 KeyCode::Char('q') => stop.store(true, Ordering::Relaxed),
                                 KeyCode::Char('c')
@@ -1250,11 +1271,11 @@ fn serve(
                     ),
                     header: texts.header(&devices, &devices_at),
                     overview: texts.overview(),
-                    advanced: advanced_text(donation_value, pool_address.is_some()),
                     started: started.clone(),
                     devices_hint: devices_at.clone(),
                     connect: view_connect.clone().unwrap_or_default(),
                     donation: donation_value,
+                    next_donation,
                     setting_error,
                     panel: panel.as_ref().map(|open| PanelFrame {
                         text: open.text(),
@@ -1272,9 +1293,14 @@ fn serve(
                 for control in view.controls() {
                     match control {
                         ServerControl::Stop => stop.store(true, Ordering::Relaxed),
-                        ServerControl::Donation { up } => {
-                            step_donation(&donation, up, config_path, profile, &mut setting_error)?
-                        }
+                        ServerControl::Donation { up } => step_donation(
+                            donation_value,
+                            &mut next_donation,
+                            up,
+                            config_path,
+                            profile,
+                            &mut setting_error,
+                        ),
                         ServerControl::ReadAddresses => {
                             view_connect = Some(ConnectInfo::from(&connect_page(
                                 crate::reach::Interfaces::detect(),
@@ -1674,31 +1700,33 @@ fn save_donation(path: &Path, profile: Option<&str>, value: BchDonation) -> Resu
 }
 
 /// The Advanced page's donation change, from its keys or a view: one 0.5%
-/// step, saved before new jobs use it. A save that fails keeps the old
-/// setting and says so in `setting_error`.
+/// step from the donation chosen for the next start (else the running one),
+/// saved at once. A save that fails keeps the old choice and says so in
+/// `setting_error`.
+// What: the running server keeps the donation it started with; a change is
+// saved and mines from the next start.
+// Why: the owner's rule (2026-12-12): a donation change takes a restart.
+// Look here if: a donation change reaches the running server's jobs, or is
+// lost at the next start.
 fn step_donation(
-    donation: &RwLock<BchDonation>,
+    running: BchDonation,
+    next: &mut Option<BchDonation>,
     up: bool,
     config_path: &Path,
     profile: Option<&str>,
     setting_error: &mut Option<&'static str>,
-) -> Result<(), String> {
-    let current = *donation
-        .read()
-        .map_err(|_| "donation setting unavailable")?;
-    let next = current.adjusted(up).for_this_build();
-    if next != current {
-        match save_donation(config_path, profile, next) {
+) {
+    let current = next.unwrap_or(running);
+    let stepped = current.adjusted(up).at_least_minimum();
+    if stepped != current {
+        match save_donation(config_path, profile, stepped) {
             Ok(()) => {
-                *donation
-                    .write()
-                    .map_err(|_| "donation setting unavailable")? = next;
+                *next = (stepped != running).then_some(stepped);
                 *setting_error = None;
             }
             Err(()) => *setting_error = Some("Could not save donation; previous setting retained"),
         }
     }
-    Ok(())
 }
 
 /// How often a view gets a frame and its requests are applied.
@@ -1779,10 +1807,8 @@ fn grouped(difficulty: u64) -> String {
 /// restart; the operator could not see them on a running server.
 /// Look here if: the Advanced page shows a wrong start value or an address.
 fn started_text(started: &Started) -> String {
-    let mut text = String::from(
-        "Set when the server started (change them in the setup's Advanced section or on the \
-         command line; they apply after a restart):\n",
-    );
+    let mut text =
+        String::from("Set at start (change in setup or on the command line · restart to apply):\n");
     let listen = |name: &str, address: Option<std::net::SocketAddr>| {
         address.map(|address| format!("{name} {address}"))
     };
@@ -1892,42 +1918,21 @@ fn donation_summary(donation: BchDonation) -> String {
     format!("{donation} ({work} of work · {reward} of block rewards and token wins)")
 }
 
-/// What the Advanced page says the donation pays, and how it changes.
-fn advanced_text(donation: BchDonation, pool: bool) -> String {
-    let (work, reward) = donation.shares();
-    // At a pool the whole donation is mining work (
-    // accepted shares weighted by difficulty).
-    let split = if pool {
-        format!(
-            "{donation} of each device's mining work mines at the pool under the Pickaxe \
-             donation address; the pool builds the blocks, so none of it is a block reward."
-        )
-    } else {
-        format!(
-            "{work} of mining work and {reward} of each block reward and merge-mined token win \
-             go to the Pickaxe donation address. A token whose covenant takes no split gives \
-             the whole {donation} as mining work instead."
-        )
-    };
-    let range = "Any setting from 0% to 100% works, in 0.5% steps.";
-    format!(
-        "{split}\nThe default is {}; {range} Changes apply to new jobs and are saved.",
-        BchDonation::default()
-    )
-}
-
 /// Advanced settings: the donation, in 0.5% steps.
+/// The donation and its validated-work line are `None` until D opens them.
 fn render_advanced(
     frame: &mut Frame<'_>,
-    donation: BchDonation,
+    donation: Option<(BchDonation, Option<BchDonation>)>,
     error: Option<&str>,
-    pool: bool,
     started: &str,
 ) {
-    let mut text = format!(
-        "Donation  {donation}\n\n{}\n\n{started}\n←/→ or +/-  Change donation · a or Esc  Back",
-        advanced_text(donation, pool)
-    );
+    let mut text = match donation {
+        Some((donation, next)) => format!(
+            "{started}\n▾ Donation  {}\n\n←/→ or +/-  Change donation · d  Close · a or Esc  Back",
+            crate::donation::donation_label(donation, next),
+        ),
+        None => format!("{started}\n▸ Donation  d\n\na or Esc  Back"),
+    };
     if let Some(error) = error {
         text.push_str(&format!("\n\n{error}"));
     }
@@ -2098,7 +2103,6 @@ struct PageText<'a> {
     declaring: bool,
     node_client: Option<&'a str>,
     snapshot: &'a ServerStats,
-    donation: BchDonation,
     pool_suffix: &'a str,
     sv2: Option<std::net::SocketAddr>,
     sv1: Option<std::net::SocketAddr>,
@@ -2123,7 +2127,7 @@ impl PageText<'_> {
         // first (the suffix is empty when joining someone's pool).
         if let Some(pool) = self.joined() {
             format!(
-                "{}{} · Pool {pool} (SV2, encrypted)\nDevices {} · Sessions {} · Shares {} accepted / {} rejected ({} at SV1 adapter)\n{}\nThe pool builds the blocks; the donation is that share of mining work under the donation address at the pool.\nConnection errors: SV1 {}\nSV1 {}",
+                "{}{} · Pool {pool} (SV2, encrypted)\nDevices {} · Sessions {} · Shares {} accepted / {} rejected ({} at SV1 adapter)\nConnection errors: SV1 {}\nSV1 {}",
                 self.network,
                 self.pool_suffix,
                 snapshot.connections,
@@ -2131,16 +2135,15 @@ impl PageText<'_> {
                 snapshot.shares_accepted,
                 snapshot.shares_rejected,
                 snapshot.sv1_local_rejected,
-                work_line(snapshot, true),
                 snapshot.sv1_connection_errors,
                 sv1_bound.map(|address| address.to_string()).unwrap_or_else(|| "Off".into()),
             )
         } else {
             format!(
-            "{} · Node {}{} · Height {} · Donation {}{}\nDevices {} · Sessions {} · Shares {} accepted / {} rejected ({} at SV1 adapter)\n{}\nBlocks {} accepted / {} pending / {} rejected · Retries {} · Last {}\nConnection errors: SV2 {} / SV1 {}\nTemplate errors {} · Last {}{}\nSV2 {} · SV1 {}\n{}\n{}{}{}{}",
+            "{} · Node {}{} · Height {}{}\nDevices {} · Sessions {} · Shares {} accepted / {} rejected ({} at SV1 adapter)\nBlocks {} accepted / {} pending / {} rejected · Retries {} · Last {}\nConnection errors: SV2 {} / SV1 {}\nTemplate errors {} · Last {}{}\nSV2 {} · SV1 {}\n{}\n{}{}{}{}",
             self.network, if snapshot.template_ready { "Ready" } else { "Waiting" }, node_label(self.node_client, snapshot),
-            snapshot.height.map(|height| height.to_string()).unwrap_or_else(|| "Waiting".into()), donation_summary(self.donation), self.pool_suffix, snapshot.connections, snapshot.sessions_started,
-            snapshot.shares_accepted, snapshot.shares_rejected, snapshot.sv1_local_rejected, work_line(snapshot, false), snapshot.blocks_accepted, snapshot.blocks_pending,
+            snapshot.height.map(|height| height.to_string()).unwrap_or_else(|| "Waiting".into()), self.pool_suffix, snapshot.connections, snapshot.sessions_started,
+            snapshot.shares_accepted, snapshot.shares_rejected, snapshot.sv1_local_rejected, snapshot.blocks_accepted, snapshot.blocks_pending,
             snapshot.blocks_rejected, snapshot.block_retries, snapshot.last_block_result.unwrap_or("Waiting"),
             snapshot.connection_errors, snapshot.sv1_connection_errors,
             snapshot.template_failures, snapshot.last_template_error.unwrap_or("None"), notices_suffix(snapshot),
@@ -2176,12 +2179,11 @@ impl PageText<'_> {
             )
         } else {
             format!(
-                "{} · Node {}{} · Height {} · Donation {}{}\n{online} of {} workers online · {} · Shares {} accepted / {} rejected · Blocks {} accepted / {} pending\n{devices_hint}",
+                "{} · Node {}{} · Height {}{}\n{online} of {} workers online · {} · Shares {} accepted / {} rejected · Blocks {} accepted / {} pending\n{devices_hint}",
                 self.network,
                 if snapshot.template_ready { "Ready" } else { "Waiting" },
                 node_label(self.node_client, snapshot),
                 snapshot.height.map(|height| height.to_string()).unwrap_or_else(|| "Waiting".into()),
-                donation_summary(self.donation),
                 self.pool_suffix,
                 devices.len(),
                 crate::telemetry::format_hash_rate(total_rate),
@@ -3307,23 +3309,6 @@ struct WatchJdServer {
 }
 
 impl WatchStatus {
-    /// The donation's (and any fee's) measured share of the
-    /// validated work, beside the setting it should match over a session.
-    fn measured(work: Option<&WatchWork>) -> String {
-        let Some(work) = work else {
-            return String::new();
-        };
-        match (work.donation_fraction, work.fee_fraction) {
-            (None, _) => " · no validated work yet".into(),
-            (Some(donation), Some(fee)) if fee > 0.0 => format!(
-                " · {:.2}% of work so far, fee {:.2}%",
-                donation * 100.0,
-                fee * 100.0
-            ),
-            (Some(donation), _) => format!(" · {:.2}% of work so far", donation * 100.0),
-        }
-    }
-
     /// Job Declaration's lines, when it is on.
     fn job_declaration(&self) -> String {
         let mut text = String::new();
@@ -3363,20 +3348,16 @@ impl WatchStatus {
         };
         if let Some(pool) = &self.upstream {
             return format!(
-                "{} · Pool {pool} (SV2, encrypted) · {freshness}\n{online} of {} workers online · {} · Shares {} accepted / {} rejected{}",
+                "{} · Pool {pool} (SV2, encrypted) · {freshness}\n{online} of {} workers online · {} · Shares {} accepted / {} rejected",
                 self.network,
                 self.device_details.len(),
                 crate::telemetry::format_hash_rate(rate),
                 self.shares_accepted,
                 self.shares_rejected,
-                Some(Self::measured(self.pool_work.as_ref()))
-                    .filter(|measured| !measured.is_empty())
-                    .map(|measured| format!(" · Donation {}{measured}", self.donation))
-                    .unwrap_or_default(),
             ) + &self.job_declaration();
         }
         format!(
-            "{} · Node {}{} · Height {} · Donation {}{} · {freshness}\n{online} of {} workers online · {} · Shares {} accepted / {} rejected · Blocks {} accepted / {} pending",
+            "{} · Node {}{} · Height {} · {freshness}\n{online} of {} workers online · {} · Shares {} accepted / {} rejected · Blocks {} accepted / {} pending",
             self.network,
             if self.ready { "Ready" } else { "Waiting" },
             node_suffix(self.node.as_deref())
@@ -3388,8 +3369,6 @@ impl WatchStatus {
             self.height
                 .map(|height| height.to_string())
                 .unwrap_or_else(|| "Waiting".into()),
-            self.donation_summary.as_deref().unwrap_or(&self.donation),
-            Self::measured(self.work.as_ref()),
             self.device_details.len(),
             crate::telemetry::format_hash_rate(rate),
             self.shares_accepted,
@@ -3674,26 +3653,6 @@ fn work_json(work: &super::server::WorkSplit) -> serde_json::Value {
         "donation_fraction": work.shares().map(|(donation, _)| donation),
         "fee_fraction": work.shares().map(|(_, fee)| fee),
     })
-}
-
-/// The donation's and fee's shares of the validated work so far
-/// (see `WorkSplit`), to compare with the Donation setting over a session:
-/// this server's own jobs, or with `pool` the work remote pools acknowledged.
-fn work_line(stats: &ServerStats, pool: bool) -> String {
-    let work = if pool {
-        Some(&stats.pool_work)
-    } else {
-        local_work(stats)
-    };
-    match work.map(super::server::WorkSplit::shares) {
-        None => "Validated work: not measured in this mode".into(),
-        Some(None) => "Validated work: none yet".into(),
-        Some(Some((donation, fee))) => format!(
-            "Validated work: donation {:.2}% · fee {:.2}%",
-            donation * 100.0,
-            fee * 100.0
-        ),
-    }
 }
 
 /// TSAFA's claim counts for the status file (never an
@@ -4360,12 +4319,11 @@ mod tests {
     // overview says no node is needed.
     // Look here if: the token's dashboard or status lines change.
     // What: validated work is split by the job's payout, and the status JSON
-    // and the overview report the donation's and fee's fractions of it.
-    // Look here if: `WorkSplit`, the `work` JSON or the work line change.
+    // reports the donation's and fee's fractions of it.
+    // Look here if: `WorkSplit` or the `work` JSON change.
     #[test]
     fn status_reports_the_donation_and_fee_shares_of_validated_work() {
         let mut stats = ServerStats::default();
-        assert_eq!(work_line(&stats, false), "Validated work: none yet");
         let status = status_json("chipnet", None, None, &stats, BchDonation::default(), &[]);
         assert!(status["work"]["donation_fraction"].is_null());
         // 196 personal hashes, 2 donation and 2 fee (a donation flag wins
@@ -4392,11 +4350,6 @@ mod tests {
         assert_eq!(status["work"]["fee_fraction"], 0.01);
         // Work at remote pools is apart from this server's own jobs.
         assert!(status["pool_work"]["donation_fraction"].is_null());
-        assert_eq!(work_line(&stats, true), "Validated work: none yet");
-        assert_eq!(
-            work_line(&stats, false),
-            "Validated work: donation 1.00% · fee 1.00%"
-        );
         let mut more = super::super::server::WorkSplit::default();
         more.add(&one, true, false);
         stats.work.merge(more);
@@ -4406,10 +4359,6 @@ mod tests {
         stats.jd_client = Some(Default::default());
         let status = status_json("chipnet", None, None, &stats, BchDonation::default(), &[]);
         assert!(status["work"].is_null());
-        assert_eq!(
-            work_line(&stats, false),
-            "Validated work: not measured in this mode"
-        );
     }
 
     #[test]
@@ -4668,6 +4617,39 @@ mod tests {
         fs::write(&path, b"broken config").unwrap();
         assert!(save_donation(&path, None, BchDonation::default()).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"broken config");
+    }
+
+    #[test]
+    fn a_donation_step_is_saved_for_the_next_start_only() {
+        let dir = super::super::journal::TestDirectory::new();
+        let path = dir.0.join("settings.json");
+        config::SavedConfig::default().save(&path).unwrap();
+        let running = BchDonation::default();
+        let saved = || config::SavedConfig::load(&path).unwrap().bch_donation_bps;
+        let mut next = None;
+        let mut error = None;
+        // At the 1% minimum, a step down changes and saves nothing.
+        step_donation(running, &mut next, false, &path, None, &mut error);
+        assert_eq!((next, saved(), error), (None, None, None));
+        // Up one step: saved, and pending beside the running 1%.
+        step_donation(running, &mut next, true, &path, None, &mut error);
+        let one_and_a_half = "1.5".parse().unwrap();
+        assert_eq!(
+            (next, saved()),
+            (Some(one_and_a_half), Some(one_and_a_half))
+        );
+        // Steps go on from the pending choice.
+        step_donation(running, &mut next, true, &path, None, &mut error);
+        assert_eq!(next, Some("2".parse().unwrap()));
+        // Back to the running donation: nothing pending, and it is saved.
+        step_donation(running, &mut next, false, &path, None, &mut error);
+        step_donation(running, &mut next, false, &path, None, &mut error);
+        assert_eq!((next, saved()), (None, Some(running)));
+        // A save that fails keeps the choice and says so.
+        fs::write(&path, b"broken config").unwrap();
+        step_donation(running, &mut next, true, &path, None, &mut error);
+        assert_eq!(next, None);
+        assert!(error.is_some());
     }
 
     #[test]
@@ -5246,7 +5228,6 @@ mod tests {
             "chipnet",
             "Node Ready (Bitcoin Cash Node 29.1.0)",
             "Height 326930",
-            "0.34% of work",
             "Live",
             "1 of 1 workers",
             "Best share 5.00K by rig1 #1",
@@ -5256,8 +5237,9 @@ mod tests {
         }
         assert!(saved.header(updated + 60).contains("Server not updating"));
         assert!(!header.contains("Job Declaration"), "{header}");
-        // The measured donation share, beside the setting.
-        assert!(header.contains("· no validated work yet ·"), "{header}");
+        // The donation and its measured share stay in Advanced settings.
+        assert!(!header.contains("onation"), "{header}");
+        assert!(!header.contains("of work"), "{header}");
         stats.work = super::super::server::WorkSplit {
             personal: 199.0,
             donation: 1.0,
@@ -5273,10 +5255,7 @@ mod tests {
         ))
         .unwrap();
         let header = measured.header(measured.updated);
-        assert!(
-            header.contains("token wins) · 0.50% of work so far · Live"),
-            "{header}"
-        );
+        assert!(!header.contains("of work so far"), "{header}");
         // In pool mode the measured share is the work the pool acknowledged,
         // beside the whole setting, which is all work there.
         stats.pool_work = super::super::server::WorkSplit {
@@ -5294,10 +5273,7 @@ mod tests {
         ))
         .unwrap();
         let header = pool.header(pool.updated);
-        assert!(
-            header.contains("rejected · Donation 1.00% · 1.50% of work so far"),
-            "{header}"
-        );
+        assert!(!header.contains("onation"), "{header}");
         // Job Declaration's lines, as the client and as a pool.
         stats.jd_client = Some(super::super::jd::client::JdClientSummary {
             state: "active",
@@ -5379,14 +5355,13 @@ mod tests {
             donation_summary(two),
             "2.00% (0.67% of work · 1.34% of block rewards and token wins)"
         );
-        let mut terminal = Terminal::new(TestBackend::new(100, 22)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 34)).unwrap();
         terminal
             .draw(|f| {
                 render_advanced(
                     f,
-                    BchDonation::default(),
+                    Some((BchDonation::default(), Some("1.5".parse().unwrap()))),
                     Some("Could not save donation"),
-                    false,
                     &started_text(&Started {
                         sv2: Some("0.0.0.0:3336".parse().unwrap()),
                         sv1: Some("0.0.0.0:3338".parse().unwrap()),
@@ -5419,13 +5394,14 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(text.contains("Advanced settings"));
-        assert!(text.contains("Donation  1.00%"));
-        assert!(text.contains("0.34% of mining work and 0.67% of each block reward"));
-        assert!(text.contains("from 0% to 100%"));
+        assert!(text.contains("Donation  1.50% · restart to apply"));
+        // No explanation of the donation, only the setting.
+        assert!(!text.contains("of mining work and"), "{text}");
+        assert!(!text.contains("Validated work"), "{text}");
         assert!(text.contains("Could not save donation"));
         // The start values, read-only, never an address.
         for expected in [
-            "apply after a restart",
+            "restart to apply",
             "SV1 0.0.0.0:3338",
             "Templates 0.0.0.0:48442",
             "65,536",
@@ -5436,6 +5412,22 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected}: {text}");
         }
+        // Unopened, the page names the donation but not its rate.
+        let mut closed = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        closed
+            .draw(|f| render_advanced(f, None, None, "Set at start"))
+            .unwrap();
+        let text: String = closed
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("▸ Donation  d"), "{text}");
+        assert!(!text.contains("Show"), "{text}");
+        assert!(!text.contains('%'), "{text}");
+        assert!(!text.contains("Validated work"), "{text}");
         let joined = started_text(&Started {
             sv2: None,
             sv1: Some("0.0.0.0:3333".parse().unwrap()),
@@ -5863,13 +5855,12 @@ mod tests {
             .url
             .starts_with("stratum+tcp://127.0.0.1:"));
         assert!(first.connect.notes.contains("Password: anything"));
-        // One step up from the 1% default, saved before the next frame showed it.
+        // One step up from the 1% default, saved before the next frame
+        // showed it; the running server keeps 1% until a restart.
         let stepped: BchDonation = "1.5".parse().unwrap();
-        assert_eq!(frames[1].donation, stepped);
+        assert_eq!(frames[1].donation, BchDonation::default());
+        assert_eq!(frames[1].next_donation, Some(stepped));
         assert!(frames[1].setting_error.is_none());
-        assert!(frames[1]
-            .advanced
-            .starts_with("1.50% of each device's mining work"));
         assert_eq!(
             config::SavedConfig::load(&path).unwrap().bch_donation_bps,
             Some(stepped)
@@ -5934,7 +5925,6 @@ mod tests {
                 declaring: false,
                 node_client: None,
                 snapshot: &stats,
-                donation: BchDonation::default(),
                 pool_suffix: &suffix,
                 sv2: None,
                 sv1: None,
@@ -5956,7 +5946,6 @@ mod tests {
             declaring: false,
             node_client: None,
             snapshot: &stats,
-            donation: BchDonation::default(),
             pool_suffix: "",
             sv2: None,
             sv1: None,
@@ -5966,6 +5955,9 @@ mod tests {
         assert!(texts
             .header(&[], "")
             .starts_with("chipnet · Pool pool.example:3336 (SV2, encrypted)"));
+        // The donation stays in Advanced settings, off both pages.
+        assert!(!texts.header(&[], "").contains("Donation"));
+        assert!(!texts.overview().contains("onation"));
     }
 
     // A view's Connection info is the terminal page's, apart from its keys.
