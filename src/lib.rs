@@ -110,6 +110,7 @@ pub mod update;
 #[cfg(feature = "portable-wgpu")]
 pub mod wgpu_photon;
 
+pub mod attribution;
 #[cfg(all(target_arch = "wasm32", feature = "portable-wgpu"))]
 pub mod browser;
 pub mod fee;

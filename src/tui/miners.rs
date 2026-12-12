@@ -946,6 +946,9 @@ fn render_miners(frame: &mut Frame<'_>, state: &TuiState) {
                 Line::from("F fee pot / QR · P pause · +/- intensity · Q quit"),
                 Line::from("/split · /electric · /pot · /chart options · /status"),
                 Line::from("Esc closes a panel. Only Q or Ctrl+C stops mining."),
+                Line::from(""),
+                Line::from(crate::attribution::LINE),
+                Line::from(crate::attribution::LICENSE),
             ],
         );
     }

@@ -9744,6 +9744,15 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /chart add <names> | /chart remove <names> | /chart <names>"),
         Line::from("      names: hash temp power fan util clock"),
         Line::from("  /benchmark | /help | /quit"),
+        Line::from(""),
+        Line::from(Span::styled(
+            crate::attribution::LINE,
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(Span::styled(
+            crate::attribution::LICENSE,
+            Style::default().fg(Color::DarkGray),
+        )),
     ])
     .block(Block::default().title(" Help ").borders(Borders::ALL))
     .wrap(Wrap { trim: false });
