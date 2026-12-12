@@ -1257,6 +1257,10 @@ fn run_headless_mining(
             address: final_snapshot.payout_address,
         }));
     }
+    print_host_fee(
+        supervisor.snapshot().host_fee.map(|host| host.to_string()),
+        json,
+    );
     let intensity_rx = spawn_intensity_commands();
     let stop = Arc::new(AtomicBool::new(false));
     pickaxe_miner::session_control::install_stop(&stop)?;
@@ -1298,6 +1302,23 @@ fn run_headless_mining(
     print_runtime_snapshot(&final_snapshot, json);
     let _ = std::io::stdout().flush();
     Ok(None)
+}
+
+/// The launcher's host fee, once at the start of a run without the terminal
+/// dashboard; nothing when no launcher set one.
+fn print_host_fee(value: Option<String>, json: bool) {
+    let Some(value) = value else {
+        return;
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"event": "host_fee", "host_fee": value})
+        );
+    } else {
+        println!("Host fee  {value}");
+    }
+    let _ = io::stdout().flush();
 }
 
 /// Saves what a mining session changed back to its profile when it stops.
@@ -1530,6 +1551,18 @@ fn run_application(open_profiles: bool) {
             exit_after_error(2);
         }
     };
+    // The launcher's host fee (`donation::host`): each flag over its
+    // environment variable, set once for this process and never saved.
+    match pickaxe_miner::donation::host::HostRequest::from_env(
+        args.host_address.as_deref(),
+        args.host_fee.as_deref(),
+    ) {
+        Ok(request) => pickaxe_miner::donation::host::install(request),
+        Err(error) => {
+            eprintln!("error: {error}");
+            exit_after_error(2);
+        }
+    }
     let saved_config = match config::SavedConfig::load_optional(&config_path) {
         Ok(config) => config,
         Err(error) => {
@@ -1637,6 +1670,18 @@ fn run_application(open_profiles: bool) {
         }
         // ELECTRIC shares GPU selection and the session lock.
         cli::Commands::Electric { command } => {
+            // ELECTRIC never pays a host fee (its pot pays the miner and
+            // the donation only).
+            if args.no_tui || args.json {
+                print_host_fee(
+                    pickaxe_miner::donation::host::gpu_session_value(
+                        None,
+                        true,
+                        pickaxe_miner::donation::host::launcher().is_some(),
+                    ),
+                    args.json,
+                );
+            }
             if let Err(error) = electric::miner::run(
                 &cfg,
                 &command,
@@ -1661,6 +1706,23 @@ fn run_application(open_profiles: bool) {
             if signed_electric_pot {
                 cfg.choose_electric_pot(Some(config::ElectricPotMode::Signed));
             }
+            let headless = args.no_tui || !io::stdout().is_terminal();
+            if headless {
+                // PHOTON's host fee; ELECTRIC never pays one.
+                use pickaxe_miner::donation::host;
+                let named = |token: &str| {
+                    shares
+                        .iter()
+                        .any(|share| share.to_ascii_lowercase().starts_with(token))
+                };
+                let photon = named("photon")
+                    .then(|| host::for_session(cfg.network).ok().flatten())
+                    .and_then(host::HostShown::current);
+                print_host_fee(
+                    host::gpu_session_value(photon, named("electric"), host::launcher().is_some()),
+                    args.json,
+                );
+            }
             let result = hash_split::Shares::parse(&shares, cfg.network).and_then(|shares| {
                 let gpus = backend::resolve_mining_devices(backend_kind, &effective_device)?;
                 hash_split::run_with_pot_mode(
@@ -1668,7 +1730,7 @@ fn run_application(open_profiles: bool) {
                     &gpus,
                     &shares,
                     &config_path,
-                    args.no_tui || !io::stdout().is_terminal(),
+                    headless,
                     restricted_electric_pot,
                     owner_electric_pot,
                 )
@@ -2308,6 +2370,16 @@ mod tests {
         let mut runtime = RuntimeConfig::default();
         runtime.set_payout(config::DONATION_ADDRESS.into()).unwrap();
         runtime.set_intensity(70).unwrap();
+        // A launcher's host fee on the session is never saved.
+        let host = "bitcoincash:qze95tc2dqrnltvxfa5yhunwx5952f34fvw4g6365k";
+        runtime.host_fee = Some(
+            pickaxe_miner::donation::host::HostRequest {
+                address: host.into(),
+                bps: 250,
+            }
+            .for_network(runtime.network)
+            .unwrap(),
+        );
         let mut profiles = config::MiningProfiles::default();
         profiles
             .upsert(
@@ -2342,6 +2414,9 @@ mod tests {
             .unwrap();
         assert_eq!(next.token_donation().bps(), 550);
         assert_eq!(next.fee_policy().scheme.work(), [350, 200]);
+        assert_eq!(next.host_fee, None);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(host.split_once(':').unwrap().1), "{text}");
         // Back at the minimum, nothing is saved.
         session.token_donation = None;
         persist_session_profile(&path, "Rig A", &session).unwrap();
@@ -2532,6 +2607,7 @@ mod tests {
     fn headless_status_distinguishes_state_checks_from_job_changes() {
         let snapshot = runtime::RuntimeSnapshot {
             state: runtime::SupervisorState::Mining,
+            host_fee: None,
             gpu_backend: "cuda".into(),
             gpu_device: 0,
             gpus: vec![
@@ -2575,7 +2651,7 @@ mod tests {
             last_error: None,
             search: search::SearchStats {
                 candidates: 65_536,
-                work_candidates: [65_536, 0, 0],
+                work_candidates: [65_536, 0, 0, 0],
                 batches: 1,
                 intensity: 30,
                 state: search::MiningState::Mining,

@@ -171,7 +171,9 @@ row per device with its label, status, rate over 5 minutes and over
 share, current share difficulty, protocol and latest issue. Tab switches to the
 overview, the arrow keys, PgUp/PgDn, Home and End move the highlighted row
 (PR #42; the overview scrolls), Enter opens its Device panel, and `a` opens
-Advanced settings. While the server runs your own P2Pool or mines at a P2Pool
+Advanced settings: the values the server started with (listeners, start
+difficulty, pools, a pool fee, a launcher's host fee) and the donation.
+While the server runs your own P2Pool or mines at a P2Pool
 node, `p` opens P2Pool's own screens (docs/p2pool.md, "P2Pool's screens"). An
 address-only worker still gets its own row and unique work. Both rates come
 from validated shares after a 30-second warm-up; they are statistical
@@ -874,6 +876,13 @@ setting: two thirds as a split in each token claim, and one third through the
 same donation work. GPU token policies remain separate.
 Mainnet and Chipnet each donate to their own built-in address
 (`src/donation/bch.rs`), checked by the same payout validation as the miner's.
+A launcher's host fee (`--host-fee` and `--host-address`, or
+`PICKAXE_HOST_FEE` and `PICKAXE_HOST_ADDRESS`; see
+[fee-policy.md](fee-policy.md)) applies to BCH solo from your own node's
+templates only: each block gets one more coinbase output, the pool fee's, with
+the host's percent of what the donation leaves. The donation's outputs are
+the same as without it. With a pool, your own P2Pool, Job Declaration or an
+ASIC-exclusive token, Advanced settings list it as `not used in this mode`.
 The BCH policy is attached to each job; changing the setting never changes an
 in-flight job's coinbase. Saved solved blocks retain that policy across restart,
 and pre-donation journal entries replay their original bytes.

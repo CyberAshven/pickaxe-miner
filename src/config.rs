@@ -160,10 +160,12 @@ impl MiningToken {
                 MiningNetwork::Mainnet => Policy {
                     scheme: Scheme::Work([200, 200]),
                     addresses: [DONATION_ADDRESS, SHREC_DONATION_ADDRESS],
+                    host: None,
                 },
                 MiningNetwork::Chipnet => Policy {
                     scheme: Scheme::Work([400, 0]),
                     addresses: [CHIPNET_DONATION_ADDRESS, CHIPNET_DONATION_ADDRESS],
+                    host: None,
                 },
             },
         }
@@ -284,6 +286,9 @@ pub struct RuntimeConfig {
     /// The token donation a miner chose in Advanced settings;
     /// `None` mines at the token's minimum.
     pub token_donation: Option<crate::donation::TokenDonation>,
+    /// A launcher's host fee, for solo GPU token mining only
+    /// (`apply_launcher_host`). Never saved: a launcher sets it at each start.
+    pub host_fee: Option<crate::donation::host::HostFee>,
     /// Mining chain; mainnet is the safe default.
     pub network: MiningNetwork,
     /// Selected token. PHOTON is currently the only supported GPU token.
@@ -322,6 +327,7 @@ impl Default for RuntimeConfig {
             electric_pot_chosen: false,
             bch_donation: Default::default(),
             token_donation: None,
+            host_fee: None,
             network: MiningNetwork::Mainnet,
             token: MiningToken::Photon,
             intensity: 100,
@@ -405,10 +411,29 @@ impl RuntimeConfig {
             .raised_to(self.token.donation_default())
     }
 
-    /// The selected token's policy at the donation in effect.
+    /// The selected token's policy at the donation in effect, with this
+    /// session's host fee.
     pub fn fee_policy(&self) -> crate::donation::Policy {
-        self.token
-            .fee_policy_at(self.network, self.token_donation())
+        crate::donation::Policy {
+            host: self.host_fee,
+            ..self
+                .token
+                .fee_policy_at(self.network, self.token_donation())
+        }
+    }
+
+    // What: a solo GPU token session takes the launcher's host fee on its
+    // network; a coordinator, a rig and a pool never do (they leave
+    // `host_fee` empty).
+    // Why: the owner's rule (2026-12-12): the host fee applies to solo GPU
+    // tokens and BCH solo on the ASIC server only.
+    // Look here if: a solo session ignores the launcher's host fee, or a
+    // coordinator's rigs mine for the host.
+    /// Sets the launcher's host fee for a solo GPU token session. An
+    /// address for another network is refused.
+    pub fn apply_launcher_host(&mut self) -> Result<(), String> {
+        self.host_fee = crate::donation::host::for_session(self.network)?;
+        Ok(())
     }
 
     pub fn set_network(&mut self, network: MiningNetwork) {

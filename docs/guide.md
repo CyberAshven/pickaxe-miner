@@ -224,9 +224,10 @@ keep it private ([ELECTRIC](electric-token.md)).
 Run `pickaxe` (`.\pickaxe.exe` in PowerShell) from the unpacked download, or
 double-click it. It opens the same setup as the window: profiles, hardware,
 network, token, settings and **Start mining**, with the arrow keys, Enter and
-Esc. On the mining dashboard, `G` shows charts, `A` opens Advanced settings,
-`F` opens ELECTRIC's fee pot and `B` goes back to the profiles once pending
-claims are settled. To start PHOTON straight away:
+Esc. On the mining dashboard, `G` shows charts, `A` opens Advanced settings
+(the session's settings, a launcher's host fee when one is set, and the
+donation), `F` opens ELECTRIC's fee pot and `B` goes back to the profiles once
+pending claims are settled. To start PHOTON straight away:
 
 ```sh
 pickaxe mine --address "bitcoincash:YOUR_ADDRESS"

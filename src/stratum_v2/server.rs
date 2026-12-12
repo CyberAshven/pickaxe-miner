@@ -52,6 +52,9 @@ pub struct ServerConfig {
     pub donation: Arc<RwLock<BchDonation>>,
     /// A public pool, where each miner's blocks pay them.
     pub public: Option<super::payout::PublicPool>,
+    /// A launcher's host fee, BCH solo only: a coinbase output of its rate
+    /// of what the donation leaves (`MiningSession::set_host`).
+    pub host: Option<crate::donation::host::HostFee>,
     /// The pool's name, written into every block's coinbase
     /// (empty for none).
     pub pool_tag: Vec<u8>,
@@ -2424,6 +2427,7 @@ fn serve_device(
             config.share_target,
         )?;
         mining.set_public(config.public.clone());
+        mining.set_host(config.host.map(crate::donation::host::HostFee::address));
         mining.set_declarator(config.declarator.clone());
         // A token that fixes its version slot (see
         // `MiningSession::set_fixed_version`).
@@ -2431,7 +2435,14 @@ fn serve_device(
             work.token().params.version == super::merge::safa::VersionRule::Fixed
         }));
         mining.set_lanes(config.uplink.as_ref().map(|_| shared.lanes.clone()));
-        let fee = config.public.as_ref().and_then(|public| public.fee);
+        // A public pool's fee, or in solo a launcher's host fee.
+        let fee = config
+            .public
+            .as_ref()
+            .and_then(|public| public.fee)
+            .or(config
+                .host
+                .map(crate::donation::host::HostFee::coinbase_fee));
         let phase = rand::random();
         #[cfg(test)]
         let phase = config.allocation_phase.unwrap_or(phase);

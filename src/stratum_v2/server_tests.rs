@@ -584,9 +584,39 @@ impl Running {
         templates: Option<bool>,
         job_declaration: Option<super::jd::AcceptJd>,
         uplink: Option<super::jd::client::JdTarget>,
+        sources: Vec<Box<dyn super::provider::TemplateSource>>,
+        preferred: Option<Arc<super::sv1::Preferred>>,
+        header_work: Option<Arc<super::merge::source::HeaderWork>>,
+    ) -> Self {
+        Self::start_hosted(
+            nodes,
+            state_directory,
+            public,
+            tokens,
+            templates,
+            job_declaration,
+            uplink,
+            sources,
+            preferred,
+            header_work,
+            None,
+        )
+    }
+
+    /// `start_preferred`, with a launcher's host fee (BCH solo).
+    #[allow(clippy::too_many_arguments)]
+    fn start_hosted(
+        nodes: Vec<Arc<Mutex<Node>>>,
+        state_directory: Arc<TestDirectory>,
+        public: Option<super::payout::PublicPool>,
+        tokens: Option<Arc<super::merge::hub::TokenHub>>,
+        templates: Option<bool>,
+        job_declaration: Option<super::jd::AcceptJd>,
+        uplink: Option<super::jd::client::JdTarget>,
         mut sources: Vec<Box<dyn super::provider::TemplateSource>>,
         preferred: Option<Arc<super::sv1::Preferred>>,
         header_work: Option<Arc<super::merge::source::HeaderWork>>,
+        host: Option<crate::donation::host::HostFee>,
     ) -> Self {
         let node = nodes[0].clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -624,6 +654,7 @@ impl Running {
                 .as_ref()
                 .map(|_| state_directory.0.join("leaves.jsonl")),
             public,
+            host,
             donation,
             allocation_phase: Some(300_000_000_000),
             network: MiningNetwork::Chipnet,
@@ -1232,6 +1263,92 @@ fn a_public_pool_pays_each_miner_their_own_address_after_the_donation_and_fee() 
     let work = server.stats.lock().unwrap().work;
     assert!(work.personal > 0.0);
     assert_eq!(work.shares(), Some((0.0, 0.0)));
+}
+
+// What: BCH solo with a launcher's host fee: each block pays the miner, the
+// donation exactly as without a host fee, and the host its 2.5% of what the
+// donation leaves, through the pool fee's coinbase output; the outputs
+// conserve the reward and the host's work is never charged as a fee job.
+// Look here if: `MiningSession::set_host`, `ServerConfig::host` or
+// `HostFee::coinbase_fee` changes.
+#[test]
+fn a_solo_block_pays_the_launchers_host_beside_an_unchanged_donation() {
+    use crate::tx::cashaddr_to_p2pkh_locking;
+    let host_address = address(5);
+    let host = crate::donation::host::HostRequest {
+        address: host_address.clone(),
+        bps: 250,
+    }
+    .for_network(MiningNetwork::Chipnet)
+    .unwrap();
+    let node = Arc::new(Mutex::new(Node {
+        height: 325908,
+        tip: "ab".repeat(32),
+        reject: false,
+        submissions: 0,
+        lose_replies: false,
+        submitted: Vec::new(),
+        known: std::collections::HashSet::new(),
+        unavailable: false,
+        // The node's own two-output solo check knows no host output; this
+        // test checks the outputs below.
+        public: true,
+        transactions: Vec::new(),
+        spendable: Vec::new(),
+        validations: 0,
+        parent_time: None,
+    }));
+    let server = Running::start_hosted(
+        vec![node],
+        Arc::new(TestDirectory::new()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        None,
+        Some(host),
+    );
+    let donation = crate::donation::bch::address(MiningNetwork::Chipnet);
+    let mut device = Device::connect(&server, false);
+    let hash = device.solve_and_submit(0);
+    server.wait(|stats| stats.blocks_accepted == 1);
+    let node = server.node.lock().unwrap();
+    assert_eq!(node.tip, hash);
+    let block: Block =
+        consensus::deserialize(&hex::decode(node.submitted.last().unwrap()).unwrap()).unwrap();
+    let outputs: Vec<(u64, Vec<u8>)> = block.txdata[0]
+        .output
+        .iter()
+        .map(|output| (output.value.to_sat(), output.script_pubkey.to_bytes()))
+        .collect();
+    let total: u64 = outputs.iter().map(|(value, _)| value).sum();
+    // The donation output is what it is with no host fee.
+    let plain = crate::donation::bch::BchPayout::default().amounts(total);
+    let given = crate::donation::bch::BchDonation::default().reward_units(total);
+    assert_eq!(plain[1], given);
+    // The host's 2.5% of what the donation leaves, from the miner's part.
+    let taken = (total - given) * 250 / 10_000;
+    assert!(taken > 0);
+    assert_eq!(
+        outputs,
+        vec![
+            (
+                total - given - taken,
+                cashaddr_to_p2pkh_locking(&payout()).unwrap()
+            ),
+            (given, cashaddr_to_p2pkh_locking(donation).unwrap()),
+            (taken, cashaddr_to_p2pkh_locking(&host_address).unwrap()),
+        ]
+    );
+    drop(node);
+    device.sender.close();
+    // A coinbase fee, not work: no job mined for the host.
+    let work = server.stats.lock().unwrap().work;
+    assert!(work.personal > 0.0);
+    assert_eq!(work.fee, 0.0);
 }
 
 /// An external reference process started by one of the tests below.
