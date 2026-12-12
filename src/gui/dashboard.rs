@@ -217,9 +217,27 @@ fn session_values(ui: &mut egui::Ui, board: &Board) {
                 ui.monospace(endpoint);
                 ui.end_row();
             }
+            // The launcher's host fee, read-only.
+            if let Some(host) = host_value(board) {
+                ui.weak("Host fee");
+                ui.label(host);
+                ui.end_row();
+            }
         });
     ui.add_space(4.0);
     ui.weak("Network, tokens, GPUs, rigs: set in setup · restart to apply");
+}
+
+/// The host fee of the Advanced page (`host::gpu_session_value`).
+fn host_value(board: &Board) -> Option<String> {
+    crate::donation::host::gpu_session_value(
+        board
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.host_fee.clone()),
+        board.electric.is_some(),
+        board.host_launched,
+    )
 }
 
 /// Each token's donation with its < > steps, as Left/Right in the

@@ -86,9 +86,17 @@ fn gpu(index: u32, name: &str, backend: BackendKind, integrated: bool, gb: u64) 
     }
 }
 
+/// A launcher's sample host fee, the Pickaxe donation's own address standing
+/// in for one.
+const HOST: &str = crate::donation::bch::MAINNET_ADDRESS;
+
 fn snapshot() -> RuntimeSnapshot {
     RuntimeSnapshot {
         state: SupervisorState::Mining,
+        host_fee: Some(crate::donation::host::HostShown::Used {
+            bps: 250,
+            address: HOST.into(),
+        }),
         gpu_backend: "cuda".into(),
         gpu_device: 0,
         gpus: Vec::new(),
@@ -342,10 +350,12 @@ fn asic_board() -> AsicBoard {
                    9fXpAuthorityKeyExampleOnly2kq\nBest share 2.50M by rig1 #1 · Recent blocks \
                    #298113 rig1 #1 accepted 12m ago"
                 .into(),
-        started: "Set at start (change in setup or on the command line · restart to apply):\nListening  SV2 0.0.0.0:3336 · \
-                  SV1 0.0.0.0:3333 · Templates 0.0.0.0:48442\nStart difficulty  4,096; vardiff \
-                  then moves each device toward 20 shares a minute\n"
-            .into(),
+        started: format!(
+            "Set at start (change in setup or on the command line · restart to apply):\nListening  SV2 0.0.0.0:3336 · \
+             SV1 0.0.0.0:3333 · Templates 0.0.0.0:48442\nStart difficulty  4,096; vardiff \
+             then moves each device toward 20 shares a minute\nHost fee  2.5% · {}\n",
+            crate::donation::bch::CHIPNET_ADDRESS
+        ),
         devices_hint:
             "Point devices at: SV1 stratum+tcp://192.168.1.20:3333 · SV2 192.168.1.20:3336".into(),
         connect: ConnectInfo {
@@ -921,4 +931,47 @@ fn the_dashboard_donation_opens_only_when_clicked() {
         .query_all_by_label_contains("Hash rate")
         .next()
         .is_some());
+}
+
+/// The Advanced page lists the launcher's host fee, read-only, and only when
+/// one was set.
+#[test]
+fn the_advanced_page_lists_the_host_fee() {
+    use egui_kittest::kittest::Queryable;
+    let link = Link::default();
+    let mut solo = board();
+    solo.electric = None;
+    let mut unused = board();
+    unused.runtime = None;
+    unused.host_launched = true;
+    let mut none = board();
+    if let Some(runtime) = none.runtime.as_mut() {
+        runtime.host_fee = None;
+    }
+    for (board, expected) in [
+        (
+            &board(),
+            Some(format!(
+                "2.5% · {HOST} · PHOTON only, not used for ELECTRIC"
+            )),
+        ),
+        (&solo, Some(format!("2.5% · {HOST}"))),
+        (&unused, Some("not used in this mode".to_owned())),
+        (&none, None),
+    ] {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(TALL)
+            .with_context_setup(super::setup_context)
+            .build_ui(|ui| dashboard::show(ui, board, &link));
+        harness.run_steps(2);
+        harness.get_by_label("Advanced settings").click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.query_by_label("Host fee").is_some(),
+            expected.is_some()
+        );
+        if let Some(expected) = expected {
+            assert!(harness.query_by_label(&expected).is_some(), "{expected}");
+        }
+    }
 }

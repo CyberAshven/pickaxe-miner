@@ -150,6 +150,18 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "ADDRESS", requires = "rigs_public")]
     pub rigs_fee_address: Option<String>,
 
+    /// A launcher's host fee address (or PICKAXE_HOST_ADDRESS): the program
+    /// that started Pickaxe earns --host-fee of the mining from the miner's
+    /// share, never from the donation. Solo GPU tokens (PHOTON) and BCH solo
+    /// on the ASIC server only; other modes list it as not used.
+    #[arg(long, global = true, value_name = "ADDRESS")]
+    pub host_address: Option<String>,
+
+    /// The launcher's host fee, a percentage up to 10 (or PICKAXE_HOST_FEE);
+    /// needs --host-address. Never saved.
+    #[arg(long, global = true, value_name = "PERCENT")]
+    pub host_fee: Option<String>,
+
     /// This rig's name on the coordinator's dashboard (default: the
     /// computer's name).
     #[arg(long, global = true, value_name = "NAME", requires = "coordinator")]

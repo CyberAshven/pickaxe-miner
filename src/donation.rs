@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
 pub mod bch;
+pub mod host;
 
 /// What: a token's donation, as a share of the mining work itself in
 /// hundredths of a percent. Each token has a default a miner can raise in
@@ -196,16 +197,65 @@ impl Scheme {
 pub struct Policy {
     pub scheme: Scheme,
     pub addresses: [&'static str; 2],
+    /// A launcher's host fee, out of the miner's share after the donation.
+    /// Only solo GPU token mining sets it (`RuntimeConfig::host_fee`).
+    pub host: Option<host::HostFee>,
 }
 impl Policy {
-    pub fn payouts(self, network: MiningNetwork, miner: &str) -> Result<[String; 3], String> {
-        self.scheme.validate()?;
+    /// The addresses of `[miner, project, collaborator, host]`, in
+    /// `Recipient` order. With no host fee the host's slot is the miner's;
+    /// its schedule never selects it.
+    pub fn payouts(self, network: MiningNetwork, miner: &str) -> Result<[String; 4], String> {
+        self.schedule(1, 0)?;
         let [a, b] = self.addresses;
+        let miner = config::validate_payout_address(network, miner)?;
+        let host = match self.host {
+            Some(host) if host.network() != network => {
+                return Err("the host address is for another network".into())
+            }
+            Some(host) => host.address(),
+            None => miner.clone(),
+        };
         Ok([
-            config::validate_payout_address(network, miner)?,
+            miner,
             config::reprefix_p2pkh_payout(a, network)?,
             config::reprefix_p2pkh_payout(b, network)?,
+            host,
         ])
+    }
+
+    /// The host fee in hundredths of a percent of the work; 0 without one.
+    pub fn host_bps(self) -> u16 {
+        self.host.map_or(0, host::HostFee::bps)
+    }
+
+    /// This policy's work schedule, the host's share included.
+    pub fn schedule(self, unit: u64, random: u64) -> Result<Schedule, String> {
+        Schedule::with_host(self.scheme, unit, random, self.host_bps())
+    }
+
+    // What: the recipients a win may pay, with their addresses: the miner
+    // always, each donation recipient with a work share, and the host when
+    // this policy has one.
+    // Why: every winner is rebuilt independently for one of these before it
+    // is journaled; a recipient with no share of the work never wins.
+    // Look here if: a host's or donation's win is refused as unauthorized.
+    pub fn authorized(
+        self,
+        network: MiningNetwork,
+        miner: &str,
+    ) -> Result<Vec<(Recipient, String)>, String> {
+        let work = self.scheme.work();
+        Ok(Recipient::EVERY
+            .into_iter()
+            .zip(self.payouts(network, miner)?)
+            .filter(|(recipient, _)| match recipient {
+                Recipient::Miner => true,
+                Recipient::Project => work[0] > 0,
+                Recipient::Collaborator => work[1] > 0,
+                Recipient::Host => self.host.is_some(),
+            })
+            .collect())
     }
 }
 
@@ -219,6 +269,8 @@ pub enum Recipient {
 }
 impl Recipient {
     pub const ALL: [Self; 3] = [Self::Miner, Self::Project, Self::Collaborator];
+    /// `ALL` and the host, in `Policy::payouts` order.
+    pub const EVERY: [Self; 4] = [Self::Miner, Self::Project, Self::Collaborator, Self::Host];
 }
 
 /// Counts completed hashes, retaining allocation across pauses, jobs and keys.
@@ -226,7 +278,7 @@ pub struct Schedule {
     unit: u64,
     weights: [u64; 4],
     position: u64,
-    /// Zero unless a hosting site set a fee. Desktop sessions stay at zero.
+    /// Zero unless a hosting site or a launcher set a fee.
     host_bps: u16,
 }
 impl Schedule {
@@ -342,9 +394,12 @@ fn percent_bps(percent: f64, label: &str) -> Result<u16, String> {
     Ok(bps as u16)
 }
 
+/// "2%", "2.5%" or "2.25%".
 fn percent_label(bps: u16) -> String {
     if bps.is_multiple_of(100) {
         format!("{}%", bps / 100)
+    } else if bps.is_multiple_of(10) {
+        format!("{}.{}%", bps / 100, bps % 100 / 10)
     } else {
         format!("{}.{:02}%", bps / 100, bps % 100)
     }
@@ -540,6 +595,85 @@ mod tests {
         assert!(schedule.record(2).is_err());
         schedule.record(0).unwrap();
         assert_eq!(schedule.position, 4799);
+    }
+
+    // What: a launcher's host fee on a token policy: a fourth work share out
+    // of the miner's, paid in full over each cycle, with the donation's
+    // shares exactly as without it; at most 10%, and never all of the
+    // miner's share.
+    #[test]
+    fn a_launchers_host_fee_is_a_work_share_beside_an_unchanged_donation() {
+        use crate::config::{MiningNetwork, MiningToken};
+        let network = MiningNetwork::Mainnet;
+        let host = |bps| host::HostFee::new(network, [0x56; 20], false, bps);
+        // 10.00% is accepted, 10.01% refused, and 0 is no fee.
+        assert!(host(1_000).is_ok());
+        assert_eq!(host(1_001).unwrap_err(), "a host fee must be at most 10%");
+        assert!(host(0).is_err());
+        let plain = MiningToken::Photon.fee_policy(network);
+        let hosted = Policy {
+            host: Some(host(250).unwrap()),
+            ..plain
+        };
+        let cycle = |policy: Policy| {
+            let mut schedule = policy.schedule(7, 12_345).unwrap();
+            let period = schedule.weights.iter().sum::<u64>() * schedule.unit;
+            let mut counts = [0u64; 4];
+            let mut remaining = period;
+            while remaining > 0 {
+                let count = schedule.limit_batch(remaining.min(1_000) as u32);
+                counts[schedule.recipient() as usize] += u64::from(count);
+                schedule.record(count).unwrap();
+                remaining -= u64::from(count);
+            }
+            assert_eq!(schedule.position, 12_345 % period);
+            counts.map(|count| count * 10_000 / period)
+        };
+        // Basis points of the work over one whole cycle.
+        assert_eq!(cycle(plain), [9_600, 200, 200, 0]);
+        assert_eq!(cycle(hosted), [9_350, 200, 200, 250]);
+        assert_eq!(hosted.scheme, plain.scheme);
+        // The payouts and the recipients a win may pay.
+        let miner = crate::tx::p2pkh_hash_to_cashaddr_for_network(&[0x12; 20], network).unwrap();
+        let host_address = host(250).unwrap().address();
+        let payouts = hosted.payouts(network, &miner).unwrap();
+        assert_eq!(payouts[Recipient::Host as usize], host_address);
+        assert_eq!(&payouts[..3], &plain.payouts(network, &miner).unwrap()[..3]);
+        assert_eq!(plain.payouts(network, &miner).unwrap()[3], miner);
+        let recipients = |policy: Policy| {
+            policy
+                .authorized(network, &miner)
+                .unwrap()
+                .into_iter()
+                .map(|(recipient, _)| recipient)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(recipients(plain), Recipient::ALL.to_vec());
+        assert_eq!(recipients(hosted), Recipient::EVERY.to_vec());
+        // A host for another network is refused.
+        assert!(hosted
+            .payouts(
+                MiningNetwork::Chipnet,
+                &miner.replace("bitcoincash", "bchtest")
+            )
+            .is_err());
+        // The host fee equal to the miner's remaining share is refused; one
+        // hundredth of a percent less is accepted.
+        let nearly_all = Policy {
+            scheme: Scheme::Work([9_000, 0]),
+            ..plain
+        };
+        let with = |bps| Policy {
+            host: Some(host(bps).unwrap()),
+            ..nearly_all
+        };
+        assert_eq!(
+            with(1_000).schedule(1, 0).err().unwrap(),
+            "a host fee must leave the miner a share of the work"
+        );
+        assert!(with(1_000).payouts(network, &miner).is_err());
+        assert!(with(999).schedule(1, 0).is_ok());
+        assert!(with(999).payouts(network, &miner).is_ok());
     }
 
     #[test]

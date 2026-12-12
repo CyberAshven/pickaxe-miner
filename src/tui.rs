@@ -5859,6 +5859,7 @@ pub(crate) fn benchmark_draw_interval() -> Duration {
 pub(crate) fn benchmark_render_load(stop: Arc<AtomicBool>) -> Result<u64, String> {
     let mut snapshot = RuntimeSnapshot {
         state: SupervisorState::Mining,
+        host_fee: None,
         gpu_backend: "cuda".into(),
         gpu_device: 0,
         gpus: Vec::new(),
@@ -9607,6 +9608,10 @@ fn render_advanced(
             lines.push(Line::from("This PC: only the rigs mine"));
         }
     }
+    // The launcher's host fee, read-only.
+    if let Some(host) = &snapshot.host_fee {
+        lines.push(Line::from(format!("Host fee   {host}")));
+    }
     lines.push(dim(
         "Network, GPUs, rigs: set in setup or on the command line · restart to apply".into(),
     ));
@@ -9929,6 +9934,7 @@ mod tests {
     pub(super) fn test_snapshot() -> RuntimeSnapshot {
         RuntimeSnapshot {
             state: SupervisorState::Mining,
+            host_fee: None,
             gpu_backend: "cuda".into(),
             gpu_device: 0,
             gpus: Vec::new(),
@@ -14879,6 +14885,45 @@ mod tests {
     }
 
     #[test]
+    fn advanced_settings_list_the_launchers_host_fee_read_only() {
+        let host = "bitcoincash:qze95tc2dqrnltvxfa5yhunwx5952f34fvw4g6365k";
+        let mut snapshot = test_snapshot();
+        let mut state = TuiState::new(&snapshot);
+        state.advanced_mode = true;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+        let mut text = |snapshot: &RuntimeSnapshot| -> String {
+            terminal
+                .draw(|frame| render(frame, snapshot, &state))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+        // No launcher host fee: no line.
+        assert!(!text(&snapshot).contains("Host fee"));
+        snapshot.host_fee = Some(crate::donation::host::HostShown::Used {
+            bps: 250,
+            address: host.into(),
+        });
+        let shown = text(&snapshot);
+        assert!(
+            shown.contains(&format!("Host fee   2.5% · {host}")),
+            "{shown}"
+        );
+        assert!(!shown.contains("Show"), "{shown}");
+        snapshot.host_fee = Some(crate::donation::host::HostShown::NotUsed);
+        let shown = text(&snapshot);
+        assert!(
+            shown.contains("Host fee   not used in this mode"),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn advanced_settings_show_the_donation_and_its_default() {
         let mut snapshot = test_snapshot();
         snapshot.token_donation = crate::donation::TokenDonation::from_bps(550);
@@ -15411,6 +15456,7 @@ mod tests {
     fn event_history_is_bounded() {
         let snapshot = RuntimeSnapshot {
             state: SupervisorState::Mining,
+            host_fee: None,
             gpu_backend: "cuda".into(),
             gpu_device: 2,
             gpus: Vec::new(),
