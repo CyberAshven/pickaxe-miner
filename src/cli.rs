@@ -4,7 +4,13 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "pickaxe", version, about = "Pickaxe Miner - CashToken mining")]
+#[command(
+    name = "pickaxe",
+    version,
+    long_version = crate::attribution::LONG_VERSION,
+    about = "Pickaxe Miner - CashToken mining",
+    after_help = crate::attribution::HELP
+)]
 pub struct Cli {
     #[arg(long, global = true, value_parser = ["mainnet", "chipnet"], conflicts_with = "chipnet")]
     pub network: Option<String>,
