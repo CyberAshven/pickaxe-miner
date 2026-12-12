@@ -7,7 +7,6 @@ use std::path::PathBuf;
 #[command(
     name = "pickaxe",
     version,
-    long_version = crate::attribution::LONG_VERSION,
     about = "Pickaxe Miner - CashToken mining",
     after_help = crate::attribution::HELP
 )]
