@@ -137,6 +137,17 @@ mod tests {
         let mut cfg = RuntimeConfig::default();
         cfg.set_payout(crate::config::DONATION_ADDRESS.into())
             .unwrap();
+        // A launcher's host fee rides on the session and is never saved.
+        let host_address =
+            crate::tx::p2pkh_hash_to_cashaddr_for_network(&[0x77; 20], cfg.network).unwrap();
+        cfg.host_fee = Some(
+            crate::donation::host::HostRequest {
+                address: host_address.clone(),
+                bps: 250,
+            }
+            .for_network(cfg.network)
+            .unwrap(),
+        );
 
         // Two split profiles on the same address and network, each on its
         // own GPU; the second also keeps a P2Pool choice.
@@ -192,6 +203,16 @@ mod tests {
         assert_eq!(last.profiles.len(), 3);
         assert_eq!(last.profiles[2].name, LAST_SESSION);
         assert!(ProfileChoices::load(&path)[LAST_SESSION].electric);
+        // Nothing saved names the host fee or its address.
+        let payload = host_address.split_once(':').unwrap().1;
+        let mut files = 0;
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(!text.contains(payload), "{text}");
+            assert!(!text.to_ascii_lowercase().contains("host_fee"), "{text}");
+            files += 1;
+        }
+        assert!(files >= 2);
         assert!(root.starts_with(std::env::temp_dir()));
         std::fs::remove_dir_all(root).unwrap();
     }

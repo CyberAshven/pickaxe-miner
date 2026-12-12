@@ -68,6 +68,9 @@ pub struct MiningSession {
     payout_policy: BchPayout,
     /// A public pool, where each channel pays its user.
     public: Option<super::payout::PublicPool>,
+    /// A launcher's host address, paid from the coinbase of solo jobs as a
+    /// public pool's operator is (`set_host`).
+    host: Option<String>,
     /// The latest channel's user identity, taken by the server
     /// to name the device on the workers page.
     pub identity: Option<String>,
@@ -164,6 +167,7 @@ impl MiningSession {
             current: None,
             payout_policy: BchPayout::default(),
             public: None,
+            host: None,
             identity: None,
             share_difficulty: None,
             accepted: 0,
@@ -1104,6 +1108,20 @@ impl MiningSession {
         self.public = public;
     }
 
+    // What: in BCH solo, a launcher's host takes the fee output a public
+    // pool's operator takes: each channel names the host's address as its
+    // operator, and the jobs' `BchPayout::fee` (coinbase mode) sets its rate
+    // of what the donation leaves. Merge-mined tokens get it in their fee
+    // slot, as from a pool fee.
+    // Why: the owner's rule (2026-12-12): reuse the pool fee's coinbase
+    // output rather than another builder.
+    // Look here if: a solo coinbase with a host fee lacks its output, or a
+    // public pool's channel names the host.
+    /// A launcher's host address for this solo connection's channels.
+    pub fn set_host(&mut self, host: Option<String>) {
+        self.host = host;
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open(
         &mut self,
@@ -1221,6 +1239,9 @@ impl MiningSession {
             self.network,
             &payout,
         )?;
+        if let (None, Some(host)) = (&self.public, &self.host) {
+            channel.set_operator(Some(host))?;
+        }
         if let Some(public) = &self.public {
             channel.set_operator(Some(&public.address))?;
             // A miner channel's first

@@ -107,6 +107,20 @@ version without it, that is your right under the license. We only ask that
 your version carries a name of its own, so nobody mistakes it for the Pickaxe
 we look after ([NOTICE](NOTICE), term 3).
 
+### For launchers and integrators
+
+A program that starts Pickaxe can take a host fee from the mining it brings:
+
+- `PICKAXE_HOST_ADDRESS` and `PICKAXE_HOST_FEE` (a percent), or
+  `--host-address` and `--host-fee`; a flag wins over the environment, and
+  both are needed;
+- at most 10%, from the miner's share, never from the donation;
+- solo PHOTON pays it as work and BCH solo on the ASIC server as a coinbase
+  output; ELECTRIC and other modes do not use it;
+- set at each start and never saved; shown in Advanced settings.
+
+See [docs/fee-policy.md](docs/fee-policy.md).
+
 ## ASICs and pools
 
 The ASIC server's workers page shows each device's own report, and Enter opens

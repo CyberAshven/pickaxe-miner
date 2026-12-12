@@ -242,8 +242,9 @@ pub use crate::mining_job::{MiningJob, VerifiedWinner};
 #[derive(Debug, Clone, Default)]
 pub struct SearchStats {
     pub candidates: u64,
-    /// Completed live candidate hashes for miner, project and collaborator.
-    pub work_candidates: [u64; 3],
+    /// Completed live candidate hashes for miner, project, collaborator
+    /// and host.
+    pub work_candidates: [u64; 4],
     pub batches: u64,
     pub intensity: u8,
     pub state: MiningState,
@@ -471,7 +472,7 @@ struct WorkerDiagnostics {
     key_rotations: AtomicU64,
     active_rate_bits: AtomicU64,
     active_rate: Mutex<crate::mining_control::ActiveRate>,
-    work_candidates: [AtomicU64; 3],
+    work_candidates: [AtomicU64; 4],
     /// The GPU failed and waits to restart.
     recovering: AtomicBool,
     /// The worker ended.
@@ -828,7 +829,7 @@ fn run_worker(
     );
     let allocation = work_fee
         .map(|policy| {
-            let schedule = crate::donation::Schedule::new(policy.scheme, quantum, rng.random())?;
+            let schedule = policy.schedule(quantum, rng.random())?;
             let payouts = policy.payouts(prepared.job.network, &prepared.job.payout_address)?;
             Ok::<_, String>((schedule, payouts, policy))
         })
@@ -926,7 +927,7 @@ fn run_worker(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let (Some((schedule, _, policy)), Some(next)) = (&mut allocation, next) {
-                match crate::donation::Schedule::new(next.scheme, quantum, rng.random()) {
+                match next.schedule(quantum, rng.random()) {
                     Ok(rebuilt) => {
                         *schedule = rebuilt;
                         *policy = next;
@@ -2245,7 +2246,7 @@ mod tests {
 
         let stats = handle.snapshot();
         assert_eq!(stats.candidates, 4_000);
-        assert_eq!(stats.work_candidates, [3_900, 0, 0]);
+        assert_eq!(stats.work_candidates, [3_900, 0, 0, 0]);
         assert_eq!(stats.batches, 4);
         assert_eq!(stats.winners, 1);
         assert_eq!(stats.state, MiningState::Mining);
