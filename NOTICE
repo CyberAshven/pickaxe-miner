@@ -19,9 +19,8 @@ interacting with it over a network.
        https://github.com/CyberAshven/pickaxe-miner
 
    a) in the Appropriate Legal Notices the program displays (its
-      --help and --version output, the terminal Help screen and the
-      window's Updates panel, or their equivalents in a modified
-      version), and
+      --help output, the terminal Help screen and the window's Updates
+      panel, or their equivalents in a modified version), and
    b) in the documentation or "about" text of any product that includes
       or ships Pickaxe Miner, including one that runs it as a separate
       program.

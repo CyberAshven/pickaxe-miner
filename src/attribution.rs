@@ -2,8 +2,9 @@
 //! 7(b)).
 
 // What: the one attribution line, the upstream link and the license words
-// shown in --help, --version, the terminal Help screen and the window's
-// Updates panel.
+// shown in --help, the terminal Help screen and the window's Updates panel.
+// --version stays the one line "pickaxe <version>", which scripts and CI
+// read.
 // Why: the owner's rule (2026-12-12): attribution to CyberAshven with a link
 // upstream is mandatory for anyone who conveys or modifies Pickaxe; NOTICE
 // states it as an additional term under section 7(b) of the AGPL.
@@ -19,12 +20,6 @@ pub const HELP: &str = concat!(
     "Pickaxe Miner by CyberAshven · https://github.com/CyberAshven/pickaxe-miner\n",
     "AGPL-3.0-only, no warranty; see LICENSE and NOTICE"
 );
-/// --version's text.
-pub const LONG_VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "\nPickaxe Miner by CyberAshven · https://github.com/CyberAshven/pickaxe-miner\n",
-    "AGPL-3.0-only, no warranty; see LICENSE and NOTICE"
-);
 
 #[cfg(test)]
 mod tests {
@@ -38,13 +33,14 @@ mod tests {
         assert!(notice.contains("Pickaxe Miner by CyberAshven"));
         assert!(notice.contains(UPSTREAM));
         assert!(notice.contains("section 7(b)"));
-        for text in [HELP, LONG_VERSION] {
-            assert!(text.contains(LINE) && text.contains(LICENSE), "{text}");
-        }
-        // --help and --version print it.
+        assert!(HELP.contains(LINE) && HELP.contains(LICENSE), "{HELP}");
+        // --help prints it; --version stays one line for scripts.
         use clap::CommandFactory;
         let mut command = crate::cli::Cli::command();
-        assert!(command.render_long_version().contains(LINE));
         assert!(command.render_long_help().to_string().contains(LINE));
+        assert_eq!(
+            command.render_version().trim_end(),
+            concat!("pickaxe ", env!("CARGO_PKG_VERSION"))
+        );
     }
 }
