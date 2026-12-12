@@ -1243,7 +1243,7 @@ fn run_headless_mining(
             profile_cfg.intensity = final_snapshot.search.intensity;
             profile_cfg.token_donations.insert(
                 profile_cfg.token.as_str().into(),
-                final_snapshot.token_donation,
+                final_snapshot.saved_donation(),
             );
             tui::remember_token_session(&profile_cfg, gpus, config_path, Vec::new(), false);
         }
@@ -1252,8 +1252,8 @@ fn run_headless_mining(
             intensity: final_snapshot.search.intensity,
             // A donation raised in Advanced settings is saved;
             // the token's minimum is not, so a later minimum applies.
-            token_donation: (final_snapshot.token_donation != final_snapshot.donation_default)
-                .then_some(final_snapshot.token_donation),
+            token_donation: (final_snapshot.saved_donation() != final_snapshot.donation_default)
+                .then_some(final_snapshot.saved_donation()),
             address: final_snapshot.payout_address,
         }));
     }
@@ -2631,6 +2631,7 @@ mod tests {
             started_at: 0,
             token_donation: pickaxe_miner::donation::TokenDonation::from_bps(400),
             donation_default: pickaxe_miner::donation::TokenDonation::from_bps(400),
+            next_donation: None,
         };
 
         let status = runtime_snapshot_json(&snapshot);

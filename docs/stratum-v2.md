@@ -463,7 +463,7 @@ that share of each device's accepted work, mined at the same pool under the
 donation address on a second channel. Shares are weighted by their submission
 target, not counted equally across difficulties; a switch sends the channel's
 difficulty and a clean job, so the device never reconnects or falls back to
-its own backup pools. At 0% no donation channel is opened. A pool that refuses
+its own backup pools. A pool that refuses
 the second channel, for example one whose usernames are accounts rather than
 addresses, keeps the device mining on its own channel, and the workers page
 shows why. So does a pool that opens the second channel but refuses its
@@ -865,8 +865,11 @@ template or coinbase only; see [job-declaration.md](job-declaration.md)). A
 saved profile keeps them. ASIC mining can also mine an ASIC-exclusive token
 instead of BCH, once one is registered (see [asic-tokens.md](asic-tokens.md#in-the-setup)).
 
-`--donation 2` selects 2%; the dashboard's Advanced settings (`a`) change the
-saved setting in 0.5% steps. Merge-mined tokens share this
+`--donation 2` selects 2%; the dashboard's Advanced settings (`a`, then `d`
+to open the donation) change the saved setting in 0.5% steps. A change is
+saved at once and applies after a restart; the running server keeps its
+donation until then. 1% is the
+minimum in every build; a lower flag or saved rate runs at 1%. Merge-mined tokens share this
 setting: two thirds as a split in each token claim, and one third through the
 same donation work. GPU token policies remain separate.
 Mainnet and Chipnet each donate to their own built-in address
@@ -912,8 +915,7 @@ remote pools acknowledged as
 `pool_work` (pool mode and fallback pools, compared with the whole setting),
 each with `donation_fraction` and `fee_fraction`. `work` is null for an
 ASIC-exclusive token and as a Job Declaration client, whose donations are
-not this work share. The overview shows "Validated work: donation x% · fee
-y%", and `stratum-v2 watch` shows the measured share beside the setting.
+not this work share.
 Over a session it should approach its target; the remaining difference is
 about one share's work, so it shrinks as shares accumulate.
 

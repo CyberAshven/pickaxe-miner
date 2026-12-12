@@ -17,6 +17,34 @@ const LINE_COLORS: [egui::Color32; 4] = [
 /// How long the answer to a control stays on screen.
 const NOTICE_SHOWN: Duration = Duration::from_secs(8);
 
+// What: the Advanced settings page (the bar's button or A), apart from the
+// dashboard, where the token donations sit behind Show (or D); the page
+// opens with the donation hidden each time.
+// Why: the owner's rule (2026-12-12): no donation on the dashboard itself,
+// and none shown until asked for, as in the terminal and the setup.
+// Look here if: the donation shows on the dashboard, or unasked.
+fn advanced_id() -> egui::Id {
+    egui::Id::unique("pickaxe.gpu.advanced")
+}
+
+fn donation_id() -> egui::Id {
+    egui::Id::unique("pickaxe.gpu.donation")
+}
+
+fn flag(context: &egui::Context, id: egui::Id) -> bool {
+    context.data(|data| data.get_temp::<bool>(id).unwrap_or(false))
+}
+
+fn set_flag(context: &egui::Context, id: egui::Id, on: bool) {
+    context.data_mut(|data| data.insert_temp(id, on));
+}
+
+/// Opens or closes Advanced settings, with the donation hidden.
+pub(super) fn open_advanced(context: &egui::Context, open: bool) {
+    set_flag(context, advanced_id(), open);
+    set_flag(context, donation_id(), false);
+}
+
 pub fn show(ui: &mut egui::Ui, board: &Board, link: &Link) {
     keys(ui, board, link);
     egui::Panel::top("bar").show(ui, |ui| top_bar(ui, board, link));
@@ -24,6 +52,10 @@ pub fn show(ui: &mut egui::Ui, board: &Board, link: &Link) {
         .resizable(true)
         .default_size(170.0)
         .show(ui, |ui| events(ui, board));
+    if flag(ui.ctx(), advanced_id()) {
+        egui::CentralPanel::default().show(ui, |ui| advanced(ui, board, link));
+        return;
+    }
     egui::CentralPanel::default().show(ui, |ui| {
         egui::ScrollArea::both().show(ui, |ui| {
             if starting(board) {
@@ -55,21 +87,174 @@ pub fn show(ui: &mut egui::Ui, board: &Board, link: &Link) {
                 pot(ui, board, link);
             }
             ui.add_space(10.0);
-            // GPUs, the chain and PHOTON's settings, a click away.
+            // GPUs and the chain, a click away; PHOTON's payout and server
+            // are in Advanced settings.
             egui::CollapsingHeader::new("Details")
                 .id_salt("dashboard-details")
-                .default_open(board.notice_for == NoticeFor::Settings && fresh(board))
                 .show(ui, |ui| {
                     gpus(ui, board);
                     ui.add_space(10.0);
                     chain(ui, board);
-                    if board.single_runtime && board.live {
-                        ui.add_space(10.0);
-                        settings(ui, board, link);
-                    }
                 });
         });
     });
+}
+
+/// Advanced settings: what this session can change and where, its start
+/// values, and the donation, hidden until Show.
+// What: the page lists every setting of the session; the donation comes last.
+// Why: the owner's rule (2026-12-12): Advanced holds every setting, not a page
+// with the donation alone on it.
+// Look here if: Advanced settings shows the donation by itself, or a setting
+// the session has is missing from it.
+fn advanced(ui: &mut egui::Ui, board: &Board, link: &Link) {
+    let shown = flag(ui.ctx(), donation_id());
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.strong("Advanced settings");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Back").clicked() {
+                            open_advanced(ui.ctx(), false);
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                session_values(ui, board);
+            });
+        if board.single_runtime && board.live {
+            ui.add_space(10.0);
+            settings(ui, board, link);
+        }
+        ui.add_space(10.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if style::collapse_toggle(ui, "Donation", shown) {
+                    set_flag(ui.ctx(), donation_id(), !shown);
+                }
+                if shown {
+                    ui.add_space(4.0);
+                    notice_here(ui, board, NoticeFor::Tokens);
+                    donations(ui, board, link);
+                }
+            });
+        ui.add_space(4.0);
+        style::keys(
+            ui,
+            if shown {
+                "D close donation · A or Esc back to the dashboard"
+            } else {
+                "D open donation · A or Esc back to the dashboard"
+            },
+        );
+    });
+}
+
+/// The session's settings, read-only: where each one changes.
+fn session_values(ui: &mut egui::Ui, board: &Board) {
+    let snapshot = board.runtime.as_ref();
+    egui::Grid::new("session-values")
+        .num_columns(2)
+        .spacing([24.0, 6.0])
+        .show(ui, |ui| {
+            if let Some(network) = board.network {
+                ui.weak("Network");
+                ui.label(network.as_str());
+                ui.end_row();
+            }
+            ui.weak("Tokens");
+            ui.label(
+                board
+                    .tokens
+                    .iter()
+                    .map(|token| token.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            ui.end_row();
+            ui.weak("GPUs");
+            ui.label(if board.gpus.is_empty() {
+                "none on this computer".to_owned()
+            } else {
+                board
+                    .gpus
+                    .iter()
+                    .map(|gpu| gpu.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+            ui.end_row();
+            ui.weak("Intensity");
+            ui.label(format!("{}% (the slider at the top)", board.intensity));
+            ui.end_row();
+            if board.tokens.len() > 1 {
+                ui.weak("Shares");
+                ui.label("the − and + in the token table");
+                ui.end_row();
+            }
+            if let Some(snapshot) = snapshot {
+                if !snapshot.payout_address.is_empty() {
+                    ui.weak("Payout");
+                    ui.monospace(&snapshot.payout_address);
+                    ui.end_row();
+                }
+                ui.weak("Job source");
+                ui.monospace(crate::node::redact_url(&snapshot.endpoint));
+                ui.end_row();
+                if let Some(rigs) = snapshot.rigs.as_ref() {
+                    ui.weak("Rig port");
+                    ui.monospace(rigs.listen.to_string());
+                    ui.end_row();
+                }
+            } else if let Some(endpoint) = board.electric.as_ref().and_then(|e| e.endpoint.as_ref())
+            {
+                ui.weak("Job source");
+                ui.monospace(endpoint);
+                ui.end_row();
+            }
+        });
+    ui.add_space(4.0);
+    ui.weak("Network, tokens, GPUs, rigs: set in setup · restart to apply");
+}
+
+/// Each token's donation with its < > steps, as Left/Right in the
+/// terminal's Advanced settings.
+fn donations(ui: &mut egui::Ui, board: &Board, link: &Link) {
+    let can = board.live && !board.stopping;
+    egui::Grid::new("donations")
+        .num_columns(2)
+        .spacing([24.0, 8.0])
+        .show(ui, |ui| {
+            for (index, token) in board.tokens.iter().enumerate() {
+                ui.strong(&token.name);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(can, egui::Button::new("−"))
+                        .accessible_name(format!("Lower the {} donation", token.name))
+                        .clicked()
+                    {
+                        link.send(Control::Donation { index, up: false });
+                    }
+                    ui.monospace(token.donation.map_or_else(
+                        || "reading".into(),
+                        |now| crate::donation::donation_label(now, token.next_donation),
+                    ));
+                    if ui
+                        .add_enabled(can, egui::Button::new("+"))
+                        .accessible_name(format!("Raise the {} donation", token.name))
+                        .clicked()
+                    {
+                        link.send(Control::Donation { index, up: true });
+                    }
+                });
+                ui.end_row();
+            }
+        });
 }
 
 /// The session is starting: nothing has reported yet.
@@ -109,6 +294,16 @@ fn keys(ui: &mut egui::Ui, board: &Board, link: &Link) {
             link.send(Control::KeepMining);
         }
         return;
+    }
+    let advanced = flag(ui.ctx(), advanced_id());
+    if pressed(egui::Key::A) {
+        open_advanced(ui.ctx(), !advanced);
+    }
+    if advanced && pressed(egui::Key::Escape) {
+        open_advanced(ui.ctx(), false);
+    }
+    if advanced && pressed(egui::Key::D) {
+        set_flag(ui.ctx(), donation_id(), !flag(ui.ctx(), donation_id()));
     }
     if pressed(egui::Key::P) || pressed(egui::Key::Space) {
         link.send(Control::Pause(!board.paused));
@@ -160,8 +355,8 @@ fn top_bar(ui: &mut egui::Ui, board: &Board, link: &Link) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             style::keys(
                 ui,
-                "P or Space pause / resume · + and - intensity · B stop after pending \
-                 rewards · Esc keep mining · Q close",
+                "P or Space pause / resume · + and - intensity · A advanced settings · B \
+                 stop after pending rewards · Esc keep mining · Q close",
             );
         });
     });
@@ -181,6 +376,13 @@ fn bar_row(ui: &mut egui::Ui, board: &Board, link: &Link) {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             super::updates::bar_button(ui);
+            let advanced = flag(ui.ctx(), advanced_id());
+            if ui
+                .add(egui::Button::selectable(advanced, "Advanced settings"))
+                .clicked()
+            {
+                open_advanced(ui.ctx(), !advanced);
+            }
             if !board.live {
                 // Starting (shaders, the fee pot): nothing reads the
                 // session's controls yet, so stop it as Ctrl+C would.
@@ -324,7 +526,7 @@ fn tokens(ui: &mut egui::Ui, board: &Board, link: &Link) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             egui::Grid::new("tokens")
-                .num_columns(if split { 7 } else { 6 })
+                .num_columns(if split { 6 } else { 5 })
                 .spacing([24.0, 8.0])
                 .striped(true)
                 .show(ui, |ui| {
@@ -334,7 +536,6 @@ fn tokens(ui: &mut egui::Ui, board: &Board, link: &Link) {
                     }
                     ui.strong("Hash rate");
                     ui.strong("Rewards");
-                    ui.strong("Donation");
                     ui.strong("State");
                     ui.strong("");
                     ui.end_row();
@@ -363,27 +564,6 @@ fn tokens(ui: &mut egui::Ui, board: &Board, link: &Link) {
                         ui.monospace(format_hash_rate(token.rate));
                         ui.monospace(token.rewards.to_string());
                         let can = board.live && !board.stopping;
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(can, egui::Button::new("−"))
-                                .accessible_name(format!("Lower the {} donation", token.name))
-                                .clicked()
-                            {
-                                link.send(Control::Donation { index, up: false });
-                            }
-                            ui.monospace(
-                                token
-                                    .donation
-                                    .map_or_else(|| "reading".into(), |d| d.to_string()),
-                            );
-                            if ui
-                                .add_enabled(can, egui::Button::new("+"))
-                                .accessible_name(format!("Raise the {} donation", token.name))
-                                .clicked()
-                            {
-                                link.send(Control::Donation { index, up: true });
-                            }
-                        });
                         ui.label(&token.state);
                         if token.runtime
                             && ui

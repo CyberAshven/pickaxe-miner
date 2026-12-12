@@ -90,6 +90,8 @@ pub struct TokenLine {
     pub state: String,
     /// The donation in effect, once the token reports it.
     pub donation: Option<crate::donation::TokenDonation>,
+    /// The donation chosen for the next start, if it differs.
+    pub next_donation: Option<crate::donation::TokenDonation>,
     /// A runtime token, which reconnects on request.
     pub runtime: bool,
 }
@@ -500,17 +502,24 @@ fn read(
                 .and_then(|(slots, _)| slots.iter().find(|slot| slot.token == *token))
                 .map(|slot| slot.share.load(Ordering::Relaxed));
             let runtime = miners.runtimes.iter().position(|(t, _)| t == token);
-            let (rate, rewards, state, donation) = match runtime {
+            let (rate, rewards, state, donation, next_donation) = match runtime {
                 Some(i) => (
                     snapshots[i].search.current_rate,
                     rewards[i],
                     crate::hash_split::runtime_state(&snapshots[i]),
                     Some(snapshots[i].token_donation),
+                    snapshots[i].next_donation,
                 ),
                 None => electric
                     .as_ref()
-                    .map_or((0.0, 0, "Stopped".into(), None), |e| {
-                        (e.rate, e.claims, e.state.clone(), e.donation)
+                    .map_or((0.0, 0, "Stopped".into(), None, None), |e| {
+                        (
+                            e.rate,
+                            e.claims,
+                            e.state.clone(),
+                            e.donation,
+                            e.next_donation,
+                        )
                     }),
             };
             TokenLine {
@@ -520,6 +529,7 @@ fn read(
                 rewards,
                 state,
                 donation,
+                next_donation,
                 runtime: runtime.is_some(),
             }
         })
@@ -591,25 +601,25 @@ fn donate(miners: &Miners<'_>, index: usize, up: bool) -> Result<Option<String>,
     if let Some((_, runtime)) = miners.runtimes.iter().find(|(t, _)| *t == token) {
         let snapshot = runtime.snapshot();
         let next = snapshot
-            .token_donation
+            .saved_donation()
             .adjusted(up)
             .raised_to(snapshot.donation_default);
         return runtime
             .set_donation(next)
-            .map(|()| Some(format!("Donation {next}")));
+            .map(|()| Some(format!("Donation {next} · restart to apply")));
     }
     let Some(monitor) = miners.electric.filter(|_| token == SplitToken::Electric) else {
         return Ok(None);
     };
-    let next = monitor
-        .summary()
-        .donation
+    let summary = monitor.summary();
+    let next = summary
+        .next_donation
+        .or(summary.donation)
         .unwrap_or(crate::electric::DONATION_DEFAULT)
         .adjusted(up)
         .raised_to(crate::electric::DONATION_DEFAULT);
-    monitor
-        .request_donation(miners.network, next)
-        .map(|()| Some(format!("ELECTRIC donation {next}")))
+    monitor.request_donation(next);
+    Ok(Some(format!("ELECTRIC donation {next} · restart to apply")))
 }
 
 /// One Max/send step on ELECTRIC's withdrawal control, as the terminal's
@@ -706,7 +716,7 @@ pub(super) fn mine_runtime_token(
         saved.intensity = last.search.intensity;
         saved
             .token_donations
-            .insert(saved.token.as_str().into(), last.token_donation);
+            .insert(saved.token.as_str().into(), last.saved_donation());
         crate::tui::remember_token_session(&saved, gpus, config_path, Vec::new(), false);
     }
     if let Some(name) = profile {
@@ -718,8 +728,8 @@ pub(super) fn mine_runtime_token(
             &crate::config::SessionSettings {
                 intensity: last.search.intensity,
                 address: last.payout_address.clone(),
-                token_donation: (last.token_donation != last.donation_default)
-                    .then_some(last.token_donation),
+                token_donation: (last.saved_donation() != last.donation_default)
+                    .then_some(last.saved_donation()),
             },
         )
         .map_err(|error| format!("save mining profile: {error}"))?;
@@ -739,6 +749,7 @@ mod tests {
             rewards: 0,
             state: String::new(),
             donation: None,
+            next_donation: None,
             runtime: true,
         }
     }

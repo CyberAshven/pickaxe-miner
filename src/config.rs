@@ -126,7 +126,7 @@ impl MiningToken {
     pub const GPU_SUPPORTED: &[Self] = &[Self::Photon];
 
     /// The donation a miner gives to mine this token unless they change it:
-    /// PHOTON's 4% work share. A miner can lower it to 0% or raise it. Every
+    /// PHOTON's 4% work share, which is also its minimum; a miner can raise it. Every
     /// token added later uses `donation::NEW_TOKEN_DONATION` (1.5%).
     pub fn donation_default(self) -> crate::donation::TokenDonation {
         match self {
@@ -1373,7 +1373,7 @@ impl SavedConfig {
     /// Applies saved configuration values to a running miner.
     pub fn apply_to_runtime(&self, cfg: &mut RuntimeConfig) -> Result<(), String> {
         if let Some(donation) = self.bch_donation_bps {
-            cfg.bch_donation = donation.for_this_build();
+            cfg.bch_donation = donation.at_least_minimum();
         }
         if let Some(donation) = self.token_donation_bps {
             cfg.token_donation = Some(donation);
@@ -2620,7 +2620,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_bch_donation_follows_this_builds_floor() {
+    fn a_saved_bch_donation_never_runs_below_one_percent() {
         use crate::donation::bch::BchDonation;
         let mut cfg = RuntimeConfig::default();
         assert_eq!(u16::from(cfg.bch_donation), 100);
@@ -2629,10 +2629,7 @@ mod tests {
             ..SavedConfig::default()
         };
         saved.apply_to_runtime(&mut cfg).unwrap();
-        assert_eq!(
-            cfg.bch_donation,
-            BchDonation::try_from(0).unwrap().for_this_build()
-        );
+        assert_eq!(u16::from(cfg.bch_donation), 100);
         let kept = SavedConfig {
             bch_donation_bps: Some(BchDonation::try_from(150).unwrap()),
             ..SavedConfig::default()

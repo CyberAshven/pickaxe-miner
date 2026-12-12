@@ -114,22 +114,23 @@ the terminal waits for it.
 ## Dashboard
 
 The dashboard leads with the hash rate, the session's rewards, the GPUs'
-temperature and power, the intensity, the tokens and their chart. GPUs,
-the network and PHOTON's settings sit under **Details**, one click away.
+temperature and power, the intensity, the tokens and their chart. GPUs and
+the chain sit under **Details**, one click away; the session's settings are
+on **Advanced settings**.
 Each control's answer shows next to it, in red when it failed. **Stop now**
 and Max/send's **Send** ask before they act, since neither can be undone.
 The screens use one accent color, numbers in the monospace font, and show
 the terminal's keys when the pointer rests on **Keyboard**.
 
-- Each token's hash rate, share, rewards, donation and state, with
+- Each token's hash rate, share, rewards and state, with
   **Reconnect** for PHOTON.
 - Ten minutes of hash rate, one lane per token, each on its own scale:
   tokens count different work, so their rates are never added.
 - Each GPU's rate, temperature, power, load and fan.
 - The job source, server (credentials removed, as in the terminal) and baton.
-- PHOTON alone: its payout and Fulcrum server can change while it mines, as
-  the terminal's `address` and `endpoint` commands do; with ELECTRIC or a
-  split they are set up again.
+- PHOTON alone, on Advanced settings: its payout and Fulcrum server can
+  change while it mines, as the terminal's `address` and `endpoint` commands
+  do; with ELECTRIC or a split they are set up again.
 - A coordinator's rigs, and the command each rig runs to join, with
   **Copy**.
 - For ELECTRIC, its fee pot's address as text and as a QR code to fund it,
@@ -137,8 +138,8 @@ the terminal's keys when the pointer rests on **Keyboard**.
   of what it receives and the fees, then **Send** for exactly that quote.
 - The session's events.
 
-**Pause**, the intensity slider, each token's donation **−**/**+** and the
-split's **−**/**+** steer the running session as the terminal dashboard's
+**Pause**, the intensity slider and the split's **−**/**+** steer the
+running session as the terminal dashboard's
 keys do; with no text field in use, P or Space pauses, + and - step the
 intensity, B stops and Q closes the window. **Stop** works as the
 terminal's B: it refuses while every split share is 0, pauses the GPUs,
@@ -179,9 +180,18 @@ the terminal.
   with **Copy**, what to type as the username and password, and the
   template provider settings for an SRI pool. Opening it reads this
   computer's addresses again, as `i` does.
-- **Advanced settings**: the donation with ◀ and ▶ (or ←/→, + and −) in
-  the terminal's 0.5% steps, saved before new jobs use it; a failed save
-  keeps the old setting and says so. Below it, what the server started with.
+- **Advanced settings**: what the server started with (ports, start
+  difficulty and the rest, which apply after a restart), then the donation:
+  the **▸ Donation** arrow (or `d`) opens it, with ◀ and ▶ (or ←/→, + and
+  −) in 0.5% steps, from 1%. A change, up or down, is saved at once and
+  shows "restart to apply" until a restart; a failed save keeps the old
+  setting and says so. It is closed again each time the page opens. A GPU
+  session has the same page: the bar's **Advanced settings** button (or
+  `A`) opens it in place of the dashboard, with the session's network,
+  tokens, GPUs, intensity, payout and job source, PHOTON alone's payout and
+  Fulcrum server changes, and last the **▸ Donation** arrow (or `D`) for
+  each token's donation, which also needs a restart to apply; **Back** (or
+  `A`, Esc) returns.
 - **Device panel**: the terminal's panel for one worker, online or offline,
   under the same rules (its address is never shown, an offline row's device
   must be confirmed, every action asks first). The keys it names are

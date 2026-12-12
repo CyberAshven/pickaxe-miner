@@ -428,6 +428,13 @@ impl Panel {
                     ui.separator();
                     actions.extend(p2pool_section(ui, &self.p2pool.view()));
                 }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!("Pickaxe Miner by {}", crate::attribution::AUTHOR));
+                    ui.hyperlink(crate::attribution::UPSTREAM);
+                });
+                ui.weak(crate::attribution::LICENSE);
             });
         if !open {
             ctx.data_mut(|data| data.insert_temp(open_id(), false));

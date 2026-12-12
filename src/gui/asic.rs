@@ -147,6 +147,21 @@ fn copied_id() -> egui::Id {
     egui::Id::unique("pickaxe.asic.copied")
 }
 
+/// Whether Advanced settings show the donation: closed each time the page
+/// opens, opened by a click on Donation or D (`donation_shown` in the
+/// terminal's setup).
+fn donation_id() -> egui::Id {
+    egui::Id::unique("pickaxe.asic.donation")
+}
+
+fn donation_shown(context: &egui::Context) -> bool {
+    context.data(|data| data.get_temp::<bool>(donation_id()).unwrap_or(false))
+}
+
+pub(super) fn show_donation(context: &egui::Context, shown: bool) {
+    context.data_mut(|data| data.insert_temp(donation_id(), shown));
+}
+
 /// How long Connection info says what was copied.
 const COPIED_FOR: Duration = Duration::from_secs(4);
 
@@ -155,6 +170,7 @@ pub fn open_page(context: &egui::Context, page: Page) {
     context.data_mut(|data| {
         if data.get_temp::<Page>(page_id()) != Some(page) {
             data.remove::<(String, Instant)>(copied_id());
+            data.insert_temp(donation_id(), false);
         }
         if matches!(page, Page::Workers | Page::Overview) {
             data.insert_temp(under_id(), page);
@@ -172,6 +188,8 @@ pub enum Press {
     Send(ServerControl),
     /// Copies Connection info's line with this number, from 1, as there.
     Copy(usize),
+    /// Opens or hides the donation on Advanced settings (d).
+    ToggleDonation,
 }
 
 /// The terminal dashboard's keys on `page`, as the window reads them from
@@ -194,6 +212,7 @@ pub fn page_keys(events: &[egui::Event], page: Page, under: Page) -> Vec<Press> 
             (Page::Advanced, Some('a' | 'A'), _) | (Page::Advanced, _, Some(egui::Key::Escape)) => {
                 Press::Open(under)
             }
+            (Page::Advanced, Some('d' | 'D'), _) => Press::ToggleDonation,
             (Page::Advanced, Some('+' | '='), _)
             | (Page::Advanced, _, Some(egui::Key::ArrowRight)) => {
                 Press::Send(ServerControl::Donation { up: true })
@@ -263,6 +282,13 @@ pub fn show(ui: &mut egui::Ui, board: &AsicBoard, link: &AsicLink) {
                         link.send(ServerControl::ReadAddresses);
                     }
                     open_page(ui.ctx(), next);
+                }
+                Press::ToggleDonation => {
+                    show_donation(ui.ctx(), !donation_shown(ui.ctx()));
+                }
+                // A step key opens the donation first; it changes once shown.
+                Press::Send(ServerControl::Donation { .. }) if !donation_shown(ui.ctx()) => {
+                    show_donation(ui.ctx(), true);
                 }
                 Press::Send(ServerControl::Donation { up }) => {
                     if board.live && board.steerable() {
@@ -785,26 +811,42 @@ fn step_button(ui: &mut egui::Ui, enabled: bool, up: bool, name: &str) -> egui::
 
 fn advanced(ui: &mut egui::Ui, frame: &ServerFrame, board: &AsicBoard, link: &AsicLink) {
     let can = board.live && board.steerable();
+    let shown = donation_shown(ui.ctx());
+    // The server's settings first; the donation, closed until opened, last.
+    group(ui, |ui| text_lines(ui, &frame.started));
+    ui.add_space(8.0);
     group(ui, |ui| {
-        ui.strong("Donation");
+        if super::style::collapse_toggle(ui, "Donation", shown) {
+            show_donation(ui.ctx(), !shown);
+        }
+        if !shown {
+            super::style::keys(ui, "d  Open donation · a or Esc  Back");
+            return;
+        }
         ui.horizontal(|ui| {
             if step_button(ui, can, false, "Lower the donation by 0.5%").clicked() {
                 link.send(ServerControl::Donation { up: false });
             }
-            ui.label(super::style::number(frame.donation.to_string(), 18.0));
+            let next = frame.next_donation.filter(|next| *next != frame.donation);
+            ui.label(super::style::number(
+                next.unwrap_or(frame.donation).to_string(),
+                18.0,
+            ));
             if step_button(ui, can, true, "Raise the donation by 0.5%").clicked() {
                 link.send(ServerControl::Donation { up: true });
             }
+            if next.is_some() {
+                ui.weak("restart to apply");
+            }
         });
-        super::style::keys(ui, "Left/Right or +/-  Change donation · a or Esc  Back");
-        ui.add_space(4.0);
-        ui.label(&frame.advanced);
+        super::style::keys(
+            ui,
+            "Left/Right or +/-  Change donation · d  Close · a or Esc  Back",
+        );
         if let Some(error) = frame.setting_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
     });
-    ui.add_space(8.0);
-    group(ui, |ui| text_lines(ui, &frame.started));
 }
 
 /// A Device panel line that names keys, such as "1  Restart" or "Tab  Next
@@ -982,10 +1024,10 @@ mod tests {
             devices: Vec::new(),
             lights: Vec::new(),
             donation: Default::default(),
+            next_donation: None,
             setting_error: None,
             header: String::new(),
             overview: String::new(),
-            advanced: String::new(),
             started: String::new(),
             devices_hint: String::new(),
             connect: ConnectInfo::default(),
@@ -1082,6 +1124,13 @@ mod tests {
         assert_eq!(page_keys(&text("a"), Page::Advanced, under), open(under));
         assert_eq!(page_keys(&esc, Page::Advanced, under), open(under));
         assert!(page_keys(&text("a"), Page::Connection, under).is_empty());
+        // d opens and hides the donation, on Advanced settings only.
+        assert_eq!(
+            page_keys(&text("dD"), Page::Advanced, under),
+            vec![Press::ToggleDonation, Press::ToggleDonation]
+        );
+        assert!(page_keys(&text("d"), Page::Overview, under).is_empty());
+        assert!(page_keys(&text("d"), Page::Workers, under).is_empty());
         // The donation's keys, on Advanced settings only.
         let up = Press::Send(ServerControl::Donation { up: true });
         let down = Press::Send(ServerControl::Donation { up: false });
