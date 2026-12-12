@@ -29,5 +29,13 @@ interacting with it over a network.
    from the original, and must not present itself as the official
    Pickaxe Miner or its releases.
 
+3. The donation and the name (section 7(e)). Pickaxe Miner is free to
+   use, study, change and share, and its donation is how it stays
+   maintained. Every user may raise the donation, or lower it to the
+   minimum the official releases set. You are free to make a version that
+   removes the donation or sets it below that minimum, but this License
+   grants no right to use the names "Pickaxe" or "Pickaxe Miner" for it:
+   please give it a name of its own. Term 1 (attribution) still applies.
+
 Third-party components keep their own licenses (for example
 LICENSE-UFSECP-CORE and the files under third_party/).
