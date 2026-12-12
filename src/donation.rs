@@ -6,12 +6,12 @@ use std::{fmt, str::FromStr};
 pub mod bch;
 
 /// What: a token's donation, as a share of the mining work itself in
-/// hundredths of a percent. Each token has a default a miner can raise or
-/// lower, down to 0%, in Advanced settings: 4% for PHOTON and ELECTRIC, and
-/// 1.5% for every token added later. BCH and its merge-mined tokens keep
-/// their own policy (`bch::BchDonation`), which can go down to 0% too.
-/// Why: the operator's rule (2026-10-08); since 2026-10-24 every donation
-/// can go to 0% if the miner chooses.
+/// hundredths of a percent. Each token has a default a miner can raise in
+/// Advanced settings: 4% for PHOTON and ELECTRIC, which is also their
+/// minimum in every build (`raised_to`), and 1.5% for every token added
+/// later. BCH and its merge-mined tokens keep their own policy
+/// (`bch::BchDonation`), at least 1% in every build.
+/// Why: the operator's rules (2026-10-08, 2026-11-22, 2026-12-12).
 /// Check: raising it moves only the project's share; lowering it below the
 /// default shrinks every share in proportion (`work_shares`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

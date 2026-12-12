@@ -463,6 +463,18 @@ fn token_key(key: KeyEvent, miners: &Miners<'_>, state: &mut TuiState) -> Result
             tokens.detail_page = 0;
             return Ok(false);
         }
+        if matches!(key.code, KeyCode::Char('d' | 'D')) {
+            state.donation_shown = !state.donation_shown;
+            return Ok(false);
+        }
+        if matches!(
+            key.code,
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('+' | '-')
+        ) && !state.donation_shown
+        {
+            state.donation_shown = true;
+            return Ok(false);
+        }
         if matches!(
             key.code,
             KeyCode::Left | KeyCode::Right | KeyCode::Char('+' | '-')
@@ -584,7 +596,10 @@ fn token_key(key: KeyEvent, miners: &Miners<'_>, state: &mut TuiState) -> Result
         KeyCode::Char('g' | 'G') => state.apply_chart_request(ChartRequest::Toggle),
         KeyCode::Char('o' | 'O') => state.apply_chart_request(ChartRequest::Options),
         KeyCode::Char('s' | 'S') => state.settings_mode = true,
-        KeyCode::Char('a' | 'A') => state.advanced_mode = true,
+        KeyCode::Char('a' | 'A') => {
+            state.advanced_mode = true;
+            state.donation_shown = false;
+        }
         KeyCode::Char('l' | 'L') => state.logs_mode = true,
         KeyCode::Char('?') => state.show_help = true,
         KeyCode::Char('f' | 'F') => tokens.show_pot = true,
@@ -611,12 +626,11 @@ fn token_details(tokens: &Tokens, row: &TokenRow, width: u16) -> Vec<Line<'stati
     let value_width = (width.saturating_sub(2) as usize).saturating_sub(RUNTIME_LABEL_WIDTH);
     let field =
         |name: &str, value: String| RuntimeField::new(name, wrap_value(&value, value_width), 0);
-    let (pending, odds, hashes, donation) = if let Some(snapshot) = &row.runtime {
+    let (pending, odds, hashes) = if let Some(snapshot) = &row.runtime {
         (
             snapshot.pending_winners,
             win_probability(&snapshot.photon_target_le, snapshot.network).map(|p| 1.0 / p),
             snapshot.search.candidates,
-            Some(snapshot.token_donation),
         )
     } else if row.token == SplitToken::Electric {
         let Some(e) = &tokens.electric else {
@@ -626,7 +640,6 @@ fn token_details(tokens: &Tokens, row: &TokenRow, width: u16) -> Vec<Line<'stati
             u64::from(e.pending),
             e.difficulty.map(|d| 256f64.powi(i32::from(d))),
             e.hashes,
-            e.donation,
         )
     } else {
         return Vec::new();
@@ -644,10 +657,6 @@ fn token_details(tokens: &Tokens, row: &TokenRow, width: u16) -> Vec<Line<'stati
             ),
         ),
         field("Work", format!("{hashes} hashes")),
-        field(
-            "Donation",
-            donation.map_or_else(|| "Reading policy".into(), |d| d.to_string()),
-        ),
     ];
     if let Some(snapshot) = &row.runtime {
         fields.extend(
@@ -869,9 +878,19 @@ fn render_miners(frame: &mut Frame<'_>, state: &TuiState) {
         ));
         popup(frame, area, " Settings · hash split ", lines);
     }
-    if state.advanced_mode {
+    if state.advanced_mode && !state.donation_shown {
         let mut lines = vec![
-            Line::from("↑/↓ or Tab selects a token · ←/→ changes its donation"),
+            Line::from("Donation   [D] open"),
+            Line::from(""),
+            Line::from("A / Esc closes; mining continues. PgUp/PgDn pages token details."),
+        ];
+        if !tokens.layout.is_empty() {
+            lines.push(Line::from(format!("GPU allocation: {}", tokens.layout)));
+        }
+        popup(frame, area, " Advanced settings ", lines);
+    } else if state.advanced_mode {
+        let mut lines = vec![
+            Line::from("↑/↓ or Tab selects a token · ←/→ changes its donation · D hides it"),
             Line::from(""),
         ];
         for (i, row) in tokens.split.iter().enumerate() {
@@ -1071,6 +1090,13 @@ pub(super) mod tests {
         state.tokens.as_mut().unwrap().split.remove(0);
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         token_key(key(KeyCode::Char('a')), &miners, &mut state).unwrap();
+        // Unopened, a step key opens the donation and changes nothing.
+        token_key(key(KeyCode::Right), &miners, &mut state).unwrap();
+        assert!(state.donation_shown);
+        assert_eq!(monitor.summary().donation.unwrap().bps(), 400);
+        token_key(key(KeyCode::Char('d')), &miners, &mut state).unwrap();
+        assert!(!state.donation_shown);
+        token_key(key(KeyCode::Char('d')), &miners, &mut state).unwrap();
         token_key(key(KeyCode::Right), &miners, &mut state).unwrap();
         assert_eq!(monitor.summary().donation.unwrap().bps(), 450);
         token_key(key(KeyCode::Left), &miners, &mut state).unwrap();
@@ -1171,16 +1197,20 @@ pub(super) mod tests {
                 .collect::<String>()
         };
         let photon = text(token_details(tokens, &tokens.split[0], 70));
-        for expected in ["photon.invalid", "reconnects 7", "5.00%"] {
+        for expected in ["photon.invalid", "reconnects 7"] {
             assert!(photon.contains(expected), "{expected}: {photon}");
         }
+        // The donation stays in Advanced settings, off the details.
+        assert!(
+            !photon.contains("Donation") && !photon.contains("5.00%"),
+            "{photon}"
+        );
         assert!(!photon.contains("Fee pot") && !photon.contains("Pot key"));
         assert!(!photon.contains("electric.invalid"));
         let electric = text(token_details(tokens, &tokens.split[1], 70));
         for expected in [
             "electric.invalid",
             "reconnects 2",
-            "4.00%",
             "Fee pot",
             "only-electric.pot-key",
             "~2234 sats",
@@ -1456,6 +1486,7 @@ pub(super) mod tests {
                 (name == "04-advanced").then(super::super::tests::test_snapshot);
             state.chart_options = (name == "03-chart-options").then_some(0);
             state.advanced_mode = name == "04-advanced";
+            state.donation_shown = state.advanced_mode;
             state.tokens.as_mut().unwrap().show_pot = name == "05-pot-funding";
             for (width, height) in [(80, 24), (140, 48)] {
                 let mut terminal =

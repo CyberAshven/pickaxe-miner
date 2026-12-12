@@ -587,11 +587,13 @@ fn bar(pieces: &[Piece]) -> Option<(f32, String)> {
 /// What a row's hint says besides the terminal's keys, which the window's
 /// buttons and clicks stand for: "< >  0.5% steps" says "0.5% steps".
 fn hint_words(hint: &str) -> String {
-    const KEYS: [&str; 7] = [
+    // The window's Hide button says what Enter does on an opened donation.
+    const KEYS: [&str; 8] = [
         "[Enter] or < > change",
         "[Enter] change",
         "[Enter] list",
         "[Enter] done",
+        "[Enter] hide",
         "[Enter]",
         "< >",
         "·",

@@ -135,7 +135,7 @@ again; `O` opens the chart picker.
 | `G` / `O` | Toggle charts / choose hashrate, temperature, power and other charts |
 | `L` | Open the full recent-event log |
 | `S` | Open shares; Up/Down selects, Enter unlocks, Left/Right moves by 5% |
-| `A` | Advanced settings; Up/Down selects a token, Left/Right adjusts its donation |
+| `A` | Advanced settings; `D` opens the donation, then Up/Down selects a token and Left/Right adjusts it |
 | `Tab` / arrows | Select the token's wins, odds and completed work |
 | `PgUp` / `PgDn` | Page through the selected token's complete details |
 | `F` | Show ELECTRIC's funding address, complete QR and recovery-key file location |

@@ -2,7 +2,6 @@
 //! Owned by Dev Assist. Search consumes MiningJob; no keys.
 //! Runtime winner settlement uses this session for ordered parent/settlement broadcast.
 
-use crate::config::DONATION_BPS;
 use crate::protocol::PhotonDeployment;
 #[cfg(test)]
 use crate::protocol::MAINNET_PHOTON;
@@ -54,14 +53,7 @@ impl LiveJob {
         println!("token_amount:  {}", self.token_amount);
         println!("reward_raw:    {}", self.reward_raw);
         println!("commitment:    {} bytes", self.commitment_hex.len() / 2);
-        println!("{}", donation_summary_line());
     }
-}
-
-/// Formats the compiled donation policy for display.
-fn donation_summary_line() -> String {
-    debug_assert_eq!(DONATION_BPS % 100, 0);
-    format!("donation:      {}%", DONATION_BPS / 100)
 }
 
 pub struct ElectrumSession {
@@ -814,14 +806,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("positive ScriptNum"), "{error}");
-    }
-
-    #[test]
-    fn live_job_summary_reports_compiled_donation_policy() {
-        assert_eq!(DONATION_BPS, 200);
-        let summary = donation_summary_line();
-        assert_eq!(summary, "donation:      2%");
-        assert!(!summary.contains("disabled"));
     }
 
     #[test]

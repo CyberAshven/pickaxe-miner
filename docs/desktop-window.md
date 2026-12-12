@@ -179,9 +179,12 @@ the terminal.
   with **Copy**, what to type as the username and password, and the
   template provider settings for an SRI pool. Opening it reads this
   computer's addresses again, as `i` does.
-- **Advanced settings**: the donation with ◀ and ▶ (or ←/→, + and −) in
-  the terminal's 0.5% steps, saved before new jobs use it; a failed save
-  keeps the old setting and says so. Below it, what the server started with.
+- **Advanced settings**: **Donation** (or `d`) opens the donation, with ◀
+  and ▶ (or ←/→, + and −) in the terminal's 0.5% steps, from 1%, saved
+  before new jobs use it; a failed save keeps the old setting and says so.
+  It closes again each time the page opens. Below it, what the server
+  started with. On the GPU dashboard the token donations are under
+  **Advanced settings** → **Donation**, both closed until clicked.
 - **Device panel**: the terminal's panel for one worker, online or offline,
   under the same rules (its address is never shown, an offline row's device
   must be confirmed, every action asks first). The keys it names are

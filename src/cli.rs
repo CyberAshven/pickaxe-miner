@@ -119,9 +119,9 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "KEY", action = clap::ArgAction::Append)]
     pub coordinator_key: Vec<String>,
 
-    /// Token donation percentage, 0 or more (the token's default is 4 for
-    /// PHOTON and ELECTRIC);
-    /// Advanced settings (`a`) changes it while mining.
+    /// Token donation percentage (PHOTON and ELECTRIC: 4, which is also
+    /// their minimum); Advanced settings (`a`, then `d`) change it while
+    /// mining.
     #[arg(long, global = true, value_name = "PERCENT")]
     pub token_donation: Option<crate::donation::TokenDonation>,
 
@@ -470,7 +470,7 @@ pub enum StratumV2Command {
         /// Optional plain SV1 endpoint for ASIC firmware on a trusted LAN.
         #[arg(long)]
         sv1_listen: Option<std::net::SocketAddr>,
-        /// Pickaxe's BCH donation percentage (default 1). Defaults to the saved setting.
+        /// Pickaxe's BCH donation percentage (default and minimum 1). Defaults to the saved setting.
         #[arg(long)]
         donation: Option<crate::donation::bch::BchDonation>,
         /// Mine at a remote SV2 pool instead of your own node: HOST:PORT of

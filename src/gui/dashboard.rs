@@ -68,8 +68,62 @@ pub fn show(ui: &mut egui::Ui, board: &Board, link: &Link) {
                         settings(ui, board, link);
                     }
                 });
+            // What: the token donations, under Advanced settings and their
+            // own Donation header, both closed until clicked.
+            // Why: the owner's rule (2026-12-12): the donation is one click
+            // deeper than any other setting, not on the dashboard itself.
+            // Look here if: the donation shows on the dashboard unopened.
+            egui::CollapsingHeader::new("Advanced settings")
+                .id_salt("dashboard-advanced")
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::CollapsingHeader::new("Donation")
+                        .id_salt("dashboard-donation")
+                        .default_open(false)
+                        .show(ui, |ui| donations(ui, board, link));
+                });
         });
     });
+}
+
+/// Each token's donation with its < > steps, as Left/Right in the
+/// terminal's Advanced settings.
+fn donations(ui: &mut egui::Ui, board: &Board, link: &Link) {
+    let can = board.live && !board.stopping;
+    egui::Grid::new("donations")
+        .num_columns(2)
+        .spacing([24.0, 8.0])
+        .show(ui, |ui| {
+            for (index, token) in board.tokens.iter().enumerate() {
+                ui.strong(&token.name);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(can, egui::Button::new("−"))
+                        .accessible_name(format!("Lower the {} donation", token.name))
+                        .clicked()
+                    {
+                        link.send(Control::Donation { index, up: false });
+                    }
+                    ui.monospace(
+                        token
+                            .donation
+                            .map_or_else(|| "reading".into(), |d| d.to_string()),
+                    );
+                    if ui
+                        .add_enabled(can, egui::Button::new("+"))
+                        .accessible_name(format!("Raise the {} donation", token.name))
+                        .clicked()
+                    {
+                        link.send(Control::Donation { index, up: true });
+                    }
+                });
+                ui.end_row();
+            }
+        });
+    ui.weak(
+        "A share of the mining work itself, in 0.5% steps. It applies to every GPU and rig \
+         and is saved to your profile when you stop.",
+    );
 }
 
 /// The session is starting: nothing has reported yet.
@@ -324,7 +378,7 @@ fn tokens(ui: &mut egui::Ui, board: &Board, link: &Link) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             egui::Grid::new("tokens")
-                .num_columns(if split { 7 } else { 6 })
+                .num_columns(if split { 6 } else { 5 })
                 .spacing([24.0, 8.0])
                 .striped(true)
                 .show(ui, |ui| {
@@ -334,7 +388,6 @@ fn tokens(ui: &mut egui::Ui, board: &Board, link: &Link) {
                     }
                     ui.strong("Hash rate");
                     ui.strong("Rewards");
-                    ui.strong("Donation");
                     ui.strong("State");
                     ui.strong("");
                     ui.end_row();
@@ -363,27 +416,6 @@ fn tokens(ui: &mut egui::Ui, board: &Board, link: &Link) {
                         ui.monospace(format_hash_rate(token.rate));
                         ui.monospace(token.rewards.to_string());
                         let can = board.live && !board.stopping;
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(can, egui::Button::new("−"))
-                                .accessible_name(format!("Lower the {} donation", token.name))
-                                .clicked()
-                            {
-                                link.send(Control::Donation { index, up: false });
-                            }
-                            ui.monospace(
-                                token
-                                    .donation
-                                    .map_or_else(|| "reading".into(), |d| d.to_string()),
-                            );
-                            if ui
-                                .add_enabled(can, egui::Button::new("+"))
-                                .accessible_name(format!("Raise the {} donation", token.name))
-                                .clicked()
-                            {
-                                link.send(Control::Donation { index, up: true });
-                            }
-                        });
                         ui.label(&token.state);
                         if token.runtime
                             && ui
