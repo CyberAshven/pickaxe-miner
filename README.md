@@ -101,6 +101,12 @@ server also takes `stratum-v2 serve --donation <percent>`. A change made while
 mining, up or down, is saved and needs a restart to apply. Other assets
 keep their own donation policies. Actual rewards depend on which work wins.
 
+Pickaxe is free software, and it stays that way: use it, study it, change it
+and share it. The donation is what keeps it cared for. If you build your own
+version without it, that is your right under the license. We only ask that
+your version carries a name of its own, so nobody mistakes it for the Pickaxe
+we look after ([NOTICE](NOTICE), term 3).
+
 ## ASICs and pools
 
 The ASIC server's workers page shows each device's own report, and Enter opens
@@ -460,4 +466,4 @@ edited by hand.
 
 ## License
 
-Pickaxe Miner is licensed under the [GNU Affero General Public License, version 3.0 only](LICENSE) (`AGPL-3.0-only`), with the additional terms in [NOTICE](NOTICE) under section 7 of that license: anyone who conveys Pickaxe or a work based on it, or runs a modified version for users over a network, keeps the attribution "Pickaxe Miner by CyberAshven" with a link to https://github.com/CyberAshven/pickaxe-miner in the program's notices (`--help`, the terminal Help screen, the window's Updates panel) and in the documentation of any product that ships it; a modified version is marked as changed and does not present itself as the official Pickaxe Miner. Third-party components and reference materials retain their respective licenses.
+Pickaxe Miner is licensed under the [GNU Affero General Public License, version 3.0 only](LICENSE) (`AGPL-3.0-only`), with the additional terms in [NOTICE](NOTICE) under section 7 of that license: anyone who conveys Pickaxe or a work based on it, or runs a modified version for users over a network, keeps the attribution "Pickaxe Miner by CyberAshven" with a link to https://github.com/CyberAshven/pickaxe-miner in the program's notices (`--help`, the terminal Help screen, the window's Updates panel) and in the documentation of any product that ships it; a modified version is marked as changed and does not present itself as the official Pickaxe Miner. A version that removes the donation or sets it below the minimum uses a name of its own, not Pickaxe. Third-party components and reference materials retain their respective licenses.
