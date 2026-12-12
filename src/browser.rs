@@ -97,7 +97,7 @@ pub fn describe_browser_work(
 pub struct BrowserMiner {
     engine: WgpuPhotonEngine,
     network: MiningNetwork,
-    payouts: [String; 3],
+    payouts: [String; 4],
     host_address: String,
     schedule: Schedule,
     recipient: Recipient,

@@ -748,9 +748,15 @@ fn recipients(
         return Err("set a payout address with --address (a P2PKH CashAddr)".into());
     }
     let payout = crate::config::validate_payout_address(cfg.network, &cfg.payout_address)?;
-    let addresses = deployment
+    // What: ELECTRIC pays the miner and the donation only, never a
+    // launcher's host fee.
+    // Why: the pot's covenant fixes these three recipients (`pot_redeem`), so
+    // a host's win could not be claimed from it; a host would need a new pot.
+    // Look here if: ELECTRIC is to pay a host fee.
+    let [miner, project, collaborator, _] = deployment
         .donation_policy(electric_donation(cfg))
         .payouts(cfg.network, &payout)?;
+    let addresses = [miner, project, collaborator];
     let mut locks = Vec::with_capacity(3);
     for address in &addresses {
         locks.push(crate::tx::cashaddr_to_p2pkh_locking(address)?);

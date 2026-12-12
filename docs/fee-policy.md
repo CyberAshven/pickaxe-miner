@@ -54,7 +54,30 @@ work. It is a fourth recipient, taken from the miner's share after the
 donation. No host address leaves that share with the miner. A host may raise
 the donation and cannot lower it. Anything above the default goes to the
 project donation address, as `TokenDonation::work_shares` already does.
-Desktop sessions do not set a host fee.
+
+A program that launches the desktop miner (such as a node's Mine button) may
+set a host fee too (`src/donation/host.rs`): `PICKAXE_HOST_ADDRESS` and
+`PICKAXE_HOST_FEE` (a percent), or `--host-address` and `--host-fee`, where
+a flag wins over the environment. Both are needed, or neither. It is set at
+each start and never saved, the miner cannot change it, and Advanced
+settings list it read-only. It is at most 10% (`MAX_HOST_FEE_BPS`), always
+out of the miner's share after the donation, and never lowers or touches the
+donation or its minimums; it must leave the miner a share. The address is
+checked for the session's network.
+
+- Solo PHOTON (alone or in a hash split): the host is the fourth work
+  recipient (`Policy::host`, `Schedule::with_host`) and its wins pay it
+  directly. The runtime rebuilds each winner for an authorized recipient,
+  the host included, and journals a host win as `direct_host`.
+- BCH solo on the ASIC server, from your own node's templates: the host takes
+  the pool fee's coinbase output (`PoolFee` in coinbase mode), its percent of
+  what the donation leaves. Merge-mined tokens take it in their fee slot, as
+  from a pool fee ([merge-mining.md](merge-mining.md)).
+- ELECTRIC does not pay it: its pot's covenant pays only the miner and the
+  two donation addresses (`pot_redeem`), so a host's win could not be claimed
+  from the miner's pot.
+- Everywhere else (a rig, a coordinator, a pool, joining a pool, P2Pool) it
+  is not applied, and Advanced settings say `not used in this mode`.
 
 The runtime independently rebuilds each winner for an authorized recipient and
 journals the exact transaction before broadcast. Recovery uses those bytes even

@@ -356,6 +356,24 @@ fn serve(
         return Ok(());
     }
     let serving = node.is_some() || header_work.is_some();
+    // What: a launcher's host fee applies to BCH solo from your own node's
+    // templates only: never at a pool, a public pool, your own P2Pool, under
+    // Job Declaration or for an ASIC-exclusive token. There it is listed as
+    // not used, without an error, since a launcher sets it for every mode.
+    // Why: the owner's rule (2026-12-12).
+    // Look here if: a host fee is paid outside BCH solo, or refused there.
+    let host_solo = public.is_none()
+        && pools.is_empty()
+        && own_p2pool.is_none()
+        && header_work.is_none()
+        && !declaring
+        && node.is_some();
+    let host = if host_solo {
+        crate::donation::host::for_session(config.network)?
+    } else {
+        None
+    };
+    let host_shown = crate::donation::host::HostShown::current(host);
     // The node's client and version, such as "Bitcoin Cash Node 29.1.0",
     // for check-node, the dashboard and the saved status.
     let node_client = node
@@ -663,6 +681,7 @@ fn serve(
                 default,
             )
         }),
+        host: host_shown.clone(),
     });
     if stop_asked() {
         return Ok(());
@@ -783,6 +802,7 @@ fn serve(
                 pool_tag: pool_tag.clone(),
                 legacy_sources,
                 public: public.clone(),
+                host,
                 donation: donation.clone(),
                 tokens: tokens.clone(),
                 relay_journal_path: Some(config_path.with_extension("sv2-relay-blocks.json")),
@@ -903,10 +923,12 @@ fn serve(
     let result = (|| {
         if terminal.is_none() && view.is_none() {
             // The pool's identity may be a payout address: never printed.
-            println!(
-                "{}",
-                serde_json::json!({"listen":bound.map(|address| address.to_string()),"sv1_listen":sv1_bound.map(|address| address.to_string()),"tp_listen":tp_bound.map(|address| address.to_string()),"authority":authority,"upstream":pool_address,"network":config.network.as_str(),"connect":connect_json(&connect_lines(bound, sv1_bound, authority.as_deref(), interfaces)),"templates":template_lines(tp_bound, interfaces).iter().map(|line| line.url.clone()).collect::<Vec<_>>()})
-            );
+            let mut started = serde_json::json!({"listen":bound.map(|address| address.to_string()),"sv1_listen":sv1_bound.map(|address| address.to_string()),"tp_listen":tp_bound.map(|address| address.to_string()),"authority":authority,"upstream":pool_address,"network":config.network.as_str(),"connect":connect_json(&connect_lines(bound, sv1_bound, authority.as_deref(), interfaces)),"templates":template_lines(tp_bound, interfaces).iter().map(|line| line.url.clone()).collect::<Vec<_>>()});
+            // The launcher's host fee, once, when one was set.
+            if let Some(host) = &host_shown {
+                started["host_fee"] = serde_json::json!(host.to_string());
+            }
+            println!("{started}");
         }
         let mut device_offset = 0usize;
         let mut setting_error = None;
@@ -1784,6 +1806,8 @@ struct Started {
         crate::donation::TokenDonation,
         crate::donation::TokenDonation,
     )>,
+    /// A launcher's host fee: paid in BCH solo, else not used.
+    host: Option<crate::donation::host::HostShown>,
 }
 
 /// Thousands separators in a difficulty for the start lines: 200,000.
@@ -1801,8 +1825,9 @@ fn grouped(difficulty: u64) -> String {
 
 /// What: the server's start values for its Advanced page: listening
 /// addresses, the start difficulty and the vardiff rule, the pool's name, a
-/// public pool's fee, and the pools joined. It never shows an address or key:
-/// the fee says "your payout address" or "another address".
+/// public pool's fee, the pools joined and a launcher's host fee. It never
+/// shows an address or key but the host fee's, which the launcher chose: the
+/// pool fee says "your payout address" or "another address".
 /// Why: these are set in the setup or on the command line, and apply after a
 /// restart; the operator could not see them on a running server.
 /// Look here if: the Advanced page shows a wrong start value or an address.
@@ -1895,6 +1920,9 @@ fn started_text(started: &Started) -> String {
                 "another address"
             }
         ));
+    }
+    if let Some(host) = &started.host {
+        text.push_str(&format!("Host fee  {host}\n"));
     }
     if let Some(accept) = started.job_declaration {
         let modes = match accept {
@@ -5382,6 +5410,7 @@ mod tests {
                         fallbacks: None,
                         declaring: None,
                         token: None,
+                        host: None,
                     }),
                 )
             })
@@ -5442,8 +5471,38 @@ mod tests {
             fallbacks: None,
             declaring: Some(crate::cli::JobDeclarationMode::Coinbase),
             token: None,
+            host: None,
         });
         assert!(joined.contains("pool.example:3336 → b1.example:3336 (in failover order)"));
+        // A launcher's host fee: paid in solo, else not used; no line
+        // without one.
+        assert!(!joined.contains("Host fee"));
+        let host = "bchtest:qrzq5f9ltv70u4su7d40agd4nlnp8qlgqcma6x2tvp";
+        let hosted = |shown| {
+            started_text(&Started {
+                sv2: Some("0.0.0.0:3336".parse().unwrap()),
+                sv1: None,
+                templates: None,
+                start_difficulty: 4096,
+                join_start_difficulty: None,
+                pool_tag: String::new(),
+                pools: None,
+                custom_user: false,
+                fee: None,
+                job_declaration: None,
+                fallbacks: None,
+                declaring: None,
+                token: None,
+                host: Some(shown),
+            })
+        };
+        assert!(hosted(crate::donation::host::HostShown::Used {
+            bps: 250,
+            address: host.into(),
+        })
+        .contains(&format!("Host fee  2.5% · {host}\n")));
+        assert!(hosted(crate::donation::host::HostShown::NotUsed)
+            .contains("Host fee  not used in this mode\n"));
         assert!(joined.contains("username: your own"));
         assert!(!joined.contains("Start difficulty"));
         // A configured start difficulty is the difficulty translated devices
@@ -5465,6 +5524,7 @@ mod tests {
                 fallbacks: None,
                 declaring: None,
                 token: None,
+                host: None,
             }
         });
         assert!(
@@ -5495,6 +5555,7 @@ mod tests {
                 crate::donation::TokenDonation::from_bps(200),
                 crate::donation::TokenDonation::from_bps(150),
             )),
+            host: None,
         });
         // A token's donation, apart from the BCH donation.
         assert!(

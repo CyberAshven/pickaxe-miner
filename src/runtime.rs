@@ -649,6 +649,13 @@ struct PendingSubmission {
     resulting_baton_value_sats: u64,
     miner_token_amount: u128,
     donation_token_amount: u128,
+    /// A launcher's host win (`direct_host`); absent in every other journal.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    host_token_amount: u128,
+}
+
+fn is_zero(amount: &u128) -> bool {
+    *amount == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -943,6 +950,7 @@ impl PendingSubmission {
             resulting_baton_value_sats: settlement.baton_output_value_sats,
             miner_token_amount: settlement.miner_token_amount,
             donation_token_amount: settlement.donation_token_amount,
+            host_token_amount: 0,
         };
         pending.validate()?;
         Ok(pending)
@@ -998,6 +1006,11 @@ impl PendingSubmission {
             } else {
                 0
             },
+            host_token_amount: if recipient == crate::donation::Recipient::Host {
+                amount
+            } else {
+                0
+            },
         };
         pending.validate()?;
         Ok(pending)
@@ -1008,7 +1021,7 @@ impl PendingSubmission {
             && matches!(self.network.as_deref(), Some("mainnet" | "chipnet"))
             && matches!(
                 self.mode.as_deref(),
-                Some("direct_miner" | "direct_project" | "direct_collaborator")
+                Some("direct_miner" | "direct_project" | "direct_collaborator" | "direct_host")
             )
     }
 
@@ -1069,15 +1082,22 @@ impl PendingSubmission {
                 || self.settlement_hex != self.parent_hex
                 || (self.mode.as_deref() == Some("direct_miner") && self.donation_token_amount != 0)
                 || (self.mode.as_deref() != Some("direct_miner") && self.miner_token_amount != 0)
+                || (self.mode.as_deref() == Some("direct_host")) != (self.host_token_amount != 0)
+                || (self.mode.as_deref() == Some("direct_host") && self.donation_token_amount != 0)
             {
                 return Err("invalid direct-reward journal".into());
             }
-        } else if self.network.is_some() || self.mode.is_some() || self.funding_outpoint.is_some() {
+        } else if self.network.is_some()
+            || self.mode.is_some()
+            || self.funding_outpoint.is_some()
+            || self.host_token_amount != 0
+        {
             return Err("legacy mainnet journal cannot select chipnet funding".into());
         }
         let reward_amount = self
             .miner_token_amount
             .checked_add(self.donation_token_amount)
+            .and_then(|amount| amount.checked_add(self.host_token_amount))
             .ok_or("pending submission reward token amount overflow")?;
         let expected_donation =
             reward_amount.saturating_mul(u128::from(crate::config::DONATION_BPS)) / 10_000;
@@ -1430,7 +1450,7 @@ impl ResolvedSubmission {
                 || !matches!(self.network.as_deref(), Some("mainnet" | "chipnet"))
                 || !matches!(
                     self.mode.as_deref(),
-                    Some("direct_miner" | "direct_project" | "direct_collaborator")
+                    Some("direct_miner" | "direct_project" | "direct_collaborator" | "direct_host")
                 )
                 || self.funding_outpoint.is_some()
                 || self.parent_txid != self.settlement_txid))
@@ -2423,15 +2443,9 @@ fn prepare_submission_for_network(
     // A public GPU pool's winner pays the rig it came from (or
     // the operator in a fee window); the coordinator checked that address.
     let miner = winner.payout.as_deref().unwrap_or(&cfg.payout_address);
-    let payouts = policy.payouts(cfg.network, miner)?;
     let deployment = cfg.token.photon_deployment(cfg.network);
     let mut accepted = None;
-    for (recipient, payout) in crate::donation::Recipient::ALL.into_iter().zip(payouts) {
-        if recipient != crate::donation::Recipient::Miner
-            && policy.scheme.work()[recipient as usize - 1] == 0
-        {
-            continue;
-        }
+    for (recipient, payout) in policy.authorized(cfg.network, miner)? {
         if validate_verified_parent_to(winner, live, &payout, deployment).is_ok() {
             accepted = Some(recipient);
             break;
@@ -2441,9 +2455,12 @@ fn prepare_submission_for_network(
         accepted.ok_or("verified winner does not match an authorized payout and current job")?;
     let amount =
         tx::t2_parent_reward_amount(&winner.transaction, live.token_amount, live.reward_raw)?;
-    let split = policy.scheme.split_reward(amount, recipient)?;
-    if split[recipient as usize] != amount {
-        return Err("direct reward cannot split outputs".into());
+    // A host's win is its own work, paid whole: no reward split applies.
+    if recipient != crate::donation::Recipient::Host {
+        let split = policy.scheme.split_reward(amount, recipient)?;
+        if split[recipient as usize] != amount {
+            return Err("direct reward cannot split outputs".into());
+        }
     }
     let pending = PendingSubmission::from_direct(winner, live, cfg, recipient)?;
     pending.persist_new(journal_path)?;
@@ -3009,6 +3026,9 @@ pub struct RuntimeSnapshot {
     // Look here if: a donation change reaches the running GPUs or rigs, or is
     // lost at the next start.
     pub next_donation: Option<crate::donation::TokenDonation>,
+    /// The launcher's host fee as Advanced settings lists it: this session's,
+    /// or "not used" by a coordinator. `None` when no launcher set one.
+    pub host_fee: Option<crate::donation::host::HostShown>,
     /// The first mining GPU; `gpus` lists every one.
     pub gpu_backend: String,
     pub gpu_device: u32,
@@ -3203,6 +3223,12 @@ impl RuntimeSupervisor {
         if cfg.payout_address.trim().is_empty() {
             return Err("mining payout address is required".into());
         }
+        // The launcher's host fee: a solo session's, never a coordinator's.
+        if rigs.is_none() {
+            cfg.apply_launcher_host()?;
+        } else {
+            cfg.host_fee = None;
+        }
         require_complete_live_winner_lifecycle()?;
 
         let sources = SourceCatalog::configured(&cfg)?;
@@ -3265,6 +3291,7 @@ impl RuntimeSupervisor {
         let initial_snapshot = RuntimeSnapshot {
             state: SupervisorState::Mining,
             network: cfg.network,
+            host_fee: crate::donation::host::HostShown::current(cfg.host_fee),
             fee_scheme: cfg.fee_policy().scheme,
             gpu_backend: gpus
                 .first()
@@ -5396,7 +5423,7 @@ mod tests {
     fn throughput_stats(candidates: u64, state: MiningState, average_rate: f64) -> SearchStats {
         SearchStats {
             candidates,
-            work_candidates: [0; 3],
+            work_candidates: [0; 4],
             batches: 0,
             intensity: 100,
             state,
@@ -5753,6 +5780,110 @@ mod tests {
             mining_payout,
             journal,
         )
+    }
+
+    // What: with a launcher's host fee, a winner that pays the host is
+    // rebuilt for it, journaled as `direct_host` with its exact bytes and
+    // read back; without the host fee, or to an address no recipient has,
+    // the same kind of winner is refused.
+    // Look here if: `Policy::authorized` or the `direct_host` journal changes.
+    #[test]
+    fn a_host_win_is_journaled_and_an_unknown_payout_is_refused() {
+        use num_bigint::BigUint;
+        let network = MiningNetwork::Mainnet;
+        let (mut cfg, mut job, _, _, _, journal) = preflight_fixture();
+        job.age = 0;
+        job.relay_fee_sats_per_kb = 1_000;
+        let target: BigUint = (BigUint::from(1u32) << 253u32) * 144u32 / 143u32 * 143u32 / 144u32;
+        let mut le = target.to_bytes_le();
+        le.resize(32, 0);
+        job.target_le_hex = hex::encode(le);
+        let host_address =
+            crate::tx::p2pkh_hash_to_cashaddr_for_network(&[0x56; 20], network).unwrap();
+        let host = crate::donation::host::HostRequest {
+            address: host_address.clone(),
+            bps: 250,
+        }
+        .for_network(network)
+        .unwrap();
+        let deployment = cfg.token.photon_deployment(network);
+        let secret = [1u8; 32]; // Synthetic offline signer, never a reward key.
+        let public = secp256k1::PublicKey::from_secret_key(
+            &secp256k1::SecretKey::from_secret_bytes(secret).unwrap(),
+        )
+        .serialize();
+        let sign_to = |payout: &str, generation_id: u64| {
+            let context = tx::ReferenceJobContext {
+                prev_txid: job.baton_txid.clone(),
+                prev_vout: job.baton_vout,
+                age: job.age,
+                target_le_hex: job.target_le_hex.clone(),
+                contract_value_sats: job.baton_value_sats,
+                relay_fee_sats_per_kb: job.relay_fee_sats_per_kb,
+                contract_token_amount: job.token_amount,
+                reward_raw: job.reward_raw,
+            };
+            (0..1024)
+                .find_map(|nonce| {
+                    let message = tx::photon_message_sha256(nonce, &job.target_le_hex).unwrap();
+                    let signature = crate::crypto::bch_schnorr_sign(&secret, &message).unwrap();
+                    tx::apply_reference_signature_for_deployment(
+                        &context,
+                        payout,
+                        &hex::encode(public),
+                        nonce,
+                        &hex::encode(signature),
+                        deployment,
+                    )
+                    .ok()
+                    .map(|transaction| VerifiedWinner {
+                        generation_id,
+                        height: job.height,
+                        baton_txid: job.baton_txid.clone(),
+                        baton_vout: job.baton_vout,
+                        job_reward_raw: job.reward_raw,
+                        nonce,
+                        public_key: public,
+                        signature,
+                        digest: crate::search::hash256(&transaction),
+                        transaction,
+                        payout: None,
+                    })
+                })
+                .expect("a winner under the test target")
+        };
+        let settlement = SettlementState::new(cfg.generation_id, &job).unwrap();
+        let to_host = sign_to(&host_address, cfg.generation_id);
+        // Without a host fee the host's address is no recipient.
+        assert!(
+            prepare_submission_for_network(&to_host, &cfg, &job, &settlement, &journal).is_err()
+        );
+        cfg.host_fee = Some(host);
+        let pending =
+            prepare_submission_for_network(&to_host, &cfg, &job, &settlement, &journal).unwrap();
+        assert_eq!(pending.mode.as_deref(), Some("direct_host"));
+        assert_eq!(pending.host_token_amount, job.reward_raw);
+        assert_eq!(pending.miner_token_amount, 0);
+        assert_eq!(pending.donation_token_amount, 0);
+        assert_eq!(pending.parent_hex, hex::encode(&to_host.transaction));
+        assert!(pending.is_direct());
+        assert_eq!(PendingSubmission::load(&journal).unwrap().unwrap(), pending);
+        // A host journal cannot claim another recipient's amounts.
+        let mut wrong = pending.clone();
+        wrong.donation_token_amount = wrong.host_token_amount;
+        wrong.host_token_amount = 0;
+        assert!(wrong.validate().is_err());
+        let mut wrong = pending.clone();
+        wrong.mode = Some("direct_project".into());
+        assert!(wrong.validate().is_err());
+        let _ = std::fs::remove_file(&journal);
+        // A payout no recipient has is refused, host fee or not.
+        let stranger = crate::tx::p2pkh_hash_to_cashaddr_for_network(&[0x99; 20], network).unwrap();
+        let unknown = sign_to(&stranger, cfg.generation_id);
+        assert!(
+            prepare_submission_for_network(&unknown, &cfg, &job, &settlement, &journal).is_err()
+        );
+        assert!(!journal.exists());
     }
 
     #[test]
@@ -7434,6 +7565,7 @@ mod tests {
             resulting_baton_value_sats: 10_000,
             miner_token_amount: 98,
             donation_token_amount: 2,
+            host_token_amount: 0,
         };
 
         let mut exact = job.clone();
@@ -7597,6 +7729,7 @@ mod tests {
             resulting_baton_value_sats: 1,
             miner_token_amount: 98,
             donation_token_amount: 2,
+            host_token_amount: 0,
         };
         let at = |txid: &str, vout: u32| {
             let mut live = job.clone();
@@ -7969,6 +8102,7 @@ mod tests {
             resulting_baton_value_sats: 10_000,
             miner_token_amount: 98,
             donation_token_amount: 2,
+            host_token_amount: 0,
         };
 
         let unique = format!(
@@ -8238,6 +8372,7 @@ mod tests {
             resulting_baton_value_sats: 10_000,
             miner_token_amount: 98,
             donation_token_amount: 2,
+            host_token_amount: 0,
         };
         assert!(pending.expected_baton_is_current(&job));
 
@@ -8337,6 +8472,7 @@ mod tests {
             resulting_baton_value_sats: job.baton_value_sats - 1_500,
             miner_token_amount: job.reward_raw,
             donation_token_amount: 0,
+            host_token_amount: 0,
         }
     }
 

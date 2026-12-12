@@ -204,10 +204,12 @@ impl Deployment {
             MiningNetwork::Mainnet => Policy {
                 scheme: Scheme::Work(donation.work_shares(DONATION_DEFAULT, [200, 200])),
                 addresses: [DONATION_ADDRESS, SHREC_DONATION_ADDRESS],
+                host: None,
             },
             MiningNetwork::Chipnet => Policy {
                 scheme: Scheme::Work(donation.work_shares(DONATION_DEFAULT, [400, 0])),
                 addresses: [CHIPNET_DONATION_ADDRESS, CHIPNET_DONATION_ADDRESS],
+                host: None,
             },
         }
     }
@@ -1032,9 +1034,8 @@ mod tests {
     fn recipients(network: MiningNetwork) -> [Vec<u8>; 3] {
         let policy = Deployment::mainnet().donation_policy(None);
         let miner = crate::tx::p2pkh_hash_to_cashaddr_for_network(&MINER, network).unwrap();
-        policy
-            .payouts(network, &miner)
-            .unwrap()
+        let [miner, project, collaborator, _] = policy.payouts(network, &miner).unwrap();
+        [miner, project, collaborator]
             .map(|address| crate::tx::cashaddr_to_p2pkh_locking(&address).unwrap())
     }
 

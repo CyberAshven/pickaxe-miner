@@ -37,6 +37,24 @@ pub(super) struct Tokens {
     intensity: u8,
     paused: bool,
     photon: Option<RuntimeSnapshot>,
+    /// The launcher's host fee when this session has no PHOTON to carry it:
+    /// ELECTRIC never pays one.
+    host_launched: bool,
+}
+
+/// The host fee line of Advanced settings (`host::gpu_session_value`).
+fn host_line(tokens: &Tokens) -> Option<String> {
+    let photon = tokens
+        .split
+        .iter()
+        .find_map(|row| row.runtime.as_ref())
+        .and_then(|runtime| runtime.host_fee.clone());
+    crate::donation::host::gpu_session_value(
+        photon,
+        tokens.electric.is_some(),
+        tokens.host_launched,
+    )
+    .map(|value| format!("Host fee   {value}"))
 }
 
 /// Shows token sessions in place of this dashboard: the desktop window
@@ -274,6 +292,7 @@ pub fn run_miners(
             intensity,
             paused,
             photon: snapshots.first().cloned(),
+            host_launched: crate::donation::host::launcher().is_some(),
         });
         state.record_frame(snapshots.first(), Instant::now());
         if last_draw.elapsed() >= DRAW_INTERVAL {
@@ -894,6 +913,7 @@ fn render_miners(frame: &mut Frame<'_>, state: &TuiState) {
         if !tokens.layout.is_empty() {
             lines.push(Line::from(format!("GPU allocation: {}", tokens.layout)));
         }
+        lines.extend(host_line(tokens).map(Line::from));
         lines.push(Line::from(
             "Token, GPUs, servers, nodes: set in setup · restart to apply",
         ));
@@ -1353,6 +1373,7 @@ pub(super) mod tests {
             intensity: 80,
             paused: false,
             photon: None,
+            host_launched: false,
         });
         for i in 0..HISTORY_CAP {
             let variation = (i as f64 / 19.0).sin() * 25e6;
@@ -1486,6 +1507,50 @@ pub(super) mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn advanced_settings_list_the_host_fee_photon_pays_and_electric_does_not() {
+        use crate::donation::host::HostShown;
+        let host = "bchtest:qrzq5f9ltv70u4su7d40agd4nlnp8qlgqcma6x2tvp";
+        let mut state = fixture();
+        state.advanced_mode = true;
+        let text = |state: &TuiState| -> String {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 48)).unwrap();
+            terminal.draw(|frame| render_miners(frame, state)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+        // No launcher host fee: no line.
+        assert!(!text(&state).contains("Host fee"));
+        // A split: PHOTON pays it, ELECTRIC does not.
+        let tokens = state.tokens.as_mut().unwrap();
+        tokens.split[0].runtime.as_mut().unwrap().host_fee = Some(HostShown::Used {
+            bps: 250,
+            address: host.into(),
+        });
+        let shown = text(&state);
+        assert!(
+            shown.contains(&format!(
+                "Host fee   2.5% · {host} · PHOTON only, not used for ELECTRIC"
+            )),
+            "{shown}"
+        );
+        // ELECTRIC alone.
+        let tokens = state.tokens.as_mut().unwrap();
+        tokens.split.retain(|row| row.runtime.is_none());
+        tokens.host_launched = true;
+        let shown = text(&state);
+        assert!(
+            shown.contains("Host fee   not used in this mode"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Show"), "{shown}");
     }
 
     #[test]

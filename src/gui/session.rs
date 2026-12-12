@@ -117,6 +117,9 @@ pub struct Board {
     /// The first runtime token's state: height, baton, source.
     pub runtime: Option<RuntimeSnapshot>,
     pub electric: Option<Summary>,
+    /// A launcher set a host fee (`donation::host`); PHOTON's runtime says
+    /// whether it pays it.
+    pub host_launched: bool,
     pub intensity: u8,
     pub paused: bool,
     pub pending: bool,
@@ -455,6 +458,7 @@ impl Reading {
         board.telemetry = self.telemetry;
         board.runtime = self.runtime;
         board.electric = self.electric;
+        board.host_launched = crate::donation::host::launcher().is_some();
         board.intensity = self.intensity;
         board.pending = self.pending;
         board.stopping = stopping;
