@@ -17,9 +17,33 @@ use stratum_core::bitcoin::{consensus, Block};
 // Operational storage bounds, not BCH consensus block-size limits. Fail closed
 // before ACK if storage is exhausted; never drop an acknowledged pending block.
 const MAX_PENDING: usize = 64;
-const MAX_BLOCK_BYTES: usize = 64 * 1024 * 1024;
-const MAX_FILE_BYTES: u64 = (MAX_BLOCK_BYTES as u64) * 2 + 1024 * 1024;
 const MAX_RECEIPTS: usize = 1024;
+
+// The journal's block bound
+// What: a saved block may be as large as the largest block size limit a
+// template of the node has named, rounded up to a 64 MiB step and never below
+// 64 MiB. The pending blocks together hold at most one such block in hex, and
+// the file that plus 1 MiB. A bound above 64 MiB is saved in the journal
+// (`block_limit`) with the first block that needs it.
+// Why: BCH's block size limit follows ABLA (CHIP-2023-04) and has no fixed
+// top, so a fixed bound would one day refuse a valid solved block before ACK.
+// Look here if: a solved block is refused as over the journal budget.
+const BLOCK_LIMIT_STEP: u64 = 64 * 1024 * 1024;
+/// A block travels in one P2P message, whose length field is 32 bits.
+const MAX_BLOCK_LIMIT: u64 = 1 << 32;
+
+/// The bound for blocks of a template with `size_limit`.
+fn block_bound(size_limit: u64) -> u64 {
+    size_limit
+        .clamp(1, MAX_BLOCK_LIMIT)
+        .div_ceil(BLOCK_LIMIT_STEP)
+        .saturating_mul(BLOCK_LIMIT_STEP)
+}
+
+/// The largest journal file for a block bound.
+fn file_bound(block_limit: u64) -> u64 {
+    block_limit * 2 + 1024 * 1024
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +71,25 @@ struct State {
     completed: Vec<String>,
     accepted: u64,
     rejected: u64,
+    /// The block bound once a template's limit passed 64 MiB; absent below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block_limit: Option<u64>,
+}
+
+impl State {
+    fn block_limit(&self) -> u64 {
+        self.block_limit.unwrap_or(BLOCK_LIMIT_STEP)
+    }
+
+    /// This state with its bound raised for a template's `size_limit`.
+    fn raised(&self, size_limit: u64) -> Self {
+        let mut next = self.clone();
+        let bound = block_bound(size_limit);
+        if bound > next.block_limit() {
+            next.block_limit = Some(bound);
+        }
+        next
+    }
 }
 
 // No Debug: blocks contain the configured payout script.
@@ -204,16 +247,25 @@ impl Journal {
         let state = if path.exists() {
             config::restrict_private_config(path).map_err(|_| "cannot protect block journal")?;
             let mut bytes = Vec::new();
+            // A journal written under a raised bound is larger than the
+            // 64 MiB one; its own `block_limit` is checked once it is read.
             File::open(path)
                 .map_err(|_| "cannot open block journal")?
-                .take(MAX_FILE_BYTES + 1)
+                .take(file_bound(MAX_BLOCK_LIMIT) + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|_| "cannot read block journal")?;
-            if bytes.len() as u64 > MAX_FILE_BYTES {
-                return Err("block journal exceeds storage budget".into());
-            }
             let mut state: State = serde_json::from_slice(&bytes)
                 .map_err(|_| "invalid block journal; refusing to replace it")?;
+            if state.block_limit.is_some_and(|limit| {
+                limit <= BLOCK_LIMIT_STEP
+                    || limit > MAX_BLOCK_LIMIT
+                    || !limit.is_multiple_of(BLOCK_LIMIT_STEP)
+            }) {
+                return Err("invalid block journal; refusing to replace it".into());
+            }
+            if bytes.len() as u64 > file_bound(state.block_limit()) {
+                return Err("block journal exceeds storage budget".into());
+            }
             let legacy = legacy.contains(&state.context);
             if state.version != 1 || (state.context != context && !legacy) {
                 return Err(
@@ -233,6 +285,7 @@ impl Journal {
                 completed: Vec::new(),
                 accepted: 0,
                 rejected: 0,
+                block_limit: None,
             }
         };
         validate_state(&state, network, &binding)?;
@@ -268,17 +321,21 @@ impl Journal {
             return Err("cannot journal a non-block share".into());
         }
         let bytes = share.template.block(&share.coinbase, share.header)?;
+        let next = self.state.raised(share.template.size_limit);
         let (payout, scripts) = match &self.binding {
             JournalBinding::Payout { payout, scripts } => (payout, scripts),
             JournalBinding::Declared => {
-                let hash = validate_block(&bytes, None)?;
-                return self.push(PendingBlock {
-                    hash,
-                    block: hex::encode(bytes),
-                    payout: None,
-                    miner: None,
-                    operator: None,
-                });
+                let hash = validate_block(&bytes, None, next.block_limit())?;
+                return self.push(
+                    next,
+                    PendingBlock {
+                        hash,
+                        block: hex::encode(bytes),
+                        payout: None,
+                        miner: None,
+                        operator: None,
+                    },
+                );
             }
             JournalBinding::Relay => {
                 return Err("the relay journal takes relayed blocks only".into())
@@ -291,56 +348,73 @@ impl Journal {
             miner.as_deref(),
             share.operator.as_deref(),
         )?;
-        let hash = validate_block(&bytes, Some((scripts.as_slice(), Some(share.payout))))?;
-        self.push(PendingBlock {
-            hash,
-            block: hex::encode(bytes),
-            payout: Some(share.payout),
-            miner,
-            operator: share.operator.clone(),
-        })
+        let hash = validate_block(
+            &bytes,
+            Some((scripts.as_slice(), Some(share.payout))),
+            next.block_limit(),
+        )?;
+        self.push(
+            next,
+            PendingBlock {
+                hash,
+                block: hex::encode(bytes),
+                payout: Some(share.payout),
+                miner,
+                operator: share.operator.clone(),
+            },
+        )
     }
 
     /// Saves a block found on a Full-Template declared job
-    /// (a client's share, or its PushSolution); false when it is already
-    /// saved. Only a JD journal takes them.
-    pub fn enqueue_declared(&mut self, bytes: &[u8]) -> Result<bool, String> {
+    /// (a client's share, or its PushSolution) from a template with
+    /// `size_limit`; false when it is already saved. Only a JD journal takes
+    /// them.
+    pub fn enqueue_declared(&mut self, bytes: &[u8], size_limit: u64) -> Result<bool, String> {
         if !matches!(self.binding, JournalBinding::Declared) {
             return Err("declared blocks go to the JD journal".into());
         }
-        let hash = validate_block(bytes, None)?;
-        self.push(PendingBlock {
-            hash,
-            block: hex::encode(bytes),
-            payout: None,
-            miner: None,
-            operator: None,
-        })
+        let next = self.state.raised(size_limit);
+        let hash = validate_block(bytes, None, next.block_limit())?;
+        self.push(
+            next,
+            PendingBlock {
+                hash,
+                block: hex::encode(bytes),
+                payout: None,
+                miner: None,
+                operator: None,
+            },
+        )
     }
 
-    /// Saves a block a Template Distribution client found;
-    /// false when it is already saved. Only the relay journal takes them.
-    pub fn enqueue_relayed(&mut self, bytes: &[u8]) -> Result<bool, String> {
+    /// Saves a block a Template Distribution client found on a template with
+    /// `size_limit`; false when it is already saved. Only the relay journal
+    /// takes them.
+    pub fn enqueue_relayed(&mut self, bytes: &[u8], size_limit: u64) -> Result<bool, String> {
         if !matches!(self.binding, JournalBinding::Relay) {
             return Err("relayed blocks go to the relay journal".into());
         }
-        let hash = validate_block(bytes, None)?;
-        self.push(PendingBlock {
-            hash,
-            block: hex::encode(bytes),
-            payout: None,
-            miner: None,
-            operator: None,
-        })
+        let next = self.state.raised(size_limit);
+        let hash = validate_block(bytes, None, next.block_limit())?;
+        self.push(
+            next,
+            PendingBlock {
+                hash,
+                block: hex::encode(bytes),
+                payout: None,
+                miner: None,
+                operator: None,
+            },
+        )
     }
 
-    fn push(&mut self, block: PendingBlock) -> Result<bool, String> {
+    /// Saves `block` in `next`, this journal's state with any raised bound.
+    fn push(&mut self, mut next: State, block: PendingBlock) -> Result<bool, String> {
         if self.state.completed.contains(&block.hash)
             || self.state.pending.iter().any(|b| b.hash == block.hash)
         {
             return Ok(false);
         }
-        let mut next = self.state.clone();
         next.pending.push(block);
         // Existing entries were checked at load/enqueue. Do not hash every
         // stored full block again while another device waits to journal work.
@@ -374,7 +448,7 @@ impl Journal {
 
     fn persist(&self, state: &State) -> Result<(), String> {
         let bytes = serde_json::to_vec(state).map_err(|_| "cannot encode block journal")?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
+        if bytes.len() as u64 > file_bound(state.block_limit()) {
             return Err("block journal exceeds storage budget".into());
         }
         let temp = self
@@ -478,7 +552,7 @@ fn validate_state(
         total = total
             .checked_add(pending.block.len())
             .ok_or("block journal size overflow")?;
-        if total > MAX_BLOCK_BYTES * 2 {
+        if total as u64 > state.block_limit() * 2 {
             return Err("pending blocks exceed journal storage budget".into());
         }
         let bytes = hex::decode(&pending.block).map_err(|_| "invalid journal block encoding")?;
@@ -490,7 +564,11 @@ fn validate_state(
                     pending.miner.as_deref(),
                     pending.operator.as_deref(),
                 )?;
-                validate_block(&bytes, Some((scripts.as_slice(), pending.payout)))?
+                validate_block(
+                    &bytes,
+                    Some((scripts.as_slice(), pending.payout)),
+                    state.block_limit(),
+                )?
             }
             // A relayed or declared block names no payout.
             JournalBinding::Relay | JournalBinding::Declared => {
@@ -498,7 +576,7 @@ fn validate_state(
                 {
                     return Err("invalid relayed journal block".into());
                 }
-                validate_block(&bytes, None)?
+                validate_block(&bytes, None, state.block_limit())?
             }
         };
         if hash != pending.hash || !seen.insert(pending.hash.clone()) {
@@ -517,7 +595,7 @@ fn validate_limits(state: &State) -> Result<(), String> {
         .iter()
         .try_fold(0usize, |sum, block| sum.checked_add(block.block.len()))
         .ok_or("block journal size overflow")?;
-    if total > MAX_BLOCK_BYTES * 2 {
+    if total as u64 > state.block_limit() * 2 {
         return Err("pending blocks exceed journal storage budget".into());
     }
     Ok(())
@@ -525,12 +603,14 @@ fn validate_limits(state: &State) -> Result<(), String> {
 
 /// The block's hash after its checks. `expected` holds the payout scripts
 /// and policy a block of this server must pay; a relayed block
-/// has none, and its coinbase's outputs are the client's.
+/// has none, and its coinbase's outputs are the client's. `block_limit` is
+/// the journal's bound (`block_bound`).
 fn validate_block(
     bytes: &[u8],
     expected: Option<(&[Vec<u8>], Option<BchPayout>)>,
+    block_limit: u64,
 ) -> Result<String, String> {
-    if bytes.len() > MAX_BLOCK_BYTES {
+    if bytes.len() as u64 > block_limit {
         return Err("block exceeds journal storage budget".into());
     }
     let block: Block =
@@ -669,4 +749,23 @@ fn failed_journal_initialization_releases_the_owned_lock() {
     assert!(Journal::open_relay(&path, MiningNetwork::Chipnet).is_err());
     drop(recovered);
     assert!(Journal::open_relay(&path, MiningNetwork::Chipnet).is_ok());
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::{block_bound, BLOCK_LIMIT_STEP, MAX_BLOCK_LIMIT};
+
+    #[test]
+    fn block_bound_rounds_up_to_a_step_between_64_mib_and_4_gib() {
+        let step = BLOCK_LIMIT_STEP;
+        assert_eq!(block_bound(0), step);
+        assert_eq!(block_bound(32_000_000), step);
+        assert_eq!(block_bound(step - 1), step);
+        assert_eq!(block_bound(step), step);
+        assert_eq!(block_bound(step + 1), 2 * step);
+        assert_eq!(block_bound(MAX_BLOCK_LIMIT - 1), MAX_BLOCK_LIMIT);
+        assert_eq!(block_bound(MAX_BLOCK_LIMIT), MAX_BLOCK_LIMIT);
+        assert_eq!(block_bound(MAX_BLOCK_LIMIT + 1), MAX_BLOCK_LIMIT);
+        assert_eq!(block_bound(u64::MAX), MAX_BLOCK_LIMIT);
+    }
 }

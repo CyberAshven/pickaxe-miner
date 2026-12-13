@@ -1369,6 +1369,7 @@ fn save_declared(
     parent: &Hash,
     hash: Hash,
     block: &[u8],
+    size_limit: u64,
     height: u32,
     worker: String,
 ) -> Result<(), String> {
@@ -1387,7 +1388,7 @@ fn save_declared(
         .journal
         .lock()
         .map_err(|_| "JD journal unavailable")?
-        .enqueue_declared(block);
+        .enqueue_declared(block, size_limit);
     let Ok(saved) = saved else {
         if let Ok(mut fatal) = shared.fatal.lock() {
             *fatal = Some("cannot persist solved block; mining stopped");
@@ -2395,6 +2396,7 @@ fn serve_declarator(
                     &pushed.parent,
                     pushed.hash,
                     &pushed.block,
+                    pushed.size_limit,
                     pushed.height,
                     "Job Declaration".to_owned(),
                 )?;
@@ -2649,6 +2651,7 @@ fn serve_device(
                             &block.template.previous_hash,
                             block.hash,
                             &bytes,
+                            block.template.size_limit,
                             block.template.height,
                             worker,
                         )?;

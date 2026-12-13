@@ -427,6 +427,8 @@ pub struct Pushed {
     pub hash: Hash,
     pub height: u32,
     pub block: Vec<u8>,
+    /// The block size limit of the job's template, for the JD journal.
+    pub size_limit: u64,
 }
 
 /// A declaration waiting for its missing transactions.
@@ -709,6 +711,7 @@ impl DeclaratorSession {
                         hash,
                         height: job.template.height,
                         block,
+                        size_limit: job.template.size_limit,
                     })
                 }) {
                     Some(found) => responses.blocks.push(found),

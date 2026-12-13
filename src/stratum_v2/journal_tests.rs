@@ -637,9 +637,10 @@ fn relay_journal_is_owner_only_and_never_mixes_with_the_block_journal() {
     let mut broken = bytes.clone();
     // A byte of the coinbase's script: the merkle root no longer matches.
     broken[80 + 1 + 4 + 1 + 32 + 4 + 1 + 2] ^= 1;
-    assert!(relay.enqueue_relayed(&broken).is_err());
-    assert!(relay.enqueue_relayed(&bytes).unwrap());
-    assert!(!relay.enqueue_relayed(&bytes).unwrap(), "saved once");
+    let limit = share.template.size_limit;
+    assert!(relay.enqueue_relayed(&broken, limit).is_err());
+    assert!(relay.enqueue_relayed(&bytes, limit).unwrap());
+    assert!(!relay.enqueue_relayed(&bytes, limit).unwrap(), "saved once");
     assert_eq!(relay.counts(), (1, 0, 0));
     drop(relay);
     let relay = Journal::open_relay(&path, MiningNetwork::Chipnet).unwrap();
@@ -651,7 +652,10 @@ fn relay_journal_is_owner_only_and_never_mixes_with_the_block_journal() {
     assert!(Journal::open(&path, MiningNetwork::Chipnet, &payout(), &[]).is_err());
     assert!(Journal::open_relay(&path, MiningNetwork::Mainnet).is_err());
     let mut own = open(&dir);
-    assert!(own.enqueue_relayed(&bytes).is_err(), "no relayed blocks");
+    assert!(
+        own.enqueue_relayed(&bytes, limit).is_err(),
+        "no relayed blocks"
+    );
     drop(own);
     assert!(Journal::open_relay(&dir.journal(), MiningNetwork::Chipnet).is_err());
     #[cfg(unix)]
@@ -684,4 +688,123 @@ fn declared_blocks_enqueue_and_reopen_and_never_mix_with_other_journals() {
     assert!(Journal::open(&path, MiningNetwork::Chipnet, &payout(), &[]).is_err());
     drop(open(&dir));
     assert!(Journal::open_declared(&dir.journal(), MiningNetwork::Chipnet).is_err());
+}
+
+/// A relayable block of exactly `size` bytes: a coinbase and one transaction
+/// whose output script fills the rest, under the easiest target.
+fn block_of(size: usize) -> Vec<u8> {
+    use stratum_core::bitcoin::{
+        absolute::LockTime, block::Version, hashes::Hash, pow::CompactTarget, transaction, Amount,
+        Block, BlockHash, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode, TxOut,
+        Witness,
+    };
+    let transaction = |previous_output, script_sig: Vec<u8>, script: Vec<u8>| Transaction {
+        version: transaction::Version::ONE,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output,
+            script_sig: ScriptBuf::from_bytes(script_sig),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::from_bytes(script),
+        }],
+    };
+    let coinbase = transaction(OutPoint::null(), vec![1, 1], Vec::new());
+    let spend = OutPoint {
+        txid: coinbase.compute_txid(),
+        vout: 0,
+    };
+    let mut block = Block {
+        header: Header {
+            version: Version::ONE,
+            prev_blockhash: BlockHash::all_zeros(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time: 0,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: 0,
+        },
+        txdata: vec![coinbase, transaction(spend, Vec::new(), Vec::new())],
+    };
+    // An empty script's length takes 1 byte; one this long takes 5.
+    let script = size - consensus::serialize(&block).len() - 4;
+    block.txdata[1] = transaction(spend, Vec::new(), vec![0x6a; script]);
+    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    while block.header.validate_pow(block.header.target()).is_err() {
+        block.header.nonce += 1;
+    }
+    let bytes = consensus::serialize(&block);
+    assert_eq!(bytes.len(), size);
+    bytes
+}
+
+// What: a solved block as large as the template's block size limit is saved
+// even past 64 MiB, and the raised bound survives a reopen; at a 64 MiB limit
+// the journal keeps its 64 MiB bound, exactly.
+// Why: BCH's limit follows ABLA, so the journal bound follows the template's
+// `size_limit` instead of a fixed 64 MiB that would one day refuse a valid
+// block before ACK.
+// Look here if: a large solved block is refused as over the journal budget.
+#[test]
+fn the_journal_bound_follows_the_template_block_size_limit() {
+    const MIB_64: usize = 64 * 1024 * 1024;
+    let dir = TestDirectory::new();
+    let path = dir.0.join("relay-blocks.json");
+    let mut relay = Journal::open_relay(&path, MiningNetwork::Chipnet).unwrap();
+    let at_bound = block_of(MIB_64);
+    let past_bound = block_of(MIB_64 + 1);
+    // 32 MB today: the 64 MiB floor holds a 64 MiB block, not a byte more.
+    assert!(relay.enqueue_relayed(&at_bound, 32_000_000).unwrap());
+    let refused = relay
+        .enqueue_relayed(&past_bound, MIB_64 as u64)
+        .unwrap_err();
+    assert!(refused.contains("journal storage budget"), "{refused}");
+    relay.finish(&relay.pending_hashes()[0], true).unwrap();
+    // A template allowing one byte more raises the bound to the next step.
+    assert!(relay
+        .enqueue_relayed(&past_bound, MIB_64 as u64 + 1)
+        .unwrap());
+    drop(relay);
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["block_limit"], 2 * MIB_64 as u64);
+    let mut relay = Journal::open_relay(&path, MiningNetwork::Chipnet).unwrap();
+    assert_eq!(relay.counts(), (1, 1, 0));
+    let pending = relay.pending(&relay.pending_hashes()[0]).unwrap();
+    assert_eq!(pending.block.len(), 2 * (MIB_64 + 1));
+    // The raised bound stays when a later template names a smaller limit.
+    relay.finish(&relay.pending_hashes()[0], true).unwrap();
+    assert!(relay
+        .enqueue_relayed(&block_of(MIB_64 + 2), 32_000_000)
+        .unwrap());
+}
+
+// What: a journal whose saved bound is not a 64 MiB step above 64 MiB, or
+// is past 4 GiB, is refused, and a small journal never gains the field.
+// Look here if: `block_limit` parsing or `block_bound` changes.
+#[test]
+fn a_saved_block_bound_must_be_a_step_above_the_floor() {
+    let dir = TestDirectory::new();
+    let path = dir.0.join("relay-blocks.json");
+    drop(Journal::open_relay(&path, MiningNetwork::Chipnet).unwrap());
+    let fresh: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(fresh.get("block_limit").is_none());
+    let step = 64u64 * 1024 * 1024;
+    for (limit, opens) in [
+        (step, false),
+        (step + 1, false),
+        (2 * step, true),
+        (1u64 << 32, true),
+        ((1u64 << 32) + step, false),
+    ] {
+        let mut state = fresh.clone();
+        state["block_limit"] = serde_json::json!(limit);
+        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(
+            Journal::open_relay(&path, MiningNetwork::Chipnet).is_ok(),
+            opens,
+            "{limit}"
+        );
+    }
 }
