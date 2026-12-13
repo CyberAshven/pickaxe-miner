@@ -1,5 +1,7 @@
 // What: the browser mining session, without Pickaxe's page.
-// Why: a site with its own page calls this build and pins the version.
+// Why: mine() (embed.ts) fills these hooks for the Pickaxe page, the
+// <pickaxe-miner> tag and other sites; call runMiner directly only to
+// replace one of them.
 // The donation stays in the Rust engine (src/browser.rs). Upgrading is
 // replacing these files. Look here if: start, stop, or a reward submission
 // behaves differently from the Pickaxe page.
@@ -20,6 +22,8 @@ export interface MinerSession {
   status: (text: string) => void;
   log: (text: string) => void;
   stats: (text: string) => void;
+  /** The same figures as numbers, once per second, for a site that draws its own display. */
+  progress?: (value: MinerProgress) => void;
   /** The address the engine accepted, before any GPU work. */
   onAddress: (address: string) => void;
   load: (key: string) => string | null;
@@ -36,11 +40,21 @@ export interface MinerSession {
   token?: string;
 }
 
+export interface MinerProgress {
+  /** Recent completed work, hashes per second, 0 once stopped. */
+  hashrate: number;
+  /** Session average, hashes per second. */
+  averageHashrate: number;
+  /** Rewards accepted this session. */
+  accepted: number;
+  elapsedMs: number;
+}
+
 interface RawSnapshot { before: string; unspent: string; after: string; fee: string }
 
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-/** The status line the Pickaxe page shows. `rate` and `average` are hashes per second. */
+/** The status line the Pickaxe page shows. `rate` is hashes per second, `average` millions of hashes per second. */
 export function formatMinerStats(rate: number, average: number, wins: number, elapsedMs: number): string {
   return `Hashrate ${(rate / 1e6).toFixed(2)} MH/s · average ${average.toFixed(2)} MH/s\n${wins} accepted · ${Math.floor(elapsedMs / 1000)}s elapsed`;
 }
@@ -135,19 +149,21 @@ export async function runMiner(call: MinerSession): Promise<void> {
     const rate = stopped ? 0 : controls.current_rate(now);
     const average = now > started ? candidates / (now - started) / 1000 : 0;
     call.stats(formatMinerStats(rate, average, wins, now - started));
+    call.progress?.({ hashrate: rate, averageHashrate: average * 1e6, accepted: wins, elapsedMs: now - started });
   };
   const renderTimer = setInterval(render, 1000);
   try {
-    require_browser_token(call.token ?? '');
+    const token = call.token ?? '';
+    require_browser_token(token);
     address = validate_payout_address(network, address);
     call.onAddress(address);
     const hostAddress = call.hostAddress ?? '';
     const hostPercent = call.hostPercent ?? 0;
     const donationPercent = call.donationPercent ?? 0;
-    call.log(describe_browser_work(network, donationPercent, hostPercent));
+    call.log(describe_browser_work(network, donationPercent, hostPercent, token));
     call.status('Loading GPU table and compiling browser WebGPU shaders…');
     miner = await BrowserMiner.create(
-      network, address, await call.table(), hostAddress, hostPercent, donationPercent,
+      network, address, await call.table(), hostAddress, hostPercent, donationPercent, token,
     );
     call.save(`pickaxe.address.${network}`, address);
     await connect();

@@ -441,7 +441,7 @@ pub fn describe_host_work(scheme: Scheme, host_bps: u16) -> String {
     let [project, collaborator] = scheme.work();
     let donation = u32::from(project) + u32::from(collaborator);
     let miner = 10_000u32 - donation - u32::from(host_bps);
-    let donation = if collaborator == 0 {
+    let donation = if project == 0 || collaborator == 0 {
         format!("donation {}", percent_label(donation as u16))
     } else {
         format!(
@@ -718,6 +718,10 @@ mod tests {
         let (chipnet, _) = host_work(Scheme::Work([400, 0]), default, 0.0, 0.0).unwrap();
         assert_eq!(
             describe_host_work(chipnet, 0),
+            "Work: donation 4%, miner 96%."
+        );
+        assert_eq!(
+            describe_host_work(Scheme::Work([0, 400]), 0),
             "Work: donation 4%, miner 96%."
         );
         assert!(host_work(Scheme::Work([200, 200]), default, 2.0, 0.0).is_err());
