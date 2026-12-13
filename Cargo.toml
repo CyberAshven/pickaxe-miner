@@ -117,7 +117,7 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 
 [dev-dependencies]
-naga = { version = "30.0.0", features = ["wgsl-in"] }
+naga = { version = "31.0.1", features = ["wgsl-in"] }
 # Builds asic-rs test data (temperatures, fan speeds) in fleet tests.
 measurements = "0.11"
 
