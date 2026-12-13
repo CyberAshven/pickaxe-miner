@@ -54,6 +54,8 @@ work. It is a fourth recipient, taken from the miner's share after the
 donation. No host address leaves that share with the miner. A host may raise
 the donation and cannot lower it. Anything above the default goes to the
 project donation address, as `TokenDonation::work_shares` already does.
+A site sets it with the `<pickaxe-miner>` tag's `host-address` and
+`host-fee` attributes, or `mine()`'s `host` option ([embedding.md](embedding.md)).
 
 A program that launches the desktop miner (such as a node's Mine button) may
 set a host fee too (`src/donation/host.rs`): `PICKAXE_HOST_ADDRESS` and

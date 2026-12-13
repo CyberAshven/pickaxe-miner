@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { buildFile, buildModule } from './test-build.mjs';
-const { default: init, browser_config, BrowserMiner, BrowserControls, validate_payout_address, require_browser_token, describe_browser_work } = await buildModule('pkg/pickaxe_miner.js');
+const { default: init, browser_config, BrowserMiner, BrowserControls, validate_payout_address, require_browser_token, describe_browser_work, generate_photon_table } = await buildModule('pkg/pickaxe_miner.js');
+import { createHash } from 'node:crypto';
 
 await init({ module_or_path: await readFile(buildFile('pkg/pickaxe_miner_bg.wasm')) });
 const main = JSON.parse(browser_config('mainnet'));
@@ -11,6 +12,12 @@ const manifest = await readFile(new URL('../Cargo.toml', import.meta.url), 'utf8
 assert.equal(main.version, manifest.match(/^version = "([^"]+)"/m)[1]);
 assert.deepEqual(main.tokens, ['PHOTON']);
 assert.match(main.scriptHash, /^[0-9a-f]{64}$/);
+assert.equal(main.tableSha256, chip.tableSha256);
+// A site without the table file gets this one, built by the engine (table.ts).
+const generated = generate_photon_table();
+assert.equal(createHash('sha256').update(generated).digest('hex'), main.tableSha256);
+assert.equal(Buffer.compare(Buffer.from(generated), await readFile(buildFile('photon-generator-table.bin'))), 0);
+console.log('The engine builds the same GPU table as the shipped file.');
 assert.notDeepEqual(main.endpoints, chip.endpoints);
 assert.ok(main.endpoints.length && chip.endpoints.length);
 assert.throws(() => browser_config('invalid'));

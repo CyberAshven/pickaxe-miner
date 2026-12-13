@@ -119,7 +119,15 @@ A program that starts Pickaxe can take a host fee from the mining it brings:
   output; ELECTRIC and other modes do not use it;
 - set at each start and never saved; shown in Advanced settings.
 
-See [docs/fee-policy.md](docs/fee-policy.md).
+A website can host the browser miner with one tag and take the same host fee
+from its visitors' PHOTON mining:
+
+```html
+<script type="module" src="/pickaxe/element.js"></script>
+<pickaxe-miner host-address="bitcoincash:q..." host-fee="2"></pickaxe-miner>
+```
+
+See [docs/embedding.md](docs/embedding.md) and [docs/fee-policy.md](docs/fee-policy.md).
 
 ## ASICs and pools
 
