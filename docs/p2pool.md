@@ -38,9 +38,18 @@ platform's archive and the `.sha256` file beside it:
 
 It downloads both over HTTPS, refuses an archive whose SHA-256 is not the
 published one, unpacks it with the system's `tar` (Windows 10 and later,
-Linux and macOS have it) into `p2pool/versions/<tag>/`, finds `p2poolv2`
-there and records it in `p2pool/installed.json` with the version before it.
-`pickaxe p2pool rollback` goes back to that version (and again returns).
+Linux and macOS have it) into `p2pool/versions/<tag>-<first 12 hex of its
+SHA-256>/`, finds `p2poolv2` there and records it in `p2pool/installed.json`
+with the version before it. `pickaxe p2pool rollback` goes back to that
+version (and again returns).
+
+P2Pool's releases are rebuilt on the same tag (`v0.0.1-alpha`), so a release
+counts as new when its tag differs or its archive does: GitHub's digest of
+the archive, or its published `.sha256` when the list gives no digest, is
+compared with the installed SHA-256. A rebuild unpacks into its own folder,
+so the build before it stays to roll back to. Status lines name a build by
+its tag and the first 8 hex digits of its SHA-256 (`v0.0.1-alpha build
+1a2b3c4d`).
 
 **Automatic updates are on by default**, as Claude updates itself: `pickaxe
 p2pool run` installs a newer release before starting P2Pool, and keeps the

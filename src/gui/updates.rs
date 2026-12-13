@@ -521,7 +521,7 @@ impl P2pool {
         view.installed = installed.as_ref().map(|installed| {
             format!(
                 "{}{}",
-                installed.tag,
+                installed.label(),
                 if installed.signed {
                     " (signed)"
                 } else {
@@ -592,7 +592,7 @@ impl P2pool {
                 Ok(Check::UpToDate(_)) => P2poolLatest::UpToDate,
                 Ok(Check::Available { release: found, .. }) => {
                     let latest = P2poolLatest::Available {
-                        tag: found.tag.clone(),
+                        tag: found.label(),
                         prerelease: found.prerelease,
                         signature: found.signature_text(),
                     };
