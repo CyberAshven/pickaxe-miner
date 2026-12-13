@@ -630,8 +630,8 @@ mod tests {
             counts.map(|count| count * 10_000 / period)
         };
         // Basis points of the work over one whole cycle.
-        assert_eq!(cycle(plain), [9_600, 200, 200, 0]);
-        assert_eq!(cycle(hosted), [9_350, 200, 200, 250]);
+        assert_eq!(cycle(plain), [9_600, 400, 0, 0]);
+        assert_eq!(cycle(hosted), [9_350, 400, 0, 250]);
         assert_eq!(hosted.scheme, plain.scheme);
         // The payouts and the recipients a win may pay.
         let miner = crate::tx::p2pkh_hash_to_cashaddr_for_network(&[0x12; 20], network).unwrap();
@@ -648,8 +648,19 @@ mod tests {
                 .map(|(recipient, _)| recipient)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(recipients(plain), Recipient::ALL.to_vec());
-        assert_eq!(recipients(hosted), Recipient::EVERY.to_vec());
+        // PHOTON's whole donation goes to the project, so the collaborator
+        // has no work and never wins; a split donation authorizes both.
+        assert_eq!(recipients(plain), [Recipient::Miner, Recipient::Project]);
+        assert_eq!(
+            recipients(hosted),
+            [Recipient::Miner, Recipient::Project, Recipient::Host]
+        );
+        let split = Policy {
+            scheme: Scheme::Work([200, 200]),
+            ..hosted
+        };
+        assert_eq!(cycle(split), [9_350, 200, 200, 250]);
+        assert_eq!(recipients(split), Recipient::EVERY.to_vec());
         // A host for another network is refused.
         assert!(hosted
             .payouts(

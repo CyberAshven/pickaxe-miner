@@ -157,9 +157,10 @@ impl MiningToken {
         use crate::donation::{Policy, Scheme};
         match self {
             Self::Photon => match network {
+                // The whole 4% goes to the project address (owner, 2026-12-13).
                 MiningNetwork::Mainnet => Policy {
-                    scheme: Scheme::Work([200, 200]),
-                    addresses: [DONATION_ADDRESS, SHREC_DONATION_ADDRESS],
+                    scheme: Scheme::Work([400, 0]),
+                    addresses: [DONATION_ADDRESS, DONATION_ADDRESS],
                     host: None,
                 },
                 MiningNetwork::Chipnet => Policy {
@@ -229,7 +230,8 @@ impl MiningToken {
     }
 }
 
-/// shrec's share of the existing 2% donation.
+/// shrec's share of the ELECTRIC pot donation, fixed by that covenant, and of
+/// older PHOTON payouts kept for recovery. New PHOTON work no longer pays it.
 pub const SHREC_DONATION_ADDRESS: &str = "bitcoincash:zqqpfwsvht3uaf4y5sm53me90edmtx8cmyd0xx3fv3";
 
 /// Preferred network transport for explicit submission/diagnostic operations.
@@ -2226,23 +2228,23 @@ mod tests {
         use crate::donation::TokenDonation;
         let six = TokenDonation::from_bps(600);
         let mainnet = MiningToken::Photon.fee_policy_at(MiningNetwork::Mainnet, six);
-        assert_eq!(mainnet.scheme.work(), [400, 200]);
+        assert_eq!(mainnet.scheme.work(), [600, 0]);
         assert_eq!(mainnet.scheme.description(), "Donation: 6%");
         let chipnet = MiningToken::Photon.fee_policy_at(MiningNetwork::Chipnet, six);
         assert_eq!(chipnet.scheme.work(), [600, 0]);
         // Below the default stays at 4%.
         let low =
             MiningToken::Photon.fee_policy_at(MiningNetwork::Mainnet, TokenDonation::from_bps(100));
-        assert_eq!(low.scheme.work(), [200, 200]);
+        assert_eq!(low.scheme.work(), [400, 0]);
         let none =
             MiningToken::Photon.fee_policy_at(MiningNetwork::Mainnet, TokenDonation::from_bps(0));
-        assert_eq!(none.scheme.work(), [200, 200]);
+        assert_eq!(none.scheme.work(), [400, 0]);
         assert_eq!(none.scheme.description(), "Donation: 4%");
         let mut cfg = RuntimeConfig::default();
         assert_eq!(cfg.token_donation().bps(), 400);
         cfg.token_donation = Some(TokenDonation::from_bps(150));
         assert_eq!(cfg.token_donation().bps(), 400);
-        assert_eq!(cfg.fee_policy().scheme.work(), [200, 200]);
+        assert_eq!(cfg.fee_policy().scheme.work(), [400, 0]);
         cfg.token_donation = None;
         // The saved setting only holds a value other than the default.
         cfg.set_payout(PAYOUT.into()).unwrap();
@@ -2261,11 +2263,8 @@ mod tests {
     #[test]
     fn photon_donation_routes_by_network() {
         let mainnet = MiningToken::Photon.fee_policy(MiningNetwork::Mainnet);
-        assert_eq!(mainnet.scheme.work(), [200, 200]);
-        assert_eq!(
-            mainnet.addresses,
-            [DONATION_ADDRESS, SHREC_DONATION_ADDRESS]
-        );
+        assert_eq!(mainnet.scheme.work(), [400, 0]);
+        assert_eq!(mainnet.addresses, [DONATION_ADDRESS, DONATION_ADDRESS]);
         let chipnet = MiningToken::Photon.fee_policy(MiningNetwork::Chipnet);
         assert_eq!(chipnet.scheme.work(), [400, 0]);
         assert_eq!(

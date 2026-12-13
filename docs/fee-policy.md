@@ -10,7 +10,8 @@ Older Fulcrum servers without `mempool.get_info` fall back to their advertised
 relay minimum; they cannot expose a changing mempool floor through that method.
 
 Edit `MiningToken::fee_policy` in `src/config.rs` to select a token's mode,
-fee shares and payout addresses. This compiled policy is each token's
+fee shares and payout addresses. PHOTON's 4% goes to the project address on
+both networks. This compiled policy is each token's
 default: PHOTON's and ELECTRIC's 4% work share, and 1.5% for every token
 added later (`donation::NEW_TOKEN_DONATION`). PHOTON's and ELECTRIC's default
 is also their minimum, in every build (`TokenDonation::raised_to`). A miner

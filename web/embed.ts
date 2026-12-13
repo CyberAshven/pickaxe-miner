@@ -87,7 +87,7 @@ export async function config(network = 'mainnet'): Promise<BrowserConfig> {
   return parseConfig(browser_config(network));
 }
 
-/** The work split a page shows before mining, such as "Work: donation 4% (2% + 2%), host 2%, miner 94%." */
+/** The work split a page shows before mining, such as "Work: donation 4%, host 2%, miner 94%." */
 export async function workSplit(network = 'mainnet', hostPercent = 0, donationPercent = 0): Promise<string> {
   await load();
   return describe_browser_work(network, donationPercent, hostPercent);
