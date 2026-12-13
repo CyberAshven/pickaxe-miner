@@ -354,7 +354,8 @@ mod tests {
 
     #[test]
     fn the_docs_show_the_table() {
-        let docs = include_str!("../../docs/node-requirements.md");
+        // A Windows checkout may turn the line ends into CRLF.
+        let docs = include_str!("../../docs/node-requirements.md").replace("\r\n", "\n");
         assert!(
             docs.contains(&markdown_table()),
             "docs/node-requirements.md must hold node::interface::markdown_table():\n{}",
