@@ -40,6 +40,7 @@ pub fn browser_config(network: &str) -> Result<String, JsValue> {
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"), "tokens": [MiningToken::Photon.as_str()],
         "scriptHash": deployment.script_hash_hex, "endpoints": endpoints,
+        "tableSha256": m29_table::M29_G16_SHA256,
     })
     .to_string())
 }
@@ -66,6 +67,16 @@ pub async fn verify_portable_engine(table: Vec<u8>, stages: &str) -> Result<Stri
     Ok(format!(
         "{checked} candidates match the CPU ({stages:?} stages)"
     ))
+}
+
+/// What: the 64 MiB PHOTON generator table, computed here instead of downloaded.
+/// Why: a site that cannot host the file (a static host with file size
+/// limits) builds it in the visitor's browser. The result is checked against
+/// the same SHA-256 as the shipped file before it is returned.
+/// Look here if: a site without `photon-generator-table.bin` cannot start.
+#[wasm_bindgen]
+pub fn generate_photon_table() -> Result<Vec<u8>, JsValue> {
+    m29_table::generate_m29_g16().map_err(error)
 }
 
 #[wasm_bindgen]

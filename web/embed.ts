@@ -3,13 +3,14 @@
 // Why: runMiner (miner.ts) takes every page hook. Most sites only have the
 // visitor's address and their own host fee, so this fills in the rest from
 // the bundle itself: servers and script hash from the Rust engine, the GPU
-// table served beside this file, localStorage for the pending-reward journal
-// and one Web Lock per site. The Pickaxe page calls this same function.
+// table (table.ts), localStorage for the pending-reward journal and one Web
+// Lock per site. The Pickaxe page calls this same function.
 // Look here if: an embedding site cannot start or stop, or gets a different
 // default than the Pickaxe page.
 import init, { browser_config, describe_browser_work } from './pkg/pickaxe_miner.js';
 import { unsupportedReason } from './platform.js';
 import { runMiner, type MinerProgress } from './miner.js';
+import { photonTable } from './table.js';
 
 export type { MinerProgress };
 
@@ -45,7 +46,7 @@ export interface Mining {
   setIntensity(percent: number): void;
 }
 
-export interface BrowserConfig { version: string; tokens: string[]; endpoints: string[]; scriptHash: string }
+export interface BrowserConfig { version: string; tokens: string[]; endpoints: string[]; scriptHash: string; tableSha256: string }
 
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every(v => typeof v === 'string');
 
@@ -53,10 +54,14 @@ export function parseConfig(raw: string): BrowserConfig {
   const value: unknown = JSON.parse(raw);
   if (typeof value !== 'object' || value === null || !('version' in value) || typeof value.version !== 'string'
       || !('tokens' in value) || !strings(value.tokens) || !('endpoints' in value) || !strings(value.endpoints)
-      || !('scriptHash' in value) || typeof value.scriptHash !== 'string') {
+      || !('scriptHash' in value) || typeof value.scriptHash !== 'string'
+      || !('tableSha256' in value) || typeof value.tableSha256 !== 'string') {
     throw new Error('Invalid shared engine configuration');
   }
-  return { version: value.version, tokens: value.tokens, endpoints: value.endpoints, scriptHash: value.scriptHash };
+  return {
+    version: value.version, tokens: value.tokens, endpoints: value.endpoints,
+    scriptHash: value.scriptHash, tableSha256: value.tableSha256,
+  };
 }
 
 /** Throws unless `percent` is a whole number from 10 to 100. */
@@ -127,11 +132,7 @@ export function mine(options: MineOptions): Mining {
         load: key => storage.getItem(key),
         save: (key, value) => { storage.setItem(key, value); },
         remove: key => { storage.removeItem(key); },
-        table: async () => {
-          const response = await fetch(new URL('./photon-generator-table.bin', import.meta.url));
-          if (!response.ok) throw new Error('GPU table could not be downloaded');
-          return new Uint8Array(await response.arrayBuffer());
-        },
+        table: () => photonTable(settings.tableSha256, status),
         hostAddress: options.host?.address ?? '',
         hostPercent: options.host?.percent ?? 0,
         donationPercent: options.donationPercent ?? 0,

@@ -25,7 +25,7 @@ test('mine reports an unsupported environment through done', async () => {
 });
 
 test('the engine configuration is checked', () => {
-  const good = { version: '1', tokens: ['PHOTON'], endpoints: ['wss://a'], scriptHash: 'ab' };
+  const good = { version: '1', tokens: ['PHOTON'], endpoints: ['wss://a'], scriptHash: 'ab', tableSha256: 'cd' };
   assert.deepEqual(parseConfig(JSON.stringify(good)), good);
   for (const key of Object.keys(good)) {
     assert.throws(() => parseConfig(JSON.stringify({ ...good, [key]: 7 })), /Invalid shared engine configuration/);

@@ -12,9 +12,14 @@ Download `pickaxe-miner-<version>-browser.tar.gz` from a
 [release](https://github.com/CyberAshven/pickaxe-miner/releases) and check
 it against that release's `SHA256SUMS.txt`. Serve its `web/` directory as
 static files, for example under `/pickaxe/`. Do not bundle or rename the
-files: each module finds the WASM and the GPU table (about 64 MiB) beside
-itself. Pin the version. A newer engine arrives only when you replace these
-files.
+files: each module finds the WASM and the GPU table beside itself. Pin the
+version. A newer engine arrives only when you replace these files.
+
+`photon-generator-table.bin` (64 MiB) is optional. Without it the engine
+builds the same table in a worker the first time a visitor starts (about 15 s
+of CPU) and the browser keeps it in Cache Storage for later starts. Either
+way the engine checks its SHA-256 before any GPU work. Leave it out on a host
+with file size limits, such as GitHub Pages.
 
 The page needs HTTPS (or localhost) and a Content-Security-Policy that
 allows WebAssembly and the Fulcrum servers:
