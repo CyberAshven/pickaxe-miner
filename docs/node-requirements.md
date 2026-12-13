@@ -1,7 +1,8 @@
 # What Pickaxe needs from a BCH node
 
-Pickaxe talks to a Bitcoin Cash node over its JSON-RPC, as BCHN and Knuth
-both offer it. The node gives the ASIC server its block templates, takes the
+Pickaxe talks to a Bitcoin Cash node over its JSON-RPC, as BCHN, bchd and
+Knuth all offer it, and can read the chain over bchd's gRPC and Knuth's gRPC
+or Cap'n Proto ([Interfaces](#interfaces)). The node gives the ASIC server its block templates, takes the
 blocks it finds, and can be the source of GPU token jobs (PHOTON, ELECTRIC)
 instead of a Fulcrum server. These calls follow Bitcoin Core's API, which
 BCHN keeps; they are not a formal standard, so each node implements its own
@@ -43,6 +44,88 @@ k-nuth/kth#867).
 | ELECTRIC's fee pot read from the node alone | ✅ | ❌ until Knuth has `scantxoutset` |
 | Templates from the node's own SV2 Template Provider | — (BCHN has none) | waits for Knuth's Noise transport (k-nuth/kth#807): Pickaxe takes templates over encrypted links only |
 
+## Interfaces
+
+The node URL's scheme picks the interface. Nothing else is set: the setup's
+search finds each of these by itself.
+
+| URL | Interface | Node |
+|---|---|---|
+| `http://HOST:PORT` or `https://` | JSON-RPC | BCHN, bchd, Knuth built with `rpc=jsonrpc` |
+| `grpcs://HOST:8335#rpc=8334` | gRPC over TLS | bchd |
+| `grpc://127.0.0.1:8332` | gRPC, plain text | Knuth built with `rpc=grpc` |
+| `capnp://127.0.0.1:8332` | Cap'n Proto, plain text | Knuth built with `rpc=capnproto` |
+
+Pickaxe follows Knuth's rules for its interfaces:
+
+- One table, below, says how each interface answers each call Pickaxe
+  makes. It is `node::interface::METHODS` in the code, and a test keeps this
+  page equal to it.
+- Nothing falls back by itself. A call an interface does not answer fails
+  with "METHOD is not offered over INTERFACE: it needs the node's
+  JSON-RPC". The one way around it is written in the URL: a gRPC URL that
+  names its node's JSON-RPC port (`#rpc=8334`) sends those calls there.
+- One login. Knuth's gRPC and Cap'n Proto take the same login as its
+  JSON-RPC: its cookie (saved for the node, or `PICKAXE_NODE_RPC_COOKIE`),
+  or `PICKAXE_NODE_RPC_USER` and `PICKAXE_NODE_RPC_PASSWORD`.
+- Plain text stays on one computer. Knuth's gRPC and Cap'n Proto listen
+  only on loopback, and Pickaxe sends a login over them only to this
+  computer. Reach another computer's Knuth through an SSH tunnel, or use its
+  JSON-RPC.
+- Mining needs JSON-RPC on every node. Block templates and block
+  submission are not in bchd's gRPC or Knuth's gRPC and Cap'n Proto, so
+  ASIC mining uses `getblocktemplate` and `submitblock` over JSON-RPC (on
+  bchd through `#rpc=`).
+
+### bchd with nothing to set up
+
+bchd makes its own TLS certificate (`rpc.cert`), which no system check
+accepts.
+
+- bchd on this computer: Pickaxe reads `rpc.cert` from bchd's folder
+  (`~/.bchd` on Linux, `~/Library/Application Support/Bchd` on macOS,
+  `%LOCALAPPDATA%\Bchd` on Windows) for each connection and accepts that
+  certificate. It reads `rpcuser`, `rpcpass` and `grpcauthtoken` from
+  `bchd.conf` there, for bchd's ports only (JSON-RPC 8334, 18334 and 48334,
+  gRPC 8335, 18335 and 48335).
+- bchd on another computer: the setup's search reads the certificate bchd
+  shows and saves its SHA-256 in the URL,
+  `grpcs://192.168.1.20:8335#cert-sha256=HEX&rpc=8334`, and shows it.
+  Compare it with `openssl x509 -in rpc.cert -noout -fingerprint -sha256` on
+  that computer. A certificate that changes later is refused, as SSH
+  refuses a changed host key. The part after `#` is never sent to the node.
+- A gRPC token for a bchd on another computer: `PICKAXE_NODE_GRPC_TOKEN`.
+- bchd's gRPC has no header count, so a bchd reached over gRPC counts as
+  syncing while its tip is more than a day old.
+
+### How each interface answers
+
+Every answer is shaped as BCHN's JSON-RPC answer, so the rest of Pickaxe
+reads one form. Blocks and transactions come as bytes and are decoded by
+Pickaxe, CashTokens included. "—" is a call the interface does not answer.
+
+| JSON-RPC method | bchd gRPC | Knuth gRPC | Knuth Cap'n Proto |
+|---|---|---|---|
+| `getblockchaininfo` | `GetBlockchainInfo`; syncing while the tip is over a day old | `GetChainInfo` | `getChainInfo`; the network by its fork block |
+| `getblockcount` | `GetBlockchainInfo` | `GetChainInfo` | `getChainInfo` |
+| `getbestblockhash` | `GetBlockchainInfo` | `GetChainInfo` | `getChainInfo` |
+| `getblockhash` | `GetBlockInfo` by height | the network's fork block by its hash; other heights walk back from the tip, at most 16 blocks | the network's fork block by its hash; other heights walk back from the tip, at most 16 blocks |
+| `getblockheader` | `GetBlockInfo` by hash | `GetBlock`, its header | `getBlock`, its header |
+| `getblock` | `GetRawBlock`, decoded by Pickaxe | `GetBlock`, decoded by Pickaxe | `getBlock`, decoded by Pickaxe |
+| `getrawtransaction` | `GetRawTransaction` | a mempool transaction by its txid; a confirmed one from the block the caller names (Knuth keeps no transaction index, k-nuth/kth#904) | a mempool transaction by its txid; a confirmed one from the block the caller names (Knuth keeps no transaction index, k-nuth/kth#904) |
+| `gettxout` | `GetUnspentOutput` | — | — |
+| `getrawmempool` | `GetMempool` with its transactions, linked by Pickaxe | — | — |
+| `getmempoolinfo` | — | — | — |
+| `sendrawtransaction` | `SubmitTransaction` | — | — |
+| `getnetworkinfo` | — | — | — |
+| `testmempoolaccept` | — | — | — |
+| `scantxoutset` | — | — | — |
+| `getblocktemplate` | — | — | — |
+| `getblocktemplatelight` | — | — | — |
+| `submitblock` | — | — | — |
+| `submitblocklight` | — | — | — |
+| `validateblocktemplate` | — | — | — |
+
 ## scantxoutset on Knuth
 
 BCHN's `scantxoutset start [descriptors]` scans the whole UTXO set for the
@@ -72,3 +155,10 @@ of k-nuth/kth#773, which tracks Knuth's JSON-RPC gaps).
   `PICKAXE_KNUTH_RPC=http://USER:PASSWORD@HOST:PORT cargo test --lib -- --ignored live_knuth_answers_everything_pickaxe_asks_of_a_node --nocapture`.
   It sends nothing that changes the node: submission and broadcast are
   tried with invalid data only.
+- The reads of any interface (a gRPC or Cap'n Proto node included) are
+  checked with
+  `PICKAXE_LIVE_NODE_URL=URL PICKAXE_NODE_RPC_COOKIE=PATH cargo test --lib -- --ignored live_node_reads_over_any_interface --nocapture`.
+  It was run on 2026-12-13 against Knuth 1.11.0 on Chipnet built with
+  `rpc=grpc` (plain, and behind a TLS terminator with a self-signed
+  certificate pinned by the URL) and with `rpc=capnproto`; bchd's gRPC is
+  covered by the unit tests in `src/node/grpc.rs`, not yet live.

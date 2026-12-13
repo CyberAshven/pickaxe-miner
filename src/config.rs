@@ -64,6 +64,16 @@ impl MiningNetwork {
         }
     }
 
+    /// The hash (display order) of the chain's first block. Below its fork
+    /// height a chain shares its history: BCH's with Bitcoin (BTC), and
+    /// Chipnet's with testnet4.
+    pub fn genesis_block(self) -> &'static str {
+        match self {
+            Self::Mainnet => "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+            Self::Chipnet => "000000001dd410c49a788668ce26751718cc797474d3152a5fc073dd44fd9f7b",
+        }
+    }
+
     /// The chain a node is on when its fork block is another's.
     pub fn foreign_chain(self) -> &'static str {
         match self {
@@ -557,8 +567,7 @@ impl RuntimeConfig {
 
     /// Validates and stores the native node endpoint.
     pub fn set_node_url(&mut self, url: &str) -> Result<(), String> {
-        let Some(endpoints) = normalize_endpoint_list(url, "node", &["https://", "http://"])?
-        else {
+        let Some(endpoints) = normalize_endpoint_list(url, "node", NODE_URL_SCHEMES)? else {
             self.clear_node_url();
             return Ok(());
         };
@@ -823,6 +832,10 @@ fn private_host(host: &str) -> bool {
         Err(_) => false,
     }
 }
+
+/// The node URLs Pickaxe speaks: JSON-RPC, gRPC and Cap'n Proto
+/// (`node::interface::Interface::of_url`).
+pub const NODE_URL_SCHEMES: &[&str] = &["https://", "http://", "grpcs://", "grpc://", "capnp://"];
 
 fn normalize_endpoint_list(
     input: &str,
@@ -2466,6 +2479,25 @@ mod tests {
         );
         assert_eq!(cfg.node_endpoints().len(), 2);
         assert!(cfg.set_node_url("http://one.test:8332,").is_err());
+        // bchd's gRPC with its pin and JSON-RPC port, and Knuth's gRPC and
+        // Cap'n Proto, are node URLs too; a Fulcrum URL is not.
+        let bchd = format!(
+            "grpcs://192.168.1.20:8335#cert-sha256={}&rpc=8334",
+            "ab".repeat(32)
+        );
+        cfg.set_node_url(&format!(
+            "{bchd}, grpc://127.0.0.1:8332, capnp://127.0.0.1:8332"
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.custom_node_endpoints(),
+            [
+                bchd.as_str(),
+                "grpc://127.0.0.1:8332",
+                "capnp://127.0.0.1:8332"
+            ]
+        );
+        assert!(cfg.set_node_url("wss://one.test:50004").is_err());
         assert!(cfg
             .set_fulcrum_url("wss://one.test:50004;wss://two.test:50004")
             .is_err());

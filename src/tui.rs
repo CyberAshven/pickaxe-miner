@@ -1952,6 +1952,10 @@ impl SetupFlow {
                 ..
             } = found
             {
+                // Read over gRPC or Cap'n Proto alone: it cannot mine.
+                if !crate::node::takes_templates(url) {
+                    continue;
+                }
                 nodes.push(NodeHere {
                     url,
                     info,

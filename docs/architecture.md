@@ -308,7 +308,12 @@ What this means for Pickaxe, and what step 1 did:
   TypeScript, WebAssembly, C#, Python), usable in-process as a library, with
   optional JSON-RPC since 1.3.0. Supporting its native interface keeps Pickaxe
   from being limited to JSON-RPC.
-- Flowee the Hub (binary API) and bchd (Go, gRPC) are further candidates.
+- bchd (Go): JSON-RPC, and gRPC over TLS for reads (`grpcs://`, its
+  self-signed certificate pinned; mining goes to its JSON-RPC through
+  `#rpc=`). Knuth's gRPC and Cap'n Proto builds are read the same way
+  (`grpc://`, `capnp://`, this computer only). See
+  [Interfaces](node-requirements.md#interfaces).
+- Flowee the Hub (binary API) is a further candidate.
 - Local JSON-RPC is itself inter-process communication, so these notes name
   the interface (JSON-RPC, Knuth's C API, Cap'n Proto) rather than "IPC".
 
@@ -376,7 +381,7 @@ What this means for Pickaxe, and what step 1 did:
 - The setup also searches this computer when a list opens: a node on
   another usual port (such as Knuth's 8332 on Chipnet), Fulcrum servers
   over TCP, WS or WSS (with their version and height) and ZMQ block notices,
-  at most ten ports, each tried once with a short timeout. A node on this
+  at most twelve ports, each tried once with a short timeout. A node on this
   computer logs in with BCHN's bitcoin.conf (its rpcport and rpcuser and
   rpcpassword, or that network's cookie), read for each call and never kept
 .
