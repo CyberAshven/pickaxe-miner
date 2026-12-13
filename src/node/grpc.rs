@@ -1007,10 +1007,8 @@ mod tests {
     }
 
     async fn ask(mut client: tonic::client::Grpc<Answers>) -> Result<Big, Status> {
-        client
-            .ready()
-            .await
-            .map_err(|error| Status::unknown(error.to_string()))?;
+        // `Answers` cannot fail, so neither can waiting for it.
+        let Ok(()) = client.ready().await;
         let path = http::uri::PathAndQuery::from_static("/test.Test/Big");
         let codec = tonic_prost::ProstCodec::<(), Big>::default();
         client
