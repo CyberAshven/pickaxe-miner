@@ -191,8 +191,9 @@ pub fn stats(os: FarmOs, status: Option<&Value>, now: u64) -> String {
 /// matching Pickaxe flags, and everything else passes through as given. An
 /// empty pool (or solo, auto, fulcrum) mines from the Fulcrum list; a
 /// coordinator's one-line address (or HOST:PORT with its key as the
-/// password) mines as a rig; http(s) is a node; ws, wss or tcp a Fulcrum
-/// server; an SV1 pool is refused, since Pickaxe mines PHOTON on GPUs.
+/// password) mines as a rig; http(s), grpc(s) or capnp is a node; ws, wss
+/// or tcp a Fulcrum server; an SV1 pool is refused, since Pickaxe mines
+/// PHOTON on GPUs.
 /// Why: one mapping for all three systems, tested here, instead of three
 /// shell scripts.
 /// Look here if: a flight sheet's pool is not used, or a farm system's
@@ -259,7 +260,7 @@ pub fn mine_argv(raw: &[String]) -> Result<Vec<String>, String> {
         if lower.starts_with("stratum2+tcp://") {
             argv.extend(["--coordinator".to_owned(), pool.clone()]);
             rig = true;
-        } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        } else if crate::node::interface::Interface::of_url(&lower).is_some() {
             argv.extend(["--node-rpc".to_owned(), pool.clone()]);
         } else if lower.starts_with("ws://")
             || lower.starts_with("wss://")
@@ -392,6 +393,7 @@ mod tests {
         );
         for (pool, flag) in [
             ("http://user:pass@127.0.0.1:8332", "--node-rpc"),
+            ("grpcs://192.168.1.20:8335#rpc=8334", "--node-rpc"),
             ("wss://f.example:50004", "--fulcrum"),
             ("tcp://umbrel.local:50001", "--fulcrum"),
         ] {

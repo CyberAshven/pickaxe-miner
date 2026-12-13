@@ -17,6 +17,18 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+mod bchd;
+#[cfg(feature = "node-capnp")]
+mod capnp;
+#[cfg(feature = "node-grpc")]
+mod grpc;
+pub mod interface;
+#[cfg(any(feature = "node-grpc", feature = "node-capnp", test))]
+mod knuth;
+#[cfg(any(feature = "node-grpc", feature = "node-capnp"))]
+mod session;
+mod wire;
+
 const NODE_RPC_USER_ENV: &str = "PICKAXE_NODE_RPC_USER";
 const NODE_RPC_PASSWORD_ENV: &str = "PICKAXE_NODE_RPC_PASSWORD";
 /// A node cookie file in a place Pickaxe does not look by itself.
@@ -1145,14 +1157,14 @@ fn select_node_rpc_basic_auth(
 /// environment or a cookie file, so that program needs no cookie support.
 pub fn rpc_endpoint_and_login(url: &str) -> Result<(String, Option<(String, String)>), String> {
     let target = parse_node_rpc_target(url)?;
+    if !matches!(target.scheme, NodeRpcScheme::Http | NodeRpcScheme::Https) {
+        return Err("P2Pool needs the node's JSON-RPC (an http:// or https:// URL)".into());
+    }
     let login = node_rpc_basic_auth(&target)?.and_then(|auth| {
         auth.split_once(':')
             .map(|(user, password)| (user.to_owned(), password.to_owned()))
     });
-    let scheme = match target.scheme {
-        NodeRpcScheme::Http => "http",
-        NodeRpcScheme::Https => "https",
-    };
+    let scheme = target.scheme.name();
     let host = if target.host.contains(':') {
         format!("[{}]", target.host)
     } else {
@@ -1227,11 +1239,14 @@ fn node_rpc_login(
     Ok(auth.or_else(|| match cookie_file {
         Some(path) => read_cookie(&path),
         // Then BCHN's bitcoin.conf on this computer.
-        None => conf_login(&target.host, target.port, data_dirs).or_else(|| {
-            bchn_cookie_paths(&target.host, target.port, data_dirs)
-                .iter()
-                .find_map(|path| read_cookie(path))
-        }),
+        None => conf_login(&target.host, target.port, data_dirs)
+            .or_else(|| {
+                bchn_cookie_paths(&target.host, target.port, data_dirs)
+                    .iter()
+                    .find_map(|path| read_cookie(path))
+            })
+            // Then bchd's bchd.conf on this computer (bchd has no cookie).
+            .or_else(|| bchd::login(&target.host, target.port)),
     }))
 }
 
@@ -1661,8 +1676,8 @@ pub fn node_info(url: &str) -> Result<NodeInfo, String> {
 
 fn node_info_timed(url: &str, connect: Duration, read: Duration) -> Result<NodeInfo, String> {
     // The chain first (a dead node fails once), then the client
-    // name, which a node without getnetworkinfo (Knuth) leaves as "BCH
-    // node".
+    // name, which a node without getnetworkinfo leaves as the name its
+    // gRPC or Cap'n Proto answer gives ("bchd", "Knuth"), or "BCH node".
     let chain = rpc_call_timed(url, "getblockchaininfo", json!([]), connect, read)?;
     let network = rpc_call_timed(url, "getnetworkinfo", json!([]), connect, read).ok();
     let client = network
@@ -1670,6 +1685,12 @@ fn node_info_timed(url: &str, connect: Duration, read: Duration) -> Result<NodeI
         .and_then(|network| network.get("subversion"))
         .and_then(Value::as_str)
         .and_then(client_from_subversion)
+        .or_else(|| {
+            chain
+                .get("client")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| "BCH node".into());
     Ok(NodeInfo {
         client,
@@ -1715,13 +1736,15 @@ pub fn local_node_url(network: crate::config::MiningNetwork) -> &'static str {
 }
 
 /// Whether a saved node URL is the node `local_node_url` names: a loopback
-/// host on the network's default port, with or without a login.
+/// host on the network's default port, over JSON-RPC, with or without a
+/// login. (Knuth's gRPC or Cap'n Proto on the same port is another node.)
 pub fn is_local_node_url(url: &str, network: crate::config::MiningNetwork) -> bool {
     let Ok(local) = parse_node_rpc_target(local_node_url(network)) else {
         return false;
     };
     parse_node_rpc_target(url).is_ok_and(|target| {
-        target.port == local.port
+        target.scheme == local.scheme
+            && target.port == local.port
             && target.path == local.path
             && (target.host.eq_ignore_ascii_case("localhost")
                 || target
@@ -1907,6 +1930,38 @@ pub fn submit_block(
 enum NodeRpcScheme {
     Http,
     Https,
+    /// gRPC without TLS: Knuth's, on this computer.
+    Grpc,
+    /// gRPC with TLS: bchd's.
+    Grpcs,
+    /// Knuth's Cap'n Proto.
+    Capnp,
+}
+
+impl NodeRpcScheme {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+            Self::Grpc => "grpc",
+            Self::Grpcs => "grpcs",
+            Self::Capnp => "capnp",
+        }
+    }
+
+    /// The port a URL without one means: BCHN's and Knuth's RPC port,
+    /// HTTPS's, and bchd's gRPC port.
+    fn default_port(self) -> u16 {
+        match self {
+            Self::Http | Self::Grpc | Self::Capnp => 8332,
+            Self::Https => 443,
+            Self::Grpcs => 8335,
+        }
+    }
+
+    fn tls(self) -> bool {
+        matches!(self, Self::Https | Self::Grpcs)
+    }
 }
 
 struct NodeRpcTarget {
@@ -1915,19 +1970,116 @@ struct NodeRpcTarget {
     host: String,
     port: u16,
     path: String,
+    /// The SHA-256 of the one certificate this node may show (`#cert-sha256=`).
+    pin: Option<[u8; 32]>,
+    /// The node's own JSON-RPC port, for what its gRPC does not answer
+    /// (`#rpc=`).
+    rpc_port: Option<u16>,
+}
+
+// A node URL's fragment
+// What: `#cert-sha256=<hex>` pins the node's TLS certificate (bchd's
+// self-signed rpc.cert), and `&rpc=<port>` on a gRPC URL names the same
+// node's JSON-RPC port for the calls gRPC does not answer (mining). The
+// fragment is never sent to the node.
+// Why: bchd's certificate is its own, not a CA's, so the system's check
+// refuses it; and bchd's gRPC has no block templates while its JSON-RPC
+// does, so one URL names the whole node.
+// Look here if: a bchd node fails its TLS handshake, or mining on a gRPC
+// URL says the node has no templates.
+fn parse_fragment(fragment: &str) -> Result<(Option<[u8; 32]>, Option<u16>), String> {
+    let (mut pin, mut rpc_port) = (None, None);
+    for part in fragment.split('&').filter(|part| !part.is_empty()) {
+        match part.split_once('=') {
+            Some(("cert-sha256", value)) => {
+                let bytes = hex::decode(value.replace(':', ""))
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .ok_or("cert-sha256 must be a certificate's SHA-256 in hex")?;
+                pin = Some(bytes);
+            }
+            Some(("rpc", value)) => {
+                rpc_port = Some(
+                    value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|port| *port != 0)
+                        .ok_or("rpc must be a port")?,
+                );
+            }
+            _ => return Err(format!("unknown node URL setting: {part}")),
+        }
+    }
+    Ok((pin, rpc_port))
+}
+
+/// Whether the node at `url` gives block templates: over JSON-RPC, or a
+/// gRPC URL that names its JSON-RPC port (`#rpc=`). bchd's gRPC and Knuth's
+/// gRPC and Cap'n Proto have no templates (`interface::METHODS`).
+pub fn takes_templates(url: &str) -> bool {
+    parse_node_rpc_target(url).is_ok_and(|target| {
+        matches!(target.scheme, NodeRpcScheme::Http | NodeRpcScheme::Https)
+            || target.rpc_port.is_some()
+    })
+}
+
+/// Whether `host` is this computer (a loopback address or "localhost").
+pub fn is_loopback_host(host: &str) -> bool {
+    bchd::loopback(host)
+}
+
+// bchd found by the setup
+// What: bchd's gRPC URL at `host:port`, with its JSON-RPC one port below
+// (`#rpc=`). A bchd on this computer is checked against its own rpc.cert,
+// read for each connection. Another one's certificate is read now and
+// pinned in the URL (`#cert-sha256=`), which the setup shows: the miner can
+// compare it with `openssl x509 -in rpc.cert -noout -fingerprint -sha256`
+// on the node. A certificate that changes later is refused.
+// Why: bchd's certificate is self-signed, so no system check accepts it,
+// and a bchd needed its certificate copied over by hand.
+// Look here if: a bchd found by the setup refuses its certificate.
+pub fn bchd_url(host: &str, port: u16, timeout: Duration) -> Result<String, String> {
+    let authority = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let rpc = port
+        .checked_sub(1)
+        .filter(|rpc| *rpc != 0)
+        .ok_or("bchd's gRPC port has no JSON-RPC port below it")?;
+    if bchd::certificate_pin(host, port).is_some() {
+        return Ok(format!("grpcs://{authority}#rpc={rpc}"));
+    }
+    let certificate = crate::tls::peek_certificate(host, port, timeout)?;
+    Ok(format!(
+        "grpcs://{authority}#cert-sha256={}&rpc={rpc}",
+        hex::encode(crate::tls::certificate_sha256(&certificate))
+    ))
 }
 
 /// Extracts a valid mining target from a node RPC response.
 fn parse_node_rpc_target(url: &str) -> Result<NodeRpcTarget, String> {
-    let lower = url.to_ascii_lowercase();
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return Err("node URL must be http(s)".into());
-    }
-    let (scheme, rest, default_port) = if lower.starts_with("https://") {
-        (NodeRpcScheme::Https, &url["https://".len()..], 443u16)
-    } else {
-        (NodeRpcScheme::Http, &url["http://".len()..], 8332u16)
+    let (url, fragment) = url.split_once('#').unwrap_or((url, ""));
+    let (pin, rpc_port) = parse_fragment(fragment)?;
+    let Some((scheme_text, rest)) = url.split_once("://") else {
+        return Err("node URL must be http(s), grpc(s) or capnp".into());
     };
+    let scheme = match scheme_text.to_ascii_lowercase().as_str() {
+        "http" => NodeRpcScheme::Http,
+        "https" => NodeRpcScheme::Https,
+        "grpc" => NodeRpcScheme::Grpc,
+        "grpcs" => NodeRpcScheme::Grpcs,
+        "capnp" => NodeRpcScheme::Capnp,
+        _ => return Err("node URL must be http(s), grpc(s) or capnp".into()),
+    };
+    if pin.is_some() && !scheme.tls() {
+        return Err("cert-sha256 needs https:// or grpcs://".into());
+    }
+    if rpc_port.is_some() && !matches!(scheme, NodeRpcScheme::Grpc | NodeRpcScheme::Grpcs) {
+        return Err("rpc= is for a gRPC URL".into());
+    }
+    let default_port = scheme.default_port();
 
     let path_start = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..path_start];
@@ -1989,6 +2141,8 @@ fn parse_node_rpc_target(url: &str) -> Result<NodeRpcTarget, String> {
         host,
         port,
         path,
+        pin,
+        rpc_port,
     })
 }
 
@@ -2000,10 +2154,7 @@ trait NodeRpcStream: Read + Write {}
 pub(crate) fn rpc_source_identity(url: &str) -> Result<[u8; 32], String> {
     use sha2::{Digest, Sha256};
     let target = parse_node_rpc_target(url)?;
-    let scheme = match target.scheme {
-        NodeRpcScheme::Http => "http",
-        NodeRpcScheme::Https => "https",
-    };
+    let scheme = target.scheme.name();
     let bytes = serde_json::to_vec(&(
         "pickaxe-bch-full-template-v1",
         scheme,
@@ -2051,7 +2202,111 @@ fn rpc_call_timed(
     read: Duration,
 ) -> Result<Value, String> {
     let target = parse_node_rpc_target(url)?;
-    let auth = node_rpc_basic_auth(&target)?;
+    match target.scheme {
+        NodeRpcScheme::Http | NodeRpcScheme::Https => {
+            json_rpc_call(&target, method, params, connect, read)
+        }
+        NodeRpcScheme::Grpc | NodeRpcScheme::Grpcs => {
+            grpc_call(&target, method, params, connect, read)
+        }
+        NodeRpcScheme::Capnp => capnp_call(&target, method, params, connect, read),
+    }
+}
+
+impl NodeRpcTarget {
+    /// The same node's JSON-RPC at `port`, with this URL's login and pin.
+    fn json_rpc_at(&self, port: u16) -> Self {
+        Self {
+            scheme: if self.scheme.tls() {
+                NodeRpcScheme::Https
+            } else {
+                NodeRpcScheme::Http
+            },
+            url_auth: self.url_auth.clone(),
+            host: self.host.clone(),
+            port,
+            path: "/".into(),
+            pin: self.pin,
+            rpc_port: None,
+        }
+    }
+
+    /// The certificates this node may show: the URL's pin alone, or a local
+    /// bchd's rpc.cert besides the system's check (see `tls::NodeCertificates`).
+    fn tls_pins(&self) -> (Vec<[u8; 32]>, bool) {
+        match self.pin {
+            Some(pin) => (vec![pin], true),
+            None => (
+                bchd::certificate_pin(&self.host, self.port)
+                    .into_iter()
+                    .collect(),
+                false,
+            ),
+        }
+    }
+}
+
+/// A call over gRPC; what gRPC does not answer goes to the node's own
+/// JSON-RPC when the URL names its port (`#rpc=`).
+fn grpc_call(
+    target: &NodeRpcTarget,
+    method: &str,
+    params: Value,
+    connect: Duration,
+    read: Duration,
+) -> Result<Value, String> {
+    #[cfg(feature = "node-grpc")]
+    let result = grpc::call(target, method, params.clone(), connect, read);
+    #[cfg(not(feature = "node-grpc"))]
+    let result: Result<Value, String> =
+        Err("this Pickaxe build has no gRPC: use the node's JSON-RPC".into());
+    match (result, target.rpc_port) {
+        (Err(error), Some(port)) if interface::is_not_offered(&error) => {
+            json_rpc_call(&target.json_rpc_at(port), method, params, connect, read)
+        }
+        (result, _) => result,
+    }
+}
+
+/// Knuth's gRPC and Cap'n Proto are plain text and listen only on its own
+/// computer; Pickaxe sends a login over them to this computer only.
+#[cfg(any(feature = "node-grpc", feature = "node-capnp"))]
+fn plain_only_here(target: &NodeRpcTarget, interface: &str) -> Result<(), String> {
+    if bchd::loopback(&target.host) {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: {interface} is plain text, for a node on this computer only; \
+         reach it through an SSH tunnel, or use its JSON-RPC",
+        target.host
+    ))
+}
+
+/// A call over Knuth's Cap'n Proto.
+fn capnp_call(
+    target: &NodeRpcTarget,
+    method: &str,
+    params: Value,
+    connect: Duration,
+    read: Duration,
+) -> Result<Value, String> {
+    #[cfg(feature = "node-capnp")]
+    return capnp::call(target, method, params, connect, read);
+    #[cfg(not(feature = "node-capnp"))]
+    {
+        let _ = (target, method, params, connect, read);
+        Err("this Pickaxe build has no Cap'n Proto: use the node's JSON-RPC".into())
+    }
+}
+
+fn json_rpc_call(
+    target: &NodeRpcTarget,
+    method: &str,
+    params: Value,
+    connect: Duration,
+    read: Duration,
+) -> Result<Value, String> {
+    let auth = node_rpc_basic_auth(target)?;
     let host = &target.host;
     let port = target.port;
     let path = &target.path;
@@ -2082,12 +2337,18 @@ fn rpc_call_timed(
         TcpStream::connect_timeout(&addr, connect).map_err(|e| format!("connect: {e}"))?;
     let _ = tcp_stream.set_read_timeout(Some(read));
     let _ = tcp_stream.set_write_timeout(Some(Duration::from_secs(8)));
-    let mut stream: Box<dyn NodeRpcStream> = match target.scheme {
-        NodeRpcScheme::Http => Box::new(tcp_stream),
-        NodeRpcScheme::Https => {
-            // Through rustls (see `tls`).
+    let mut stream: Box<dyn NodeRpcStream> = if target.scheme.tls() {
+        // Through rustls (see `tls`): the system's check, or the node's
+        // own certificate when the URL pins it or it is a local bchd's.
+        let (pins, only_pins) = target.tls_pins();
+        if pins.is_empty() {
             Box::new(crate::tls::connect(host.as_str(), tcp_stream)?)
+        } else {
+            let config = crate::tls::node_client_config(pins, only_pins, false)?;
+            Box::new(crate::tls::connect_node(host.as_str(), tcp_stream, config)?)
         }
+    } else {
+        Box::new(tcp_stream)
     };
     stream
         .write_all(req.as_bytes())
@@ -2312,6 +2573,80 @@ mod gbt_tests {
         assert_eq!(explicit.host, "::1");
         assert_eq!(explicit.port, 18443);
         assert_eq!(explicit.path, "/wallet/main");
+    }
+
+    // What: gRPC and Cap'n Proto URLs, their default ports, and the
+    // fragment's settings at each edge: a pin of exactly 32 bytes, an `rpc=`
+    // port from 1 to 65535, each only where it means something.
+    // Why: a URL that half-parses would reach the node without its pin, or
+    // send JSON-RPC calls to the wrong port.
+    // Look here if: parse_fragment or parse_node_rpc_target changes.
+    #[test]
+    fn grpc_and_capnp_urls_and_their_settings_parse_exactly() {
+        let pin = "ab".repeat(32);
+        let bchd =
+            parse_node_rpc_target(&format!("grpcs://192.168.1.20#cert-sha256={pin}&rpc=8334"))
+                .unwrap();
+        assert_eq!(bchd.scheme, NodeRpcScheme::Grpcs);
+        assert_eq!(bchd.port, 8335);
+        assert_eq!(bchd.pin, Some([0xab; 32]));
+        assert_eq!(bchd.rpc_port, Some(8334));
+        let json = bchd.json_rpc_at(8334);
+        assert_eq!(
+            (json.scheme, json.port, json.pin, json.rpc_port),
+            (NodeRpcScheme::Https, 8334, Some([0xab; 32]), None)
+        );
+        // Colons between bytes, as openssl prints a fingerprint.
+        let colons = vec!["ab"; 32].join(":");
+        assert_eq!(
+            parse_node_rpc_target(&format!("grpcs://h#cert-sha256={colons}"))
+                .unwrap()
+                .pin,
+            Some([0xab; 32])
+        );
+        assert_eq!(
+            parse_node_rpc_target("grpc://127.0.0.1").unwrap().port,
+            8332
+        );
+        assert_eq!(parse_node_rpc_target("capnp://[::1]").unwrap().port, 8332);
+        assert_eq!(
+            parse_node_rpc_target("capnp://localhost:8332")
+                .unwrap()
+                .scheme,
+            NodeRpcScheme::Capnp
+        );
+
+        // 31 and 33 bytes are not a SHA-256.
+        assert!(
+            parse_node_rpc_target(&format!("grpcs://h#cert-sha256={}", "ab".repeat(31))).is_err()
+        );
+        assert!(
+            parse_node_rpc_target(&format!("grpcs://h#cert-sha256={}", "ab".repeat(33))).is_err()
+        );
+        // Ports 1 and 65535 are ports; 0 and 65536 are not.
+        assert_eq!(
+            parse_node_rpc_target("grpcs://h#rpc=1").unwrap().rpc_port,
+            Some(1)
+        );
+        assert_eq!(
+            parse_node_rpc_target("grpcs://h#rpc=65535")
+                .unwrap()
+                .rpc_port,
+            Some(65535)
+        );
+        assert!(parse_node_rpc_target("grpcs://h#rpc=0").is_err());
+        assert!(parse_node_rpc_target("grpcs://h#rpc=65536").is_err());
+        // A pin needs TLS; `rpc=` needs gRPC; nothing else is a setting.
+        assert!(parse_node_rpc_target(&format!("http://h#cert-sha256={pin}")).is_err());
+        assert!(parse_node_rpc_target(&format!("grpc://h#cert-sha256={pin}")).is_err());
+        assert!(parse_node_rpc_target(&format!("https://h#cert-sha256={pin}")).is_ok());
+        assert!(parse_node_rpc_target("https://h#rpc=8334").is_err());
+        assert!(parse_node_rpc_target("capnp://h#rpc=8334").is_err());
+        assert!(parse_node_rpc_target("grpc://h#rpc=8334").is_ok());
+        assert!(parse_node_rpc_target("grpcs://h#tls=off").is_err());
+        assert!(parse_node_rpc_target("ftp://h").is_err());
+        // An empty fragment is no setting.
+        assert_eq!(parse_node_rpc_target("grpcs://h#").unwrap().pin, None);
     }
 
     #[test]
@@ -2619,6 +2954,8 @@ mod gbt_tests {
             Chipnet
         ));
         assert!(is_local_node_url("http://127.0.0.1", Mainnet));
+        assert!(!is_local_node_url("grpc://127.0.0.1:8332", Mainnet));
+        assert!(!is_local_node_url("capnp://127.0.0.1:8332", Mainnet));
     }
 
     /// Opt-in: a real BCH node on this computer, found and reported as the
@@ -3627,6 +3964,91 @@ mod gbt_tests {
     // published).
     // Why: the operator wants Pickaxe proven compatible with Knuth.
     // Look here if: a Knuth release changes what it answers.
+    // What: the reads every interface offers, checked live against one
+    // node URL (`grpcs://` bchd, `grpc://` or `capnp://` Knuth, or
+    // JSON-RPC): the node's report, its tip by height and hash, the tip's
+    // header and block at each verbosity, its coinbase by txid in that
+    // block, a call the interface does not answer, and a wrong login.
+    // Nothing is sent that changes the node.
+    // Why: the typed interfaces are decoded by Pickaxe, so only a real node
+    // shows that the bytes and the JSON agree.
+    // Look here if: a gRPC or Cap'n Proto node reads wrong.
+    #[test]
+    #[ignore = "requires PICKAXE_LIVE_NODE_URL (and its login, such as PICKAXE_NODE_RPC_COOKIE)"]
+    fn live_node_reads_over_any_interface() {
+        let url = std::env::var("PICKAXE_LIVE_NODE_URL").expect("PICKAXE_LIVE_NODE_URL required");
+        let report = |step: &str, outcome: &str| println!("{step:<28} {outcome}");
+        let info = node_info(&url).unwrap();
+        report(
+            "node",
+            &format!("{} (chain {:?})", info.summary(), info.chain),
+        );
+
+        let tip = rpc_call(&url, "getblockcount", json!([])).unwrap();
+        let best = rpc_call(&url, "getbestblockhash", json!([])).unwrap();
+        let by_height = rpc_call(&url, "getblockhash", json!([tip])).unwrap();
+        assert_eq!(by_height, best);
+        report("tip", &format!("{tip} {best}"));
+
+        let header = rpc_call(&url, "getblockheader", json!([best, true])).unwrap();
+        assert_eq!(header["hash"], best);
+        assert_eq!(header["height"], tip);
+        let raw_header = rpc_call(&url, "getblockheader", json!([best, false])).unwrap();
+        let raw_header = hex::decode(raw_header.as_str().unwrap()).unwrap();
+        assert_eq!(raw_header.len(), 80);
+        assert_eq!(
+            wire::display_hex(&crate::proof::hash256(&raw_header)),
+            best.as_str().unwrap()
+        );
+        report("header", "verbose and raw agree");
+
+        let block = rpc_call(&url, "getblock", json!([best, 2])).unwrap();
+        assert_eq!(block["hash"], best);
+        let coinbase = block["tx"][0]["txid"].as_str().unwrap().to_owned();
+        let ids = rpc_call(&url, "getblock", json!([best, 1])).unwrap();
+        assert_eq!(ids["tx"][0], coinbase);
+        let raw_block = rpc_call(&url, "getblock", json!([best, 0])).unwrap();
+        let raw_block = hex::decode(raw_block.as_str().unwrap()).unwrap();
+        assert_eq!(raw_block.len() as u64, block["size"].as_u64().unwrap());
+        report(
+            "block",
+            &format!("{} transactions, {} bytes", block["nTx"], raw_block.len()),
+        );
+
+        let transaction =
+            rpc_call(&url, "getrawtransaction", json!([coinbase, true, best])).unwrap();
+        assert_eq!(transaction["txid"], coinbase);
+        let raw = rpc_call(&url, "getrawtransaction", json!([coinbase, false, best])).unwrap();
+        assert_eq!(transaction["hex"], raw);
+        report("coinbase", &coinbase);
+
+        let refused = rpc_call(&url, "getblocktemplate", json!([{"rules": []}])).unwrap_err();
+        report("getblocktemplate", &refused);
+        if interface::Interface::of_url(&url) != Some(interface::Interface::JsonRpc)
+            && !url.contains("rpc=")
+        {
+            assert!(interface::is_not_offered(&refused), "{refused}");
+        }
+
+        let target = parse_node_rpc_target(&url).unwrap();
+        let wrong = format!(
+            "{}://__cookie__:wrong@{}:{}",
+            target.scheme.name(),
+            if target.host.contains(':') {
+                format!("[{}]", target.host)
+            } else {
+                target.host.clone()
+            },
+            target.port
+        );
+        let wrong = match url.split_once('#') {
+            Some((_, fragment)) => format!("{wrong}#{fragment}"),
+            None => wrong,
+        };
+        let refused = rpc_call(&wrong, "getblockcount", json!([])).unwrap_err();
+        report("wrong login", &refused);
+    }
+
     #[test]
     // Builds only with the ASIC server (`stratum-v2`), whose template code
     // it checks.
