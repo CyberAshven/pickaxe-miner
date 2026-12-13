@@ -171,6 +171,54 @@ impl MiningToken {
         }
     }
 
+    /// What: the donation of the web engine, the WebAssembly build that any
+    /// page runs (vox.cash, a `<pickaxe-miner>` tag, Pickaxe's own page).
+    /// Why: the owner's choice (2026-12-13): on the web the whole 4% goes to
+    /// the project address for now, while the native apps (desktop, CLI,
+    /// launcher) keep `fee_policy`. A site's host fee is separate: it is that
+    /// site's cut of the miner's share and never changes this donation.
+    /// A collaborator is added in one place, `WEB_PHOTON_COLLABORATOR`.
+    /// Look here if: a web page shows or pays a different donation split.
+    pub fn web_fee_policy(self, network: MiningNetwork) -> crate::donation::Policy {
+        match (self, network) {
+            (Self::Photon, MiningNetwork::Mainnet) => self.web_policy_with(WEB_PHOTON_COLLABORATOR),
+            (Self::Photon, MiningNetwork::Chipnet) => self.fee_policy(network),
+        }
+    }
+
+    /// The web policy with an optional collaborator and that person's part
+    /// of the default donation, in basis points; the project keeps the rest.
+    fn web_policy_with(self, collaborator: Option<(&'static str, u16)>) -> crate::donation::Policy {
+        use crate::donation::{Policy, Scheme};
+        let total = self.donation_default().bps();
+        let (address, bps) = collaborator.unwrap_or((DONATION_ADDRESS, 0));
+        Policy {
+            scheme: Scheme::Work([total - bps.min(total), bps.min(total)]),
+            addresses: [DONATION_ADDRESS, address],
+            host: None,
+        }
+    }
+
+    /// What: the policy and host fee a web page mines with: `web_fee_policy`
+    /// at the donation the page asked for, plus the site's host fee, if any.
+    /// Why: one place decides the web split, for the line a page shows and
+    /// for the work it mines.
+    pub fn browser_policy(
+        self,
+        network: MiningNetwork,
+        donation_percent: f64,
+        host_percent: f64,
+    ) -> Result<(crate::donation::Policy, u16), String> {
+        let policy = self.web_fee_policy(network);
+        let (scheme, host_bps) = crate::donation::host_work(
+            policy.scheme,
+            self.donation_default(),
+            donation_percent,
+            host_percent,
+        )?;
+        Ok((crate::donation::Policy { scheme, ..policy }, host_bps))
+    }
+
     pub fn photon_deployment(
         self,
         network: MiningNetwork,
@@ -231,6 +279,17 @@ impl MiningToken {
 
 /// shrec's share of the existing 2% donation.
 pub const SHREC_DONATION_ADDRESS: &str = "bitcoincash:zqqpfwsvht3uaf4y5sm53me90edmtx8cmyd0xx3fv3";
+
+/// Who shares the web engine's 4% PHOTON donation with the project address,
+/// and that person's part of the 4% in basis points
+/// (`MiningToken::web_fee_policy`). `None`: the project address takes all of
+/// it. `Some((SHREC_DONATION_ADDRESS, 200))` would pay 2% + 2%, as the native
+/// apps do. A new collaborator's address needs its own constant here.
+pub const WEB_PHOTON_COLLABORATOR: Option<(&str, u16)> = None;
+const _: () = assert!(match WEB_PHOTON_COLLABORATOR {
+    Some((_, bps)) => bps > 0 && bps <= 400,
+    None => true,
+});
 
 /// Preferred network transport for explicit submission/diagnostic operations.
 /// PHOTON and ELECTRIC can follow their covenant batons through native BCH
@@ -2256,6 +2315,91 @@ mod tests {
             TokenDonation::from_bps(400)
         );
         assert_eq!(crate::donation::NEW_TOKEN_DONATION.bps(), 150);
+    }
+
+    #[test]
+    fn the_web_engine_sends_photons_donation_to_the_project() {
+        let photon = MiningToken::Photon;
+        let mainnet = MiningNetwork::Mainnet;
+        let web = photon.web_fee_policy(mainnet);
+        assert_eq!(web.scheme.work(), [400, 0]);
+        assert_eq!(web.addresses[0], DONATION_ADDRESS);
+        // The native apps keep the 2% + 2% split.
+        assert_eq!(photon.fee_policy(mainnet).scheme.work(), [200, 200]);
+        assert_eq!(
+            photon.fee_policy(mainnet).addresses,
+            [DONATION_ADDRESS, SHREC_DONATION_ADDRESS]
+        );
+        // Chipnet already sends the whole 4% to one address.
+        assert_eq!(
+            photon.web_fee_policy(MiningNetwork::Chipnet).addresses,
+            photon.fee_policy(MiningNetwork::Chipnet).addresses
+        );
+
+        // A site's host fee comes out of the miner's share and leaves the
+        // donation as it is, with or without one.
+        for (host, bps) in [(0.0, 0), (0.01, 1), (2.0, 200), (10.0, 1_000)] {
+            let (policy, host_bps) = photon.browser_policy(mainnet, 0.0, host).unwrap();
+            assert_eq!((policy.scheme.work(), host_bps), ([400, 0], bps));
+            assert_eq!(policy.addresses[0], DONATION_ADDRESS);
+        }
+        // A raised donation still goes to the project; a lower one and a
+        // host fee over 10% are refused.
+        let (raised, _) = photon.browser_policy(mainnet, 6.0, 2.0).unwrap();
+        assert_eq!(raised.scheme.work(), [600, 0]);
+        assert!(photon.browser_policy(mainnet, 3.99, 0.0).is_err());
+        assert!(photon.browser_policy(mainnet, 0.0, 10.01).is_err());
+
+        let miner =
+            crate::tx::token_p2pkh_hash_to_cashaddr_for_network(&[0x42; 20], mainnet).unwrap();
+        assert_eq!(web.payouts(mainnet, &miner).unwrap()[1], DONATION_ADDRESS);
+        let recipients = web
+            .authorized(mainnet, &miner)
+            .unwrap()
+            .into_iter()
+            .map(|(recipient, _)| recipient)
+            .collect::<Vec<_>>();
+        use crate::donation::Recipient;
+        assert_eq!(recipients, [Recipient::Miner, Recipient::Project]);
+    }
+
+    #[test]
+    fn a_web_collaborator_is_one_setting() {
+        let photon = MiningToken::Photon;
+        let mainnet = MiningNetwork::Mainnet;
+        let shared = photon.web_policy_with(Some((SHREC_DONATION_ADDRESS, 200)));
+        assert_eq!(shared.scheme.work(), [200, 200]);
+        assert_eq!(shared.addresses, [DONATION_ADDRESS, SHREC_DONATION_ADDRESS]);
+        let miner =
+            crate::tx::token_p2pkh_hash_to_cashaddr_for_network(&[0x42; 20], mainnet).unwrap();
+        let payouts = shared.payouts(mainnet, &miner).unwrap();
+        assert_eq!(payouts[2], SHREC_DONATION_ADDRESS);
+        // Boundaries: 0, 1 basis point, the whole 4%, and one past it (capped).
+        for (bps, work) in [
+            (0, [400, 0]),
+            (1, [399, 1]),
+            (400, [0, 400]),
+            (401, [0, 400]),
+        ] {
+            let policy = photon.web_policy_with(Some((SHREC_DONATION_ADDRESS, bps)));
+            assert_eq!(policy.scheme.work(), work);
+        }
+        assert_eq!(
+            crate::donation::describe_host_work(shared.scheme, 200),
+            "Work: donation 4% (2% + 2%), host 2%, miner 94%."
+        );
+        assert_eq!(
+            crate::donation::host_work(shared.scheme, photon.donation_default(), 6.0, 2.0).unwrap(),
+            (crate::donation::Scheme::Work([400, 200]), 200)
+        );
+        assert!(photon
+            .web_policy_with(Some(("invalid", 200)))
+            .payouts(mainnet, &miner)
+            .is_err());
+        assert_eq!(
+            photon.web_policy_with(None).addresses,
+            [DONATION_ADDRESS, DONATION_ADDRESS]
+        );
     }
 
     #[test]

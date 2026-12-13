@@ -93,15 +93,10 @@ pub fn describe_browser_work(
     host_percent: f64,
 ) -> Result<String, JsValue> {
     let network = MiningNetwork::parse(network).map_err(error)?;
-    let token = MiningToken::Photon;
-    let (scheme, host_bps) = crate::donation::host_work(
-        token.fee_policy(network).scheme,
-        token.donation_default(),
-        donation_percent,
-        host_percent,
-    )
-    .map_err(error)?;
-    Ok(crate::donation::describe_host_work(scheme, host_bps))
+    let (policy, host_bps) = MiningToken::Photon
+        .browser_policy(network, donation_percent, host_percent)
+        .map_err(error)?;
+    Ok(crate::donation::describe_host_work(policy.scheme, host_bps))
 }
 
 #[wasm_bindgen]
@@ -135,14 +130,9 @@ impl BrowserMiner {
     ) -> Result<Self, JsValue> {
         let network = MiningNetwork::parse(network).map_err(error)?;
         let address = crate::config::validate_payout_address(network, address).map_err(error)?;
-        let token = MiningToken::Photon;
-        let (scheme, host_bps) = crate::donation::host_work(
-            token.fee_policy(network).scheme,
-            token.donation_default(),
-            donation_percent,
-            host_percent,
-        )
-        .map_err(error)?;
+        let (policy, host_bps) = MiningToken::Photon
+            .browser_policy(network, donation_percent, host_percent)
+            .map_err(error)?;
         let host_address = if host_bps == 0 {
             if !host_address.is_empty() {
                 return Err(error("a host fee needs a percentage"));
@@ -153,8 +143,6 @@ impl BrowserMiner {
         } else {
             crate::config::validate_payout_address(network, host_address).map_err(error)?
         };
-        let mut policy = token.fee_policy(network);
-        policy.scheme = scheme;
         let payouts = policy.payouts(network, &address).map_err(error)?;
         let engine = WgpuPhotonEngine::new_async(
             0,

@@ -36,7 +36,7 @@ script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss:
 ```
 
 The tag shows the payout address field, the work split (for example
-"Work: donation 4% (2% + 2%), host 2%, miner 94%."), intensity, Start, Stop,
+"Work: donation 4%, host 2%, miner 94%."), intensity, Start, Stop,
 status and hashrate. It uses plain elements with no styles of its own, so the
 site's CSS applies; the form has the class `pickaxe-miner`, and the split,
 status and hashrate lines have `pickaxe-split`, `pickaxe-status` and
