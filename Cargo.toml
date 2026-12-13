@@ -52,7 +52,7 @@ num-bigint = "0.5"
 num-traits = "0.2"
 hmac = "0.13"
 rand = "0.10"
-wgpu = { version = "30.0.1", default-features = false, features = ["std", "dx12", "vulkan", "metal", "webgpu", "wgsl"], optional = true }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "vulkan", "metal", "webgpu", "wgsl"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # What: Win32_System_Threading is listed for the job object's limit structure.
