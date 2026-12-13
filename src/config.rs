@@ -173,30 +173,15 @@ impl MiningToken {
 
     /// What: the donation of the web engine, the WebAssembly build that any
     /// page runs (vox.cash, a `<pickaxe-miner>` tag, Pickaxe's own page).
-    /// Why: the owner's choice (2026-12-13): on the web the whole 4% goes to
-    /// the project address for now, while the native apps (desktop, CLI,
-    /// launcher) keep `fee_policy`. A site's host fee is separate: it is that
-    /// site's cut of the miner's share and never changes this donation.
-    /// A collaborator is added in one place, `WEB_PHOTON_COLLABORATOR`.
+    /// Why: on the web each token's full default donation goes to the project
+    /// address unless `WEB_DONATION_COLLABORATORS` names a collaborator for
+    /// that token, while the native apps (desktop, CLI, launcher) keep their
+    /// own split (`fee_policy`, `electric::Deployment::donation_policy`). A
+    /// site's host fee is separate: it is that site's cut of the miner's
+    /// share and never changes this donation.
     /// Look here if: a web page shows or pays a different donation split.
     pub fn web_fee_policy(self, network: MiningNetwork) -> crate::donation::Policy {
-        match (self, network) {
-            (Self::Photon, MiningNetwork::Mainnet) => self.web_policy_with(WEB_PHOTON_COLLABORATOR),
-            (Self::Photon, MiningNetwork::Chipnet) => self.fee_policy(network),
-        }
-    }
-
-    /// The web policy with an optional collaborator and that person's part
-    /// of the default donation, in basis points; the project keeps the rest.
-    fn web_policy_with(self, collaborator: Option<(&'static str, u16)>) -> crate::donation::Policy {
-        use crate::donation::{Policy, Scheme};
-        let total = self.donation_default().bps();
-        let (address, bps) = collaborator.unwrap_or((DONATION_ADDRESS, 0));
-        Policy {
-            scheme: Scheme::Work([total - bps.min(total), bps.min(total)]),
-            addresses: [DONATION_ADDRESS, address],
-            host: None,
-        }
+        web_token_policy(self.as_str(), self.donation_default(), network)
     }
 
     /// What: the policy and host fee a web page mines with: `web_fee_policy`
@@ -280,16 +265,111 @@ impl MiningToken {
 /// shrec's share of the existing 2% donation.
 pub const SHREC_DONATION_ADDRESS: &str = "bitcoincash:zqqpfwsvht3uaf4y5sm53me90edmtx8cmyd0xx3fv3";
 
-/// Who shares the web engine's 4% PHOTON donation with the project address,
-/// and that person's part of the 4% in basis points
-/// (`MiningToken::web_fee_policy`). `None`: the project address takes all of
-/// it. `Some((SHREC_DONATION_ADDRESS, 200))` would pay 2% + 2%, as the native
-/// apps do. A new collaborator's address needs its own constant here.
-pub const WEB_PHOTON_COLLABORATOR: Option<(&str, u16)> = None;
-const _: () = assert!(match WEB_PHOTON_COLLABORATOR {
-    Some((_, bps)) => bps > 0 && bps <= 400,
-    None => true,
-});
+/// Optional collaborator share of the web engine's donation, per token:
+/// `(token_name, collaborator_address, bps_of_total_work)`.
+/// Empty means the project address (`DONATION_ADDRESS`) takes each token's
+/// full default donation on mainnet in the web engine (4% for PHOTON and
+/// ELECTRIC, 1.5% for any token added later), while native apps keep their
+/// own split (`MiningToken::fee_policy`, `electric::Deployment::donation_policy`).
+/// Add at most one entry per token (1..=default bps), for example
+/// `("photon", SHREC_DONATION_ADDRESS, 200)` for 2% + 2%.
+pub const WEB_DONATION_COLLABORATORS: &[(&str, &str, u16)] = &[];
+
+const fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !a[i].eq_ignore_ascii_case(&b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn validate_web_collaborators(entries: &[(&str, &str, u16)]) {
+    let mut i = 0;
+    while i < entries.len() {
+        let (token, address, bps) = entries[i];
+        assert!(
+            !token.is_empty(),
+            "web collaborator token must not be empty"
+        );
+        assert!(
+            !address.is_empty(),
+            "web collaborator address must not be empty"
+        );
+        assert!(
+            bps > 0 && bps <= 9_950,
+            "web collaborator bps must be in 1..=9950"
+        );
+        if ascii_eq_ignore_case(token.as_bytes(), b"photon")
+            || ascii_eq_ignore_case(token.as_bytes(), b"electric")
+        {
+            assert!(
+                bps <= 400,
+                "PHOTON and ELECTRIC web collaborator bps must be at most 400"
+            );
+        }
+        let mut j = i + 1;
+        while j < entries.len() {
+            assert!(
+                !ascii_eq_ignore_case(token.as_bytes(), entries[j].0.as_bytes()),
+                "duplicate web collaborator token"
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+const _: () = validate_web_collaborators(WEB_DONATION_COLLABORATORS);
+
+/// What: the web engine's mainnet/chipnet donation policy for any CashToken
+/// (PHOTON today, ELECTRIC or any future token added to the browser engine).
+/// Why: `WEB_DONATION_COLLABORATORS` lets the maintainer keep 100% to the
+/// project address or share a token's donation with one collaborator without
+/// changing native Pickaxe splits (`MiningToken::fee_policy`,
+/// `electric::Deployment::donation_policy`).
+pub fn web_token_policy(
+    token: &str,
+    default: crate::donation::TokenDonation,
+    network: MiningNetwork,
+) -> crate::donation::Policy {
+    web_token_policy_with(token, default, network, WEB_DONATION_COLLABORATORS)
+}
+
+pub(crate) fn web_token_policy_with(
+    token: &str,
+    default: crate::donation::TokenDonation,
+    network: MiningNetwork,
+    collaborators: &[(&'static str, &'static str, u16)],
+) -> crate::donation::Policy {
+    use crate::donation::{Policy, Scheme};
+    let total = default.bps();
+    match network {
+        MiningNetwork::Chipnet => Policy {
+            scheme: Scheme::Work([total, 0]),
+            addresses: [CHIPNET_DONATION_ADDRESS, CHIPNET_DONATION_ADDRESS],
+            host: None,
+        },
+        MiningNetwork::Mainnet => {
+            let token = token.trim();
+            let (address, bps) = collaborators
+                .iter()
+                .find(|(name, _, _)| name.trim().eq_ignore_ascii_case(token))
+                .map(|&(_, address, bps)| (address, bps.min(total)))
+                .unwrap_or((DONATION_ADDRESS, 0));
+            Policy {
+                scheme: Scheme::Work([total - bps, bps]),
+                addresses: [DONATION_ADDRESS, address],
+                host: None,
+            }
+        }
+    }
+}
 
 /// Preferred network transport for explicit submission/diagnostic operations.
 /// PHOTON and ELECTRIC can follow their covenant batons through native BCH
@@ -2367,7 +2447,12 @@ mod tests {
     fn a_web_collaborator_is_one_setting() {
         let photon = MiningToken::Photon;
         let mainnet = MiningNetwork::Mainnet;
-        let shared = photon.web_policy_with(Some((SHREC_DONATION_ADDRESS, 200)));
+        let shared = web_token_policy_with(
+            "photon",
+            photon.donation_default(),
+            mainnet,
+            &[("photon", SHREC_DONATION_ADDRESS, 200)],
+        );
         assert_eq!(shared.scheme.work(), [200, 200]);
         assert_eq!(shared.addresses, [DONATION_ADDRESS, SHREC_DONATION_ADDRESS]);
         let miner =
@@ -2381,7 +2466,12 @@ mod tests {
             (400, [0, 400]),
             (401, [0, 400]),
         ] {
-            let policy = photon.web_policy_with(Some((SHREC_DONATION_ADDRESS, bps)));
+            let policy = web_token_policy_with(
+                "PHOTON",
+                photon.donation_default(),
+                mainnet,
+                &[("photon", SHREC_DONATION_ADDRESS, bps)],
+            );
             assert_eq!(policy.scheme.work(), work);
         }
         assert_eq!(
@@ -2392,14 +2482,73 @@ mod tests {
             crate::donation::host_work(shared.scheme, photon.donation_default(), 6.0, 2.0).unwrap(),
             (crate::donation::Scheme::Work([400, 200]), 200)
         );
-        assert!(photon
-            .web_policy_with(Some(("invalid", 200)))
-            .payouts(mainnet, &miner)
-            .is_err());
+        assert!(web_token_policy_with(
+            "photon",
+            photon.donation_default(),
+            mainnet,
+            &[("photon", "invalid", 200)],
+        )
+        .payouts(mainnet, &miner)
+        .is_err());
         assert_eq!(
-            photon.web_policy_with(None).addresses,
+            web_token_policy_with("photon", photon.donation_default(), mainnet, &[]).addresses,
             [DONATION_ADDRESS, DONATION_ADDRESS]
         );
+
+        // Token-agnostic policy: ELECTRIC (4%) and any future CashToken (1.5%
+        // NEW_TOKEN_DONATION) send the full donation to the project unless
+        // that specific token has a collaborator entry.
+        let electric_default = crate::donation::TokenDonation::from_bps(400);
+        let future_default = crate::donation::NEW_TOKEN_DONATION;
+        let photon_only = &[("photon", SHREC_DONATION_ADDRESS, 200)];
+        let electric_web =
+            web_token_policy_with("electric", electric_default, mainnet, photon_only);
+        assert_eq!(electric_web.scheme.work(), [400, 0]);
+        assert_eq!(electric_web.addresses, [DONATION_ADDRESS, DONATION_ADDRESS]);
+        let future_web = web_token_policy_with("future", future_default, mainnet, photon_only);
+        assert_eq!(future_web.scheme.work(), [150, 0]);
+        assert_eq!(future_web.addresses, [DONATION_ADDRESS, DONATION_ADDRESS]);
+        let multi = &[
+            ("photon", SHREC_DONATION_ADDRESS, 200),
+            ("future", SHREC_DONATION_ADDRESS, 50),
+        ];
+        let future_split = web_token_policy_with("FUTURE", future_default, mainnet, multi);
+        assert_eq!(future_split.scheme.work(), [100, 50]);
+        assert_eq!(
+            future_split.addresses,
+            [DONATION_ADDRESS, SHREC_DONATION_ADDRESS]
+        );
+        // Chipnet always routes to CHIPNET_DONATION_ADDRESS regardless of mainnet collaborators.
+        let future_chipnet =
+            web_token_policy_with("future", future_default, MiningNetwork::Chipnet, multi);
+        assert_eq!(future_chipnet.scheme.work(), [150, 0]);
+        assert_eq!(
+            future_chipnet.addresses,
+            [CHIPNET_DONATION_ADDRESS, CHIPNET_DONATION_ADDRESS]
+        );
+
+        validate_web_collaborators(multi);
+    }
+
+    #[test]
+    #[should_panic(expected = "web collaborator bps must be in 1..=9950")]
+    fn web_collaborator_rejects_zero_bps() {
+        validate_web_collaborators(&[("photon", SHREC_DONATION_ADDRESS, 0)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "PHOTON and ELECTRIC web collaborator bps must be at most 400")]
+    fn web_collaborator_rejects_over_photon_cap() {
+        validate_web_collaborators(&[("photon", SHREC_DONATION_ADDRESS, 401)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate web collaborator token")]
+    fn web_collaborator_rejects_duplicate_tokens_case_insensitively() {
+        validate_web_collaborators(&[
+            ("PHOTON", SHREC_DONATION_ADDRESS, 200),
+            ("photon", DONATION_ADDRESS, 100),
+        ]);
     }
 
     #[test]
