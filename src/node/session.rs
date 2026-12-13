@@ -16,6 +16,17 @@ use std::collections::HashMap;
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
+/// The largest reply read from a node over gRPC or Cap'n Proto
+/// What: 4 GiB, the most one P2P message (so one block) can carry. The
+/// libraries' own defaults (gRPC 4 MiB, Cap'n Proto 64 MiB) do not apply.
+/// Why: a block or a template is as large as the block size limit, which
+/// follows ABLA (CHIP-2023-04) and has no fixed top; at 4 MiB a mainnet
+/// template or block over 4 MiB already failed. JSON-RPC replies have no
+/// bound of their own either: the node is the one the miner chose.
+/// Look here if: a large block or template fails as "too large" over gRPC
+/// or Cap'n Proto but not over JSON-RPC.
+pub(super) const MAX_REPLY_BYTES: usize = u32::MAX as usize;
+
 /// How to reach a node, as a thread keeps it.
 #[derive(Clone)]
 pub(super) struct Spec {

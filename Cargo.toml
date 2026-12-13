@@ -143,6 +143,9 @@ js-sys = "0.3"
 naga = { version = "31.0.1", features = ["wgsl-in"] }
 # Builds asic-rs test data (temperatures, fan speeds) in fleet tests.
 measurements = "0.11"
+# A gRPC reply body with trailers in the node::grpc tests; already in the
+# tree through tonic.
+http-body = "1.1"
 
 [build-dependencies]
 sha2 = "0.11"

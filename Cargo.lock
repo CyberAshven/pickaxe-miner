@@ -4588,6 +4588,7 @@ dependencies = [
  "hex",
  "hmac",
  "http",
+ "http-body",
  "hyper-util",
  "image",
  "js-sys",

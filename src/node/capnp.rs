@@ -30,6 +30,13 @@ use std::time::Duration;
 
 const LABEL: &str = "Knuth Cap'n Proto";
 
+/// Reads messages up to `session::MAX_REPLY_BYTES`.
+fn reader_options() -> capnp::message::ReaderOptions {
+    let mut options = capnp::message::ReaderOptions::new();
+    options.traversal_limit_in_words(Some(session::MAX_REPLY_BYTES / 8));
+    options
+}
+
 static THREADS: OnceLock<Threads<Option<String>>> = OnceLock::new();
 
 /// Answers `method` over Knuth's Cap'n Proto.
@@ -101,7 +108,7 @@ impl Session for Capnp {
             reader.compat(),
             writer.compat_write(),
             Side::Client,
-            capnp::message::ReaderOptions::new(),
+            reader_options(),
         );
         let mut rpc = capnp_rpc::RpcSystem::new(Box::new(network), None);
         // Its errors reach the calls; the default prints them, over the
@@ -270,6 +277,26 @@ mod tests {
     // are.
     // Look here if: a newer call fails against an older Knuth instead of
     // falling back.
+    // What: a reply past Cap'n Proto's default 64 MiB is read, as a block
+    // or template above 64 MiB will be under ABLA; the default refuses it.
+    // Look here if: `reader_options` or `session::MAX_REPLY_BYTES` changes.
+    #[test]
+    fn a_reply_past_64_mib_is_read() {
+        let big = vec![7u8; 64 * 1024 * 1024 + 8];
+        let mut message = capnp::message::Builder::new_default();
+        message.set_root::<capnp::data::Owned>(&big[..]).unwrap();
+        let mut bytes = Vec::new();
+        capnp::serialize::write_message(&mut bytes, &message).unwrap();
+        let read = capnp::serialize::read_message(&mut &bytes[..], reader_options()).unwrap();
+        assert_eq!(
+            read.get_root::<capnp::data::Reader>().unwrap().len(),
+            big.len()
+        );
+        let refused =
+            capnp::serialize::read_message(&mut &bytes[..], capnp::message::ReaderOptions::new());
+        assert!(refused.is_err());
+    }
+
     #[test]
     fn a_method_knuth_does_not_have_yet_is_not_offered() {
         let older = transport(capnp::Error::unimplemented("method not implemented".into()));

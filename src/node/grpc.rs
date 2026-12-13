@@ -98,7 +98,7 @@ impl Session for Grpc {
     async fn open(spec: &Spec, login: &Login) -> Result<Self, String> {
         let channel = channel(spec).await?;
         let mut grpc = Self {
-            client: tonic::client::Grpc::new(channel),
+            client: client(channel),
             service: if spec.tls.is_some() {
                 Service::Bchd
             } else {
@@ -129,6 +129,11 @@ impl Session for Grpc {
         let label = self.label();
         result.map_err(|error| interface::unimplemented_is_not_offered(error, method, label))
     }
+}
+
+/// A gRPC client that reads replies up to `session::MAX_REPLY_BYTES`.
+fn client<T>(service: T) -> tonic::client::Grpc<T> {
+    tonic::client::Grpc::new(service).max_decoding_message_size(session::MAX_REPLY_BYTES)
 }
 
 /// A TCP connection to the node, in TLS when the spec has its pins; one
@@ -933,6 +938,105 @@ struct Submit {
 mod tests {
     use super::*;
     use prost::Message;
+
+    /// A reply of many short byte strings, so every length is one byte.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Big {
+        #[prost(bytes = "vec", repeated, tag = "1")]
+        items: Vec<Vec<u8>>,
+    }
+
+    /// A gRPC service that answers every call with `Big` of `items` items,
+    /// then `grpc-status` 0 in the trailers, as a server sends a reply.
+    #[derive(Clone)]
+    struct Answers {
+        items: usize,
+    }
+
+    /// A reply body: one data frame, then the trailers.
+    struct Reply {
+        frames: std::collections::VecDeque<http_body::Frame<std::collections::VecDeque<u8>>>,
+    }
+
+    impl http_body::Body for Reply {
+        type Data = std::collections::VecDeque<u8>;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Ready(self.frames.pop_front().map(Ok))
+        }
+    }
+
+    impl tower::Service<http::Request<tonic::body::Body>> for Answers {
+        type Response = http::Response<Reply>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: http::Request<tonic::body::Body>) -> Self::Future {
+            let message = Big {
+                items: vec![vec![b'a'; 100]; self.items],
+            }
+            .encode_to_vec();
+            let mut framed = vec![0u8];
+            framed.extend((message.len() as u32).to_be_bytes());
+            framed.extend(message);
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            let reply = Reply {
+                frames: [
+                    http_body::Frame::data(framed.into()),
+                    http_body::Frame::trailers(trailers),
+                ]
+                .into(),
+            };
+            std::future::ready(Ok(http::Response::builder()
+                .header("content-type", "application/grpc")
+                .body(reply)
+                .expect("a response")))
+        }
+    }
+
+    async fn ask(mut client: tonic::client::Grpc<Answers>) -> Result<Big, Status> {
+        client
+            .ready()
+            .await
+            .map_err(|error| Status::unknown(error.to_string()))?;
+        let path = http::uri::PathAndQuery::from_static("/test.Test/Big");
+        let codec = tonic_prost::ProstCodec::<(), Big>::default();
+        client
+            .unary(tonic::Request::new(()), path, codec)
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    // What: a reply past gRPC's default 4 MiB is read, as a mainnet block or
+    // template over 4 MiB is; the library default refuses it.
+    // Why: tonic refuses replies over 4 MiB unless told otherwise.
+    // Look here if: `client` or `session::MAX_REPLY_BYTES` changes.
+    #[test]
+    fn a_reply_past_4_mib_is_read() {
+        // 45,001 items of 102 bytes: 4,590,102 bytes.
+        let answers = Answers { items: 45_001 };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let read = runtime.block_on(ask(client(answers.clone()))).unwrap();
+        assert_eq!(read.items.len(), 45_001);
+        let refused = runtime
+            .block_on(ask(tonic::client::Grpc::new(answers)))
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::OutOfRange, "{refused}");
+    }
 
     // What: bchd's answers turned into BCHN's JSON: the chain, an output
     // with a token, and the mempool's links.
