@@ -9,7 +9,9 @@
 // default than the Pickaxe page.
 import init, { browser_config, describe_browser_work } from './pkg/pickaxe_miner.js';
 import { unsupportedReason } from './platform.js';
-import { runMiner } from './miner.js';
+import { runMiner, type MinerProgress } from './miner.js';
+
+export type { MinerProgress };
 
 export interface MineOptions {
   /** The visitor's payout address. */
@@ -27,6 +29,8 @@ export interface MineOptions {
   onStatus?: (text: string) => void;
   onLog?: (text: string) => void;
   onStats?: (text: string) => void;
+  /** Hashrate, average, accepted rewards and elapsed time as numbers, once per second. */
+  onProgress?: (value: MinerProgress) => void;
   /** The address the engine accepted, in its canonical form. */
   onAddress?: (address: string) => void;
   /** Where the pending reward is kept across reloads. Default `localStorage`. */
@@ -118,6 +122,7 @@ export function mine(options: MineOptions): Mining {
         status,
         log: options.onLog ?? ignore,
         stats: options.onStats ?? ignore,
+        ...(options.onProgress ? { progress: options.onProgress } : {}),
         onAddress: options.onAddress ?? ignore,
         load: key => storage.getItem(key),
         save: (key, value) => { storage.setItem(key, value); },

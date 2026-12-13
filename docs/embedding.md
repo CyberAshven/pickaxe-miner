@@ -72,8 +72,11 @@ await mining.done; // settles on stop, rejects with the reason mining ended
 
 `mine` options: `address` (required), `network`, `host`, `donationPercent`,
 `intensity`, `endpoints` (Fulcrum `wss://` servers; the default is the list
-compiled into the engine), `onStatus`, `onLog`, `onStats`, `onAddress` and
-`storage`. `mining.setIntensity(percent)` changes intensity while mining.
+compiled into the engine), `onStatus`, `onLog`, `onStats`, `onProgress`,
+`onAddress` and `storage`. `onStats` gives the Pickaxe page's two text lines;
+`onProgress` gives the same figures as numbers once per second:
+`{ hashrate, averageHashrate, accepted, elapsedMs }`, rates in hashes per
+second. `mining.setIntensity(percent)` changes intensity while mining.
 `config(network)` returns the engine's version, tokens, servers and script
 hash.
 
