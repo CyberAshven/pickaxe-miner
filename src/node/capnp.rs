@@ -134,12 +134,20 @@ impl Session for Capnp {
     }
 
     async fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
-        knuth::call(self, method, params).await
+        knuth::call(self, method, params)
+            .await
+            .map_err(|error| super::interface::unimplemented_is_not_offered(error, method, LABEL))
     }
 }
 
 fn transport(error: capnp::Error) -> String {
-    format!("{LABEL}: {error}")
+    match error.kind {
+        // A node older than this Pickaxe (`interface::UNIMPLEMENTED`).
+        capnp::ErrorKind::Unimplemented => {
+            format!("{LABEL}: {}", super::interface::UNIMPLEMENTED)
+        }
+        _ => format!("{LABEL}: {error}"),
+    }
 }
 
 /// Knuth's error, and whether it is "not found".
@@ -250,5 +258,25 @@ impl Reads for Capnp {
                 (false, error) => Err(error),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // What: a method a Knuth does not have yet is "not offered", like any
+    // call Cap'n Proto does not answer; other transport errors stay as they
+    // are.
+    // Look here if: a newer call fails against an older Knuth instead of
+    // falling back.
+    #[test]
+    fn a_method_knuth_does_not_have_yet_is_not_offered() {
+        let older = transport(capnp::Error::unimplemented("method not implemented".into()));
+        let error =
+            super::super::interface::unimplemented_is_not_offered(older, "submitblock", LABEL);
+        assert!(super::super::interface::is_not_offered(&error), "{error}");
+        let gone = transport(capnp::Error::disconnected("closed".into()));
+        assert!(!super::super::interface::is_not_offered(&gone), "{gone}");
     }
 }

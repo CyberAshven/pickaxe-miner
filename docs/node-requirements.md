@@ -64,7 +64,11 @@ Pickaxe follows Knuth's rules for its interfaces:
 - Nothing falls back by itself. A call an interface does not answer fails
   with "METHOD is not offered over INTERFACE: it needs the node's
   JSON-RPC". The one way around it is written in the URL: a gRPC URL that
-  names its node's JSON-RPC port (`#rpc=8334`) sends those calls there.
+  names its node's JSON-RPC port (`#rpc=8334`) sends those calls there. A
+  node that answers "unimplemented" for a call is treated the same way:
+  Knuth is bringing every JSON-RPC method to its gRPC and Cap'n Proto
+  (k-nuth/kth#890), and a Pickaxe that has learned a newer call still works
+  with an older Knuth.
 - One login. Knuth's gRPC and Cap'n Proto take the same login as its
   JSON-RPC: its cookie (saved for the node, or `PICKAXE_NODE_RPC_COOKIE`),
   or `PICKAXE_NODE_RPC_USER` and `PICKAXE_NODE_RPC_PASSWORD`.

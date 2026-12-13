@@ -207,6 +207,30 @@ pub fn not_offered(method: &str, interface: &str) -> String {
     format!("{method}{NOT_OFFERED_MARK}{interface}: it needs the node's JSON-RPC")
 }
 
+// Calls a node does not have yet
+// What: a gRPC or Cap'n Proto node that answers "unimplemented" for a call
+// (it is older than this Pickaxe) is taken as not offering it, so the call
+// fails as any not-offered call does and a URL with `#rpc=` sends it to the
+// node's JSON-RPC.
+// Why: Knuth is bringing every JSON-RPC method to its gRPC and Cap'n Proto
+// (k-nuth/kth#890); a Pickaxe that has learned a new call must still work
+// with a Knuth that has not.
+// Look here if: a newer call fails against an older node instead of falling
+// back.
+/// The text the gRPC and Cap'n Proto modules give a call the node does not
+/// have.
+pub(crate) const UNIMPLEMENTED: &str = "the node does not have this call";
+
+/// `error` from `method`, with a call the node does not have turned into
+/// `not_offered`.
+pub(crate) fn unimplemented_is_not_offered(error: String, method: &str, interface: &str) -> String {
+    if error.ends_with(UNIMPLEMENTED) {
+        not_offered(method, interface)
+    } else {
+        error
+    }
+}
+
 /// Whether `error` says an interface does not answer the method.
 pub fn is_not_offered(error: &str) -> bool {
     error.contains(NOT_OFFERED_MARK)
@@ -313,6 +337,19 @@ mod tests {
         }
         // The scan itself still finds the calls.
         assert!(seen > 30, "only {seen} node calls found");
+    }
+
+    #[test]
+    fn a_call_the_node_does_not_have_is_not_offered() {
+        let older = format!("Knuth gRPC: {UNIMPLEMENTED}");
+        let error = unimplemented_is_not_offered(older, "sendrawtransaction", "Knuth gRPC");
+        assert!(is_not_offered(&error), "{error}");
+        assert!(error.starts_with("sendrawtransaction"), "{error}");
+        let other = "Knuth gRPC: not found".to_string();
+        assert_eq!(
+            unimplemented_is_not_offered(other.clone(), "getblock", "Knuth gRPC"),
+            other
+        );
     }
 
     #[test]

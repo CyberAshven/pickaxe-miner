@@ -122,10 +122,12 @@ impl Session for Grpc {
     }
 
     async fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
-        match self.service {
+        let result = match self.service {
             Service::Knuth => knuth::call(self, method, params).await,
             Service::Bchd => self.bchd(method, params).await,
-        }
+        };
+        let label = self.label();
+        result.map_err(|error| interface::unimplemented_is_not_offered(error, method, label))
     }
 }
 
@@ -254,12 +256,7 @@ impl Grpc {
     }
 
     fn error(&self, status: &Status) -> String {
-        match status.code() {
-            // The exact text, which the setup and the ASIC server look
-            // for (bchd's token: its bchd.conf here, or GRPC_TOKEN_ENV).
-            Code::Unauthenticated | Code::PermissionDenied => NODE_RPC_LOGIN_REFUSED.into(),
-            _ => format!("{}: {}", self.label(), status.message()),
-        }
+        status_text(self.label(), status)
     }
 
     async fn bchd_info(&mut self) -> Result<BchdChain, Status> {
@@ -534,6 +531,18 @@ impl Reads for Grpc {
             Err(status) if status.code() == Code::NotFound => Ok(None),
             Err(status) => Err(self.error(&status)),
         }
+    }
+}
+
+/// A gRPC status as Pickaxe's error text.
+fn status_text(label: &str, status: &Status) -> String {
+    match status.code() {
+        // The exact text, which the setup and the ASIC server look for
+        // (bchd's token: its bchd.conf here, or GRPC_TOKEN_ENV).
+        Code::Unauthenticated | Code::PermissionDenied => NODE_RPC_LOGIN_REFUSED.into(),
+        // A node older than this Pickaxe (`interface::UNIMPLEMENTED`).
+        Code::Unimplemented => format!("{label}: {}", interface::UNIMPLEMENTED),
+        _ => format!("{label}: {}", status.message()),
     }
 }
 
@@ -1048,6 +1057,22 @@ mod tests {
         assert_eq!(shown[&parent]["spentby"], json!([child]));
         assert_eq!(shown[&child]["depends"], json!([parent]));
         assert_eq!(shown[&child]["time"], 11);
+    }
+
+    #[test]
+    fn statuses_become_pickaxes_errors() {
+        assert_eq!(
+            status_text("Knuth gRPC", &Status::unauthenticated("no")),
+            NODE_RPC_LOGIN_REFUSED
+        );
+        let older = status_text("Knuth gRPC", &Status::unimplemented("unknown method"));
+        assert!(interface::is_not_offered(
+            &interface::unimplemented_is_not_offered(older, "sendrawtransaction", "Knuth gRPC")
+        ));
+        assert_eq!(
+            status_text("bchd gRPC", &Status::internal("txn-mempool-conflict")),
+            "bchd gRPC: txn-mempool-conflict"
+        );
     }
 
     #[test]
