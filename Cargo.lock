@@ -219,9 +219,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ea969edeb638e9fba4d6f55068f8c5272c47299e2dd13969b75e6837fc7dc12"
+checksum = "fbf14cab5d39c27458da1d065d3253e85b206dbe61b623d5c89d2b3cb9b2d2a0"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -274,9 +274,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-core"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f98ac2c7bd823e8aef34614b4764166a398ea482acc7beffcdd263f4faf5f62"
+checksum = "7d33d08a14574e88da8fec5a8066fd1391a9bec79c4dbebdd60b3e2ff05770fa"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -289,6 +289,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "strum",
  "tokio",
  "tracing",
@@ -298,9 +299,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-antminer"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86183fa5527babf766fd0470a938d356935a0d7b57e8212089718153deac55bd"
+checksum = "e6a4af8a222f776dd4606538c4c6a244d4edc46e9643191b256b63aa7d39f387"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -321,9 +322,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-auradine"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5085506b7512aecca28eb9ba6fd9ed672ecf505207445e9012746b99cac5bdcd"
+checksum = "da573be96a2cb145cb49714e599baf899d6f388d336ac2898a40ffd3e1dc6c38"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -340,9 +341,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-avalonminer"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3035a06757da21a229cfa10ef47ee5ec2fc6a6d1d49854b28a27e8081a1f955b"
+checksum = "25a616a1d7cc3c96ebf7d32088e4ba5efbeb120a5ffb60ec323ed552869bc2c9"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -358,9 +359,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-bitaxe"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad997d22e3f4b9f6eba23801d5cbd0e37c0f9ead416b323cdce960f9f6f47f7"
+checksum = "43283a6d873512c5f9e5b47606133fb848bf525873bc5b11f2dc5001eeb06c9f"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -372,14 +373,16 @@ dependencies = [
  "reqwest",
  "semver",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "asic-rs-firmwares-braiins"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "124939d8c164c24d3e413c10cc92a28c2628e14202a50c2f1670202d20026c14"
+checksum = "ab4dbccb38d0d223f722dd59b006aada9ffe8a133aeff1f2ff64dddca3a77918"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -392,14 +395,15 @@ dependencies = [
  "reqwest",
  "semver",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
 ]
 
 [[package]]
 name = "asic-rs-firmwares-elphapex"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f524dfc4ee823949152e4617b9536f239f9c70d45929d860b60b040aa250fc19"
+checksum = "45c782ff1ea4dba6ae2df4f76058ecfbf46e11d2a5cb3981c6b7a5cd8bfdbfb8"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -417,9 +421,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-epic"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "804c95221ebf6e9ab56c2ba156a58db72fc53fba25d9ca90beaa9493006a60a9"
+checksum = "48a833c2891b543a5f0b22df86a3825959c6318f742b6fabecc06f175eabc662"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -441,9 +445,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-forgeaxe"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbfba035ce690ced35623328d38bef16221e9080ba8cf8e4eb9e2d0c4c120e55"
+checksum = "7fc1afaf81dff5d48a734f90e39055ad1fff2c48a66c0d1b179e173439c8fc01"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -460,9 +464,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-futurebit"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea4aa24fd9a88f79cea688c28c3f2992aa04b267c698b1797f941c518a4cc752"
+checksum = "6d7e82139e0bb23d3c95f0af687a284a72539a87c0cc1f733517d21c166768ba"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -479,9 +483,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-goldshell"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01950383c31188b981f0304eb23b4cca35485701751aa7cd2ab0526fa21ad6f8"
+checksum = "bef10c8d9fb4814710a520436f9e151e57dd922b6aceb07d57881d13e9f9c4ce"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -497,9 +501,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-luxminer"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2d106b7c4a9a1a3d4a5d3631e691de3e5344afcddd35a16b7c527bd40024bf2"
+checksum = "e812817967d22d1750320daeab5c1be26ca487c9eddc197e191353f5c65112a9"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -507,6 +511,7 @@ dependencies = [
  "async-trait",
  "macaddr",
  "measurements",
+ "reqwest",
  "semver",
  "serde_json",
  "tokio",
@@ -514,9 +519,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-marathon"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3123f55fc48728ef64de1cdf22b63cc7fd967cc7b29bc998f0d2eca94f6dd82"
+checksum = "aaccd50244b37f376d0ead01b5b82df1119877f83df1ad6a20c88d3afe038aeb"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -534,9 +539,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-nerdaxe"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4765c2e69516584f865e7b605d75fb2bafa2f9e993b3c1cbaf705f0544c1969"
+checksum = "a21c2e26f1deed05a1ab442021b6017e2954f7ee3c614483d358478a690016be"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -549,13 +554,14 @@ dependencies = [
  "semver",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "asic-rs-firmwares-proto"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c2f93c42c7edfd5af863eb1571975e60a6f2e3081711de6dd196ea4f7c40edf"
+checksum = "b7a0bcfb32dd53fb8feaa10f94d08436774f1eff80c1663cda758fcabda25b9b"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -573,9 +579,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-sealminer"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f21b7831ec31a374661ec8d64fb5dd0d66d34193d91339514b24d0681d6f85a8"
+checksum = "295d570d97d40937b1ee436ca7c274dc5a1edc1b6047c5f80f5f0d50b9dfff1a"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -592,9 +598,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-vnish"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b71e2798f4ffa9344e2dbad48b11499436a42ac0a7746c5e2c9ee88898e9ea2"
+checksum = "14981156c866e260c9e9bdf688ed01754412b89b688be6f51a85e22f085ff611"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -612,9 +618,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-volcminer"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "568723e33570d0dc4bb56e0d0afd9afd8fe6c18e6527adfe93b036cdf073f0e1"
+checksum = "0d20814a737ba08f9222655b7159b43ebc19104260bec70e44369f2725ecca67"
 dependencies = [
  "anyhow",
  "asic-rs-core",
@@ -633,9 +639,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-firmwares-whatsminer"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73697246ba72840d8dfd6a77fc1b4a3b37f09b80f24e0e1b76d9740743f4a8c3"
+checksum = "e52e51b76fc799272bbe4777a6983954289f5194874a94a9a87c2fdc0494a5e5"
 dependencies = [
  "aes",
  "anyhow",
@@ -651,6 +657,7 @@ dependencies = [
  "md5",
  "md5crypt",
  "measurements",
+ "reqwest",
  "semver",
  "serde_json",
  "sha2 0.10.9",
@@ -660,9 +667,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-macros"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f33c02bcb773c4f0403466b6868c58619076abac15b6f934d5dbf6bd95eff31"
+checksum = "bf9f8eb5409362cd55c29dd2f1a9310b00bdd4369a8a7a9a0d69531a76f281c2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -671,9 +678,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-antminer"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40669be87710b53746906eb70cb18dabffba032fc052dcf92cfebb8a0e125b87"
+checksum = "e75b6e8a4d1554a14a85fb0d9423fc1614bb8f75ac0e8419ab09f3e76a9b3c31"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -685,9 +692,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-auradine"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "979d24137f8e1fab2b54b056aef3a253d085a88ab997cb65b81918d7e5e1b1c5"
+checksum = "7302b9d40a186c2ec9786b651ea45f01d41a84ad5784e5835e06876bdc6bb471"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -699,9 +706,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-avalon"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "388cceeb75b04538ee70e4a5515419c0dd742dd5fcee04d3850cda84078fee35"
+checksum = "1734a4aa3039ab6a509b58da4c5e7735146288f646340fef6d65c3d616360608"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -713,9 +720,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-bitaxe"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84e57eb855f63a9334107f7e70c06feab9d11fec6982de409d44cdcab4037956"
+checksum = "78787cd77d17547ac2ea114806cbab6a3a89affb31296be32358710a01229af8"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -727,9 +734,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-braiins"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ae61d977bab4cf9fd6bde81e37894ffdb1df4a1cf6429ea85c6cd8890909e77"
+checksum = "b24e6c4d333ce320de77f105df207386219eebbdbbadb41a06e17c39b7c47fff"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -741,9 +748,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-elphapex"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b6676a0c88126d7e38e82b3b27fb0e0cc66c236ac5e0450db8ccddb54f2fb6f"
+checksum = "af2eee657a78171079338f5458b6c16693de4789f9d0365db5c42bdf292d4ed9"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -755,9 +762,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-epic"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eca1c723297825226e479b896c8e4ffe67f173e4aa50d2fb867b9df07bb18a92"
+checksum = "f7bef7ff09bd1d9bb5980d2f72da67d834a49d253eba96214fed0d6cd078909a"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -769,9 +776,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-forgeaxe"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4414b883ca1de942575ab87216b95a8dd5747bb7d6918ec199e3523a26413cd"
+checksum = "66c86dc657d2debefa0bf689d620dc741f86bdd9d1c16c864ca122bd8a1d78df"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -783,9 +790,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-futurebit"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7df8756c37e2c7be93a0ecfad1442de722515b324e84b857b110f24a11d99f5f"
+checksum = "eb10566eba93c0fb173c3c67c3082d683f9b0b4994525678d76a877f727fac8a"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -797,9 +804,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-goldshell"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bae86af4ab629360f0d2f3bdf50e09a911f2c833ec1d7b517eab66d0dd1b22c2"
+checksum = "9b30b2dee335908b8dc818a965e5b380bbdbb6db4680dd6911d3e144b3f3fec0"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -811,9 +818,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-marathon"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5dfe4928b614b1ad3c1aad59ab4481647ef4c42c3a054fb02a51834aecfcda3"
+checksum = "ca94cd2399c27dd30ee033e2f7ae32a496c200a99c68e6652346ac7320982a85"
 dependencies = [
  "asic-rs-core",
  "serde",
@@ -824,9 +831,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-nerdaxe"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "deb67045bc98ecc60afbb13966de814b6a3c71de7b9bab618fac6c644cf68f6b"
+checksum = "024c57c1114331683e7cee93114d34ee4fa379709e90f474e3fe9cea51d2aaec"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -838,9 +845,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-proto"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d1856b0c78f08c5af858c82de19199050e5e8502dcd13508fc2831d04967ed"
+checksum = "083ad1818807ed50f794021bf9a9a8b6e29a214cd0edf3bc2e19073cfec6370f"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -852,9 +859,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-sealminer"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "180c2a7c9f86dc5c40509ccc2a5fc8df0711931c3abbbf0666c16b7208a898fe"
+checksum = "05daae37e66d0f88ed0025821757983319f2236c4db037b50caa5d57091b4ae3"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -866,9 +873,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-volcminer"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da139826d93c665ac4b26d35e2808a7f257bc08fcc066d8f0265694267f50dbf"
+checksum = "490f1e61a1ce8c97b6f340cd1ad4d4177b4348aea46c213dc278257e997e6fd1"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
@@ -880,9 +887,9 @@ dependencies = [
 
 [[package]]
 name = "asic-rs-makes-whatsminer"
-version = "0.8.11"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20a4aabfcf79d7013fe4b8b374d18567492fc885b641208805af9be36206b599"
+checksum = "1325886e9aed765ed67523cedde682a94f639bf081453225921e6ed3a93d6a31"
 dependencies = [
  "asic-rs-core",
  "asic-rs-macros",
