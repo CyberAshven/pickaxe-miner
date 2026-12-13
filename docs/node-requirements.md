@@ -166,3 +166,25 @@ of k-nuth/kth#773, which tracks Knuth's JSON-RPC gaps).
   `rpc=grpc` (plain, and behind a TLS terminator with a self-signed
   certificate pinned by the URL) and with `rpc=capnproto`; bchd's gRPC is
   covered by the unit tests in `src/node/grpc.rs`, not yet live.
+
+## Started by a node
+
+A node's own MINE button (BCHN Dirty's `src/qt/pickaxelauncher.cpp`) starts
+the window on that node:
+
+```
+pickaxe-gui gui --start --network mainnet|chipnet \
+  --node-rpc http://127.0.0.1:RPCPORT --node-zmq tcp://127.0.0.1:PORT|off \
+  --source node [--address PAYOUT]
+```
+
+with `PICKAXE_NODE_RPC_COOKIE` naming the node's cookie. Every mode then
+mines on that node: ASIC Solo and P2Pool v2 take its templates and block
+notices, and GPU tokens follow the baton through it instead of Fulcrum. ASICs
+and other miners on the home network point at the server's SV2 port (3336)
+or SV1 port (3333). The node and source win over a saved profile's; the
+payout only fills a first profile, and the miner can change it in the setup.
+`--start` starts the profile last started, so after the first Start each
+click mines at once; with no profile yet, the setup opens for the miner to
+choose the mode. `a_nodes_mine_button_hands_the_window_its_node` in
+`src/main.rs` pins this command line.
