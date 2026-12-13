@@ -35,7 +35,7 @@ test('the engine configuration is checked', () => {
 
 test('the tag only defines itself where custom elements exist', () => {
   assert.equal(typeof element.defineElement, 'function');
-  assert.deepEqual([...element.ATTRIBUTES], ['network', 'address', 'host-address', 'host-fee', 'donation', 'intensity']);
+  assert.deepEqual([...element.ATTRIBUTES], ['network', 'token', 'address', 'host-address', 'host-fee', 'donation', 'intensity']);
 });
 
 test('the page and the tag start mining through mine()', () => {

@@ -25,10 +25,15 @@ require_browser_token('');
 require_browser_token('photon');
 assert.throws(() => require_browser_token('electric'), /pickaxe electric/);
 assert.throws(() => require_browser_token('all'), /hash-split/);
-assert.match(describe_browser_work('mainnet', 0, 0), /donation 4% \(2% \+ 2%\), miner 96%/);
-assert.throws(() => describe_browser_work('mainnet', 2, 0), /cannot lower/);
-assert.throws(() => describe_browser_work('mainnet', 0, 11), /at most 10%/);
-await assert.rejects(BrowserMiner.create('mainnet', 'invalid', new Uint8Array(), '', 0, 0));
+assert.equal(describe_browser_work('mainnet', 0, 0, ''), 'Work: donation 4%, miner 96%.');
+assert.equal(describe_browser_work('mainnet', 0, 2, ''), 'Work: donation 4%, host 2%, miner 94%.');
+assert.equal(describe_browser_work('mainnet', 0, 2, 'photon'), 'Work: donation 4%, host 2%, miner 94%.');
+assert.equal(describe_browser_work('mainnet', 6, 2, 'photon'), 'Work: donation 6%, host 2%, miner 92%.');
+assert.throws(() => describe_browser_work('mainnet', 2, 0, ''), /cannot lower/);
+assert.throws(() => describe_browser_work('mainnet', 0, 11, ''), /at most 10%/);
+assert.throws(() => describe_browser_work('mainnet', 0, 2, 'electric'), /pickaxe electric/);
+assert.throws(() => describe_browser_work('mainnet', 0, 2, 'unknown'), /unknown token/);
+await assert.rejects(BrowserMiner.create('mainnet', 'invalid', new Uint8Array(), '', 0, 0, ''));
 
 // Independently encoded with libauth: P2PKH and token-aware P2PKH, hash [0x42; 20].
 const addresses = {
@@ -54,13 +59,17 @@ for (const [network, valid] of Object.entries(addresses)) {
     const matches = error => String(error).includes(message);
     assert.throws(() => validate_payout_address(network, address), matches);
     // Exercise actual startup too; rejection must happen before GPU initialization.
-    await assert.rejects(BrowserMiner.create(network, address, new Uint8Array(), '', 0, 0), matches);
+    await assert.rejects(BrowserMiner.create(network, address, new Uint8Array(), '', 0, 0, ''), matches);
     invalidCases++;
   }
 }
 await assert.rejects(
-  BrowserMiner.create('mainnet', addresses.mainnet[0], new Uint8Array(), '', 10, 0),
+  BrowserMiner.create('mainnet', addresses.mainnet[0], new Uint8Array(), '', 10, 0, ''),
   /needs an address/,
+);
+await assert.rejects(
+  BrowserMiner.create('mainnet', addresses.mainnet[0], new Uint8Array(), '', 0, 0, 'electric'),
+  /pickaxe electric/,
 );
 console.log(`Generated WASM configuration, 16 valid address forms and ${invalidCases} invalid startup cases passed.`);
 

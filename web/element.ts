@@ -16,7 +16,7 @@ function make<K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<strin
 }
 
 /** Attributes the tag reads when it is added to the page. */
-export const ATTRIBUTES = ['network', 'address', 'host-address', 'host-fee', 'donation', 'intensity'] as const;
+export const ATTRIBUTES = ['network', 'token', 'address', 'host-address', 'host-fee', 'donation', 'intensity'] as const;
 
 export function defineElement(name = 'pickaxe-miner') {
   if (customElements.get(name)) return;
@@ -36,6 +36,7 @@ export function defineElement(name = 'pickaxe-miner') {
       if (this.#built) return;
       this.#built = true;
       const network = this.getAttribute('network') || 'mainnet';
+      const token = this.getAttribute('token') ?? '';
       const host = { address: this.getAttribute('host-address') ?? '', percent: this.#number('host-fee', 0) };
       const donationPercent = this.#number('donation', 0);
       const address = make('input', { name: 'address', required: true, autocomplete: 'off', spellcheck: false });
@@ -64,7 +65,7 @@ export function defineElement(name = 'pickaxe-miner') {
       };
       stop.onclick = () => this.#mining?.stop();
       // The visitor sees who gets which share of the work before starting.
-      workSplit(network, host.percent, donationPercent)
+      workSplit(network, host.percent, donationPercent, token)
         .then(text => { split.textContent = text; start.disabled = false; say('Ready'); })
         .catch(error => say(String(error)));
       form.onsubmit = async event => {
@@ -73,7 +74,7 @@ export function defineElement(name = 'pickaxe-miner') {
         address.disabled = true; start.disabled = true; stop.disabled = false;
         try {
           this.#mining = mine({
-            network, address: address.value, host, donationPercent, intensity: Number(intensity.value),
+            network, token, address: address.value, host, donationPercent, intensity: Number(intensity.value),
             onStatus: say,
             onLog: text => this.#emit('log', text),
             onStats: text => { stats.textContent = text; this.#emit('stats', text); },

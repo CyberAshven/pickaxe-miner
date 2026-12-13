@@ -37,8 +37,12 @@ pub fn browser_config(network: &str) -> Result<String, JsValue> {
         MiningNetwork::Mainnet => crate::protocol::FULCRUM_WSS_BOOTSTRAP,
         MiningNetwork::Chipnet => crate::protocol::CHIPNET_FULCRUM_WSS_BOOTSTRAP,
     };
+    let tokens = MiningToken::GPU_SUPPORTED
+        .iter()
+        .map(|token| token.as_str())
+        .collect::<Vec<_>>();
     Ok(json!({
-        "version": env!("CARGO_PKG_VERSION"), "tokens": [MiningToken::Photon.as_str()],
+        "version": env!("CARGO_PKG_VERSION"), "tokens": tokens,
         "scriptHash": deployment.script_hash_hex, "endpoints": endpoints,
         "tableSha256": m29_table::M29_G16_SHA256,
     })
@@ -91,23 +95,21 @@ pub fn describe_browser_work(
     network: &str,
     donation_percent: f64,
     host_percent: f64,
+    token: &str,
 ) -> Result<String, JsValue> {
     let network = MiningNetwork::parse(network).map_err(error)?;
-    let token = MiningToken::Photon;
-    let (scheme, host_bps) = crate::donation::host_work(
-        token.fee_policy(network).scheme,
-        token.donation_default(),
-        donation_percent,
-        host_percent,
-    )
-    .map_err(error)?;
-    Ok(crate::donation::describe_host_work(scheme, host_bps))
+    let token = MiningToken::browser_choice(token).map_err(error)?;
+    let (policy, host_bps) = token
+        .browser_policy(network, donation_percent, host_percent)
+        .map_err(error)?;
+    Ok(crate::donation::describe_host_work(policy.scheme, host_bps))
 }
 
 #[wasm_bindgen]
 pub struct BrowserMiner {
     engine: WgpuPhotonEngine,
     network: MiningNetwork,
+    token: MiningToken,
     payouts: [String; 4],
     host_address: String,
     schedule: Schedule,
@@ -124,7 +126,8 @@ pub struct BrowserMiner {
 impl BrowserMiner {
     /// `host_address` and `host_percent` are optional. An empty address and
     /// percent 0 mean no host fee. `donation_percent` 0 means the token
-    /// default. A host cannot set the donation lower.
+    /// default. A host cannot set the donation lower. `token` selects the
+    /// CashToken to mine (`""` or `"photon"` today).
     pub async fn create(
         network: &str,
         address: &str,
@@ -132,17 +135,14 @@ impl BrowserMiner {
         host_address: &str,
         host_percent: f64,
         donation_percent: f64,
+        token: &str,
     ) -> Result<Self, JsValue> {
         let network = MiningNetwork::parse(network).map_err(error)?;
+        let token = MiningToken::browser_choice(token).map_err(error)?;
         let address = crate::config::validate_payout_address(network, address).map_err(error)?;
-        let token = MiningToken::Photon;
-        let (scheme, host_bps) = crate::donation::host_work(
-            token.fee_policy(network).scheme,
-            token.donation_default(),
-            donation_percent,
-            host_percent,
-        )
-        .map_err(error)?;
+        let (policy, host_bps) = token
+            .browser_policy(network, donation_percent, host_percent)
+            .map_err(error)?;
         let host_address = if host_bps == 0 {
             if !host_address.is_empty() {
                 return Err(error("a host fee needs a percentage"));
@@ -153,8 +153,6 @@ impl BrowserMiner {
         } else {
             crate::config::validate_payout_address(network, host_address).map_err(error)?
         };
-        let mut policy = token.fee_policy(network);
-        policy.scheme = scheme;
         let payouts = policy.payouts(network, &address).map_err(error)?;
         let engine = WgpuPhotonEngine::new_async(
             0,
@@ -178,6 +176,7 @@ impl BrowserMiner {
         Ok(Self {
             engine,
             network,
+            token,
             payouts,
             host_address,
             schedule,
@@ -214,7 +213,7 @@ impl BrowserMiner {
             Value::Null,
             &after,
             &parse(unspent)?,
-            MiningToken::Photon.photon_deployment(self.network),
+            self.token.photon_deployment(self.network),
         )
         .map_err(error)?;
         let fees = parse(relay_fee)?;
@@ -324,11 +323,8 @@ impl BrowserMiner {
         self.key = key.to_secret_bytes();
         self.public_key = PublicKey::from_secret_key(&key).serialize();
         let prepared = prepare_job(job, &self.key, &self.public_key).map_err(error)?;
-        self.engine.set_proof_rule(
-            MiningToken::Photon
-                .photon_deployment(self.network)
-                .proof_rule,
-        );
+        self.engine
+            .set_proof_rule(self.token.photon_deployment(self.network).proof_rule);
         self.engine
             .set_job(&prepared.template, &prepared.target, &self.key)
             .map_err(error)?;

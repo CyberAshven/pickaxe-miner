@@ -57,6 +57,17 @@ project donation address, as `TokenDonation::work_shares` already does.
 A site sets it with the `<pickaxe-miner>` tag's `host-address` and
 `host-fee` attributes, or `mine()`'s `host` option ([embedding.md](embedding.md)).
 
+The web engine, the WebAssembly build any page runs (a site such as vox.cash,
+the `<pickaxe-miner>` tag, or Pickaxe's own page), has its own token-agnostic
+donation policy, `web_token_policy`: on mainnet each token's full default
+donation (4% for PHOTON and ELECTRIC, 1.5% for any token added later) goes to
+the project donation address, with or without a host fee. The native apps keep
+`fee_policy` and `electric::Deployment::donation_policy` at 2% + 2%. To share
+a token's web donation with a collaborator, add `(token, address, bps)` to
+`WEB_DONATION_COLLABORATORS` in `src/config.rs` (one entry per token, from 1 bps
+up to that token's default). Sites that copied the engine pick up a change only
+when they copy a new build.
+
 A program that launches the desktop miner (such as a node's Mine button) may
 set a host fee too (`src/donation/host.rs`): `PICKAXE_HOST_ADDRESS` and
 `PICKAXE_HOST_FEE` (a percent), or `--host-address` and `--host-fee`, where

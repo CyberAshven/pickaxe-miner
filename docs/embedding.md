@@ -32,11 +32,11 @@ script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss:
 
 ```html
 <script type="module" src="/pickaxe/element.js"></script>
-<pickaxe-miner host-address="bitcoincash:q..." host-fee="2"></pickaxe-miner>
+<pickaxe-miner token="photon" host-address="bitcoincash:q..." host-fee="2"></pickaxe-miner>
 ```
 
 The tag shows the payout address field, the work split (for example
-"Work: donation 4% (2% + 2%), host 2%, miner 94%."), intensity, Start, Stop,
+"Work: donation 4%, host 2%, miner 94%."), intensity, Start, Stop,
 status and hashrate. It uses plain elements with no styles of its own, so the
 site's CSS applies; the form has the class `pickaxe-miner`, and the split,
 status and hashrate lines have `pickaxe-split`, `pickaxe-status` and
@@ -45,6 +45,7 @@ status and hashrate lines have `pickaxe-split`, `pickaxe-status` and
 | Attribute | Meaning |
 | --- | --- |
 | `network` | `mainnet` (default) or `chipnet` |
+| `token` | CashToken to mine (for example `photon`); omit for the engine default |
 | `host-address` | the site's payout address |
 | `host-fee` | percent of the work, at most 10 |
 | `donation` | raise the donation; it cannot go lower than the token's |
@@ -63,9 +64,10 @@ at run time and calls `mine`:
 const { mine, workSplit } = await import('/pickaxe/embed.js');
 
 // Show this line before the visitor starts.
-splitLine.textContent = await workSplit('mainnet', 2);
+splitLine.textContent = await workSplit('mainnet', 2, 0, 'photon');
 
 const mining = mine({
+  token: 'photon',
   address: visitorAddress,
   host: { address: 'bitcoincash:q...', percent: 2 },
   onStatus: text => { statusLine.textContent = text; },
@@ -75,13 +77,15 @@ stopButton.onclick = () => mining.stop();
 await mining.done; // settles on stop, rejects with the reason mining ended
 ```
 
-`mine` options: `address` (required), `network`, `host`, `donationPercent`,
-`intensity`, `endpoints` (Fulcrum `wss://` servers; the default is the list
-compiled into the engine), `onStatus`, `onLog`, `onStats`, `onProgress`,
-`onAddress` and `storage`. `onStats` gives the Pickaxe page's two text lines;
-`onProgress` gives the same figures as numbers once per second:
-`{ hashrate, averageHashrate, accepted, elapsedMs }`, rates in hashes per
-second. `mining.setIntensity(percent)` changes intensity while mining.
+`mine` options: `address` (required), `network`, `token`, `host`,
+`donationPercent`, `intensity`, `endpoints` (Fulcrum `wss://` servers; the
+default is the list compiled into the engine), `onStatus`, `onLog`, `onStats`,
+`onProgress`, `onAddress` and `storage`. Lock your embed to a specific `token`
+(such as `'photon'`) so adding more CashTokens to the shared Pickaxe engine
+later does not expose other tokens on your page. `onStats` gives the Pickaxe
+page's two text lines; `onProgress` gives the same figures as numbers once per
+second: `{ hashrate, averageHashrate, accepted, elapsedMs }`, rates in hashes
+per second. `mining.setIntensity(percent)` changes intensity while mining.
 `config(network)` returns the engine's version, tokens, servers and script
 hash.
 
@@ -99,7 +103,9 @@ hash.
 
 ## Limits
 
-- PHOTON only. ELECTRIC and the hash split are desktop features.
+- Only PHOTON runs in the browser engine today; ELECTRIC and the hash split are
+  desktop features for now. Setting `token` locks your site to one token as
+  more CashTokens are added to the browser engine later.
 - WebGPU, WebAssembly and Web Locks must be available; `done` rejects with
   the reason when they are not. One tab per site mines at a time.
 - The visitor's address and any pending reward are kept in `localStorage`,

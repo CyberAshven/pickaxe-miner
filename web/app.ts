@@ -47,6 +47,7 @@ $('setup').onsubmit = async event => {
   try {
     mining = mine({
       network: $('network').value,
+      token: $('token').value,
       address: $('address').value,
       endpoints: typed ? typed.split(',').map(s => s.trim()) : settings.endpoints,
       intensity: Number($('intensity').value),

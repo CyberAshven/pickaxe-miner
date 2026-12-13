@@ -19,6 +19,8 @@ export interface MineOptions {
   address: string;
   /** `mainnet` (the default) or `chipnet`. */
   network?: string;
+  /** CashToken to mine (e.g. `'photon'`). Omit for the engine default. */
+  token?: string;
   /** The embedding site's fee: its address and at most 10% of the work. */
   host?: { address: string; percent: number };
   /** 0 or absent means the token's donation. A host may raise it, never lower it. */
@@ -87,10 +89,10 @@ export async function config(network = 'mainnet'): Promise<BrowserConfig> {
   return parseConfig(browser_config(network));
 }
 
-/** The work split a page shows before mining, such as "Work: donation 4% (2% + 2%), host 2%, miner 94%." */
-export async function workSplit(network = 'mainnet', hostPercent = 0, donationPercent = 0): Promise<string> {
+/** The work split a page shows before mining, such as "Work: donation 4%, host 2%, miner 94%." */
+export async function workSplit(network = 'mainnet', hostPercent = 0, donationPercent = 0, token = ''): Promise<string> {
   await load();
-  return describe_browser_work(network, donationPercent, hostPercent);
+  return describe_browser_work(network, donationPercent, hostPercent, token);
 }
 
 function defaultStorage(): MineOptions['storage'] & object {
@@ -136,6 +138,7 @@ export function mine(options: MineOptions): Mining {
         hostAddress: options.host?.address ?? '',
         hostPercent: options.host?.percent ?? 0,
         donationPercent: options.donationPercent ?? 0,
+        token: options.token ?? '',
       });
     });
   })();
