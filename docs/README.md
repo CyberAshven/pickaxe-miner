@@ -9,6 +9,7 @@
 - [Release packages](packages.md): Windows, Linux, Debian, macOS and farm downloads
 - [Docker runtime](container.md): headless GPU container and device passthrough
 - [Browser T2](browser-t2.md)
+- [Embedding the browser miner](embedding.md): one tag or one call on another site, with a host fee
 - [PHOTON protocol profile](protocol-profile.md)
 - [ELECTRIC](electric-token.md): native GPU mining, signed fee-pot claims, funding QR and owner recovery on Mainnet and Chipnet
 - [Token hash split](hash-split.md): PHOTON and ELECTRIC in one GPU session, with per-token shares, donations and dashboard details

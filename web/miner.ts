@@ -1,5 +1,7 @@
 // What: the browser mining session, without Pickaxe's page.
-// Why: a site with its own page calls this build and pins the version.
+// Why: mine() (embed.ts) fills these hooks for the Pickaxe page, the
+// <pickaxe-miner> tag and other sites; call runMiner directly only to
+// replace one of them.
 // The donation stays in the Rust engine (src/browser.rs). Upgrading is
 // replacing these files. Look here if: start, stop, or a reward submission
 // behaves differently from the Pickaxe page.
