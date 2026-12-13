@@ -516,7 +516,9 @@ impl Active {
             .journal
             .lock()
             .map_err(|_| "relay journal unavailable".to_owned())
-            .and_then(|mut journal| journal.enqueue_relayed(&assembled.block));
+            .and_then(|mut journal| {
+                journal.enqueue_relayed(&assembled.block, retained.template.size_limit)
+            });
         if saved.is_err() {
             shared.template_stats(|stats| stats.unsaved = stats.unsaved.saturating_add(1));
             relay.submit_once(assembled.hash(), &assembled.block);
