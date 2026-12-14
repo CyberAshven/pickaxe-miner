@@ -17,6 +17,15 @@ pub const BINARY: &str = if cfg!(windows) {
 } else {
     "pickaxe"
 };
+/// The desktop window binary in a release archive.
+pub const GUI_BINARY: &str = if cfg!(windows) {
+    "pickaxe-gui.exe"
+} else {
+    "pickaxe-gui"
+};
+/// Any release executable whose presence marks a valid package and whose
+/// running process may swap itself on update.
+pub const BINARIES: [&str; 2] = [BINARY, GUI_BINARY];
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest release description taken.
 const LIST_LIMIT: usize = 1 << 20;

@@ -126,8 +126,8 @@ place:
 The swap waits, and says why, when another Pickaxe is running or a claim is
 pending: an ELECTRIC pot journal (`*.pending.json`) holding a claim, or a
 coordinator's `*.rig-winners.json` holding unclaimed winners. It also waits
-when the program is not a release package's `pickaxe(.exe)`, such as a
-development build.
+when the program is not a release package's `pickaxe(.exe)` or
+`pickaxe-gui(.exe)`, such as a development build.
 
 ## Commands
 
