@@ -180,9 +180,10 @@ pickaxe-gui gui --start --network mainnet|chipnet \
 
 with `PICKAXE_NODE_RPC_COOKIE` naming the node's cookie. Every mode then
 mines on that node: ASIC Solo and P2Pool v2 take its templates and block
-notices, and GPU tokens follow the baton through it instead of Fulcrum. ASICs
-and other miners on the home network point at the server's SV2 port (3336)
-or SV1 port (3333). The node and source win over a saved profile's; the
+notices, and GPU tokens follow the baton through it instead of Fulcrum. Native
+SV2 miners on the home network point at port 3336; SV1 ASICs point at the
+built-in SV1-to-SV2 translator on port 3333, which translates them to Stratum
+V2. The node and source win over a saved profile's; the
 payout only fills a first profile, and the miner can change it in the setup.
 `--start` starts the profile last started, so after the first Start each
 click mines at once; with no profile yet, the setup opens for the miner to
