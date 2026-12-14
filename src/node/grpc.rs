@@ -44,6 +44,7 @@ pub(super) fn call(
     params: Value,
     connect: Duration,
     read: Duration,
+    credentials: super::Credentials,
 ) -> Result<Value, String> {
     // Neither service answers it: no connection is needed to say so.
     let offered = interface::METHODS
@@ -58,9 +59,14 @@ pub(super) fn call(
         super::plain_only_here(target, "Knuth gRPC")?;
     }
     let login = Login {
-        basic: super::node_rpc_basic_auth(target)?,
+        basic: super::node_rpc_basic_auth(target, credentials)?,
+        // The environment's token is for the operator's own node; a
+        // discovery probe does not send it to an address it has not
+        // authenticated (a local bchd's token still comes from its own
+        // bchd.conf, which is loopback only).
         token: std::env::var(GRPC_TOKEN_ENV)
             .ok()
+            .filter(|_| super::uses_environment(&target.host, credentials))
             .or_else(|| super::bchd::grpc_token(&target.host, target.port)),
     };
     let spec = Spec {
@@ -70,10 +76,9 @@ pub(super) fn call(
         connect,
     };
     let key = format!(
-        "{}://{}:{}#{}",
+        "{}://{}#{}",
         target.scheme.name(),
-        target.host,
-        target.port,
+        authority(&target.host, target.port),
         target.pin.map(hex::encode).unwrap_or_default()
     );
     session::call::<Grpc>(&THREADS, key, spec, login, method, params, connect + read)
@@ -136,6 +141,17 @@ fn client<T>(service: T) -> tonic::client::Grpc<T> {
     tonic::client::Grpc::new(service).max_decoding_message_size(session::MAX_REPLY_BYTES)
 }
 
+/// `host:port` as a URI authority: an IPv6 host gets the brackets the URI
+/// parser needs (`http://[::1]:8332`); the connector and TLS keep the bare
+/// address.
+fn authority(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// A TCP connection to the node, in TLS when the spec has its pins; one
 /// connector for both, so plain and TLS connect the same way.
 async fn channel(spec: &Spec) -> Result<Channel, String> {
@@ -178,7 +194,7 @@ async fn channel(spec: &Spec) -> Result<Channel, String> {
             Ok::<_, std::io::Error>(TokioIo::new(stream))
         }
     });
-    let endpoint = Endpoint::from_shared(format!("http://{}:{}", spec.host, spec.port))
+    let endpoint = Endpoint::from_shared(format!("http://{}", authority(&spec.host, spec.port)))
         .map_err(|error| format!("{}: {}", spec.host, sources(&error)))?
         .connect_timeout(spec.connect);
     tokio::time::timeout(spec.connect, endpoint.connect_with_connector(connector))
@@ -381,6 +397,7 @@ impl Grpc {
             }
             "getrawtransaction" => {
                 let txid = hash_param(params, 0)?;
+                let mut unindexed = false;
                 let found = match self
                     .unary::<_, RawTransaction>(
                         "/pb.bchrpc/GetRawTransaction",
@@ -392,6 +409,16 @@ impl Grpc {
                 {
                     Ok(reply) => Some(reply.transaction),
                     Err(status) if status.code() == Code::NotFound => None,
+                    // bchd without a txindex says so instead of searching its
+                    // mempool (bchrpc `GetRawTransaction`, bchd v0.22.2), so
+                    // this is a call the node cannot answer here, not a miss:
+                    // a block the caller names is searched below, and the rest
+                    // goes to the node's JSON-RPC when the URL names its port
+                    // (that one checks its mempool first).
+                    Err(status) if status.code() == Code::Unavailable => {
+                        unindexed = true;
+                        None
+                    }
                     Err(status) => return Err(self.error(&status)),
                 };
                 // Without bchd's txindex only the mempool is searched: a
@@ -405,6 +432,15 @@ impl Grpc {
                             .ok_or("Block not found")?;
                         wire::transaction_in_block(&raw, &txid)?
                             .ok_or("No such transaction found in the provided block")?
+                    }
+                    // Not a miss: the transaction may be in the mempool or
+                    // the chain, which only the node's JSON-RPC can find
+                    // without an index.
+                    (None, None) if unindexed => {
+                        return Err(interface::not_offered(
+                            "getrawtransaction",
+                            "bchd gRPC without txindex",
+                        ));
                     }
                     (None, None) => return Err("No such mempool or blockchain transaction".into()),
                 };
@@ -1202,5 +1238,30 @@ mod tests {
             display_hex(&info.header().unwrap().hash()),
             "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
         );
+    }
+
+    // What: an IPv6 node URL's host reaches the HTTP/2 endpoint in brackets,
+    // while the connector and TLS keep the bare address.
+    // Why: `http://::1:8332` has no valid authority, so the locked `http`
+    // parser refuses it before any connection is made.
+    // Look here if: a gRPC node at an IPv6 address fails as a bad URI.
+    #[test]
+    fn an_ipv6_host_keeps_the_brackets_in_the_endpoint() {
+        assert_eq!(authority("::1", 8332), "[::1]:8332");
+        assert_eq!(authority("2001:db8::5", 8332), "[2001:db8::5]:8332");
+        assert_eq!(authority("127.0.0.1", 8332), "127.0.0.1:8332");
+        assert_eq!(authority("node.local", 8332), "node.local:8332");
+        // Node URLs are parsed with the brackets kept off the host; one that
+        // carries them already is not bracketed twice.
+        assert_eq!(authority("[::1]", 8332), "[::1]:8332");
+        for host in ["::1", "2001:db8::5"] {
+            let uri = format!("http://{}", authority(host, 8332));
+            let parsed: http::Uri = uri.parse().expect("an IPv6 endpoint URI");
+            // `http`'s parser reports an IPv6 host with its brackets.
+            assert_eq!(parsed.host(), Some(format!("[{host}]").as_str()), "{uri}");
+            assert_eq!(parsed.port_u16(), Some(8332), "{uri}");
+            assert_eq!(parsed.authority().unwrap().as_str(), authority(host, 8332));
+        }
+        assert!("http://::1:8332".parse::<http::Uri>().is_err());
     }
 }

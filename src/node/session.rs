@@ -50,7 +50,10 @@ pub(super) struct Request<L> {
     params: Value,
     login: L,
     spec: Spec,
-    timeout: Duration,
+    /// When the caller stops waiting, counted from the send: the worker skips
+    /// a request that expired in the queue and gives one it takes in time only
+    /// its remaining budget.
+    deadline: std::time::Instant,
     reply: mpsc::Sender<Result<Value, String>>,
 }
 
@@ -74,7 +77,7 @@ pub(super) fn call<S: Session>(
         params,
         login,
         spec,
-        timeout,
+        deadline: std::time::Instant::now() + timeout,
         reply,
     };
     let threads = threads.get_or_init(|| Mutex::new(HashMap::new()));
@@ -127,7 +130,20 @@ fn start<S: Session>(key: &str) -> tokio::sync::mpsc::UnboundedSender<Request<S:
         local.block_on(&runtime, async move {
             let mut session: Option<(S::Login, S)> = None;
             while let Some(request) = requests.recv().await {
-                let answer = tokio::time::timeout(request.timeout, async {
+                // A caller that gave up while this request waited must not
+                // have it sent afterwards (a queued transaction submission
+                // could still reach the node); one taken in time gets what is
+                // left of its budget, not a fresh one.
+                let remaining = request
+                    .deadline
+                    .saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    let _ = request
+                        .reply
+                        .send(Err("the node did not answer in time".into()));
+                    continue;
+                }
+                let answer = tokio::time::timeout(remaining, async {
                     let stale = session
                         .as_ref()
                         .is_none_or(|(login, _)| *login != request.login);
@@ -169,4 +185,104 @@ fn answered(error: &str) -> bool {
     ]
     .iter()
     .any(|mark| error.contains(mark))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Every call that reached the node, so a skipped request is visible.
+    static CALLED: AtomicUsize = AtomicUsize::new(0);
+
+    /// A node that takes `spec.connect` to open and `spec.port` ms to answer.
+    struct Slow {
+        call: Duration,
+    }
+
+    impl Session for Slow {
+        type Login = ();
+
+        async fn open(spec: &Spec, _: &()) -> Result<Self, String> {
+            tokio::time::sleep(spec.connect).await;
+            Ok(Self {
+                call: Duration::from_millis(u64::from(spec.port)),
+            })
+        }
+
+        async fn call(&mut self, _method: &str, _params: &Value) -> Result<Value, String> {
+            CALLED.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.call).await;
+            Ok(json!(null))
+        }
+    }
+
+    fn spec(open_ms: u64, call_ms: u16) -> Spec {
+        Spec {
+            host: "127.0.0.1".into(),
+            port: call_ms,
+            tls: None,
+            connect: Duration::from_millis(open_ms),
+        }
+    }
+
+    // What: a call whose caller gave up while it waited in the queue never
+    // reaches the node, while one taken in time runs and keeps its budget.
+    // Why: the worker used to start a fresh timeout on dequeue, so a
+    // transaction submission could still be sent after its caller reported a
+    // timeout (and had moved to the next endpoint).
+    // Look here if: a timed-out call still reaches the node.
+    #[test]
+    fn a_request_that_expired_in_the_queue_never_reaches_the_node() {
+        static THREADS: OnceLock<Threads<()>> = OnceLock::new();
+        let key = "session-test-expired".to_string();
+
+        // Holds the node's thread while it opens, then answers once.
+        let first = std::thread::spawn({
+            let key = key.clone();
+            move || {
+                call::<Slow>(
+                    &THREADS,
+                    key,
+                    spec(600, 5),
+                    (),
+                    "getblockcount",
+                    json!([]),
+                    Duration::from_secs(5),
+                )
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        // Queued behind it, and given up on before the worker frees up.
+        let second = call::<Slow>(
+            &THREADS,
+            key.clone(),
+            spec(0, 5),
+            (),
+            "sendrawtransaction",
+            json!([]),
+            Duration::from_millis(150),
+        );
+        assert!(second.is_err(), "{second:?}");
+        assert!(first.join().unwrap().is_ok());
+        assert_eq!(
+            CALLED.load(Ordering::SeqCst),
+            1,
+            "the expired request reached the node"
+        );
+
+        // One taken in time still runs.
+        let third = call::<Slow>(
+            &THREADS,
+            key,
+            spec(0, 0),
+            (),
+            "getblockcount",
+            json!([]),
+            Duration::from_secs(2),
+        );
+        assert!(third.is_ok(), "{third:?}");
+        assert_eq!(CALLED.load(Ordering::SeqCst), 2);
+    }
 }

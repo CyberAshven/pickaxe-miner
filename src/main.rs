@@ -2531,6 +2531,43 @@ mod tests {
         assert!(workflow.contains("--repo \"${GH_REPO}\""));
     }
 
+    // What: the window draws on eframe's own wgpu 30, which the root's wgpu 31
+    // no longer unifies with, so `gui` must turn that copy's native backends
+    // on; without them the release window panics with "No wgpu backend
+    // feature that is implemented for the target platform was enabled".
+    // Why: a dependency bump of the root wgpu silently split the two copies
+    // once already, and only a start of the window shows it.
+    // Look here if: `pickaxe gui` panics about backends on a release build.
+    #[test]
+    fn the_window_keeps_its_own_wgpu_backends() {
+        let cargo_toml = include_str!("../Cargo.toml");
+        let gui = cargo_toml
+            .lines()
+            .find_map(|line| line.strip_prefix("gui = "))
+            .expect("Cargo.toml gui feature");
+        assert!(gui.contains("\"dep:wgpu_30\""), "{gui}");
+
+        let window_wgpu = cargo_toml
+            .lines()
+            .find_map(|line| line.strip_prefix("wgpu_30 = "))
+            .expect("Cargo.toml wgpu_30 dependency");
+        assert!(window_wgpu.contains("package = \"wgpu\""), "{window_wgpu}");
+        assert!(window_wgpu.contains("version = \"30."), "{window_wgpu}");
+        assert!(
+            window_wgpu.contains("default-features = false"),
+            "{window_wgpu}"
+        );
+        // The same native backends the engine's wgpu has.
+        let engine_wgpu = cargo_toml
+            .lines()
+            .find_map(|line| line.strip_prefix("wgpu = "))
+            .expect("Cargo.toml wgpu dependency");
+        for backend in ["\"dx12\"", "\"metal\"", "\"vulkan\"", "\"wgsl\""] {
+            assert!(window_wgpu.contains(backend), "{window_wgpu}");
+            assert!(engine_wgpu.contains(backend), "{engine_wgpu}");
+        }
+    }
+
     // What: a coordinator's one-line address carries its key; a bare
     // HOST:PORT takes the next --coordinator-key, in order; a missing or
     // leftover key is refused.

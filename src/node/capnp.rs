@@ -46,6 +46,7 @@ pub(super) fn call(
     params: Value,
     connect: Duration,
     read: Duration,
+    credentials: super::Credentials,
 ) -> Result<Value, String> {
     // Knuth's Cap'n Proto does not answer it: no connection is needed to
     // say so.
@@ -57,7 +58,7 @@ pub(super) fn call(
         return Err(super::interface::not_offered(method, LABEL));
     }
     super::plain_only_here(target, LABEL)?;
-    let login = super::node_rpc_basic_auth(target)?;
+    let login = super::node_rpc_basic_auth(target, credentials)?;
     let spec = Spec {
         host: target.host.clone(),
         port: target.port,
@@ -78,6 +79,36 @@ struct Capnp {
 impl Drop for Capnp {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// The connection's task, aborted when this guard is dropped.
+/// What: `open` spawns the RPC system's message loop before the login, and
+/// only a built `Capnp` owns it. A caller that times out drops the `open`
+/// future, which would detach that handle and leave the loop driving the
+/// connection; the guard aborts it instead, and `into_task` hands it to the
+/// session once the login succeeds.
+/// Why: an abandoned login could otherwise keep a connection open while the
+/// next call opens another.
+/// Look here if: a failed Cap'n Proto login leaves a connection open.
+struct GuardedTask(Option<tokio::task::JoinHandle<()>>);
+
+impl GuardedTask {
+    fn new(task: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(task))
+    }
+
+    /// The task, no longer aborted by this guard when dropped.
+    fn into_task(mut self) -> tokio::task::JoinHandle<()> {
+        self.0.take().expect("the guard's task")
+    }
+}
+
+impl Drop for GuardedTask {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
     }
 }
 
@@ -115,9 +146,9 @@ impl Session for Capnp {
         // terminal UI.
         rpc.set_background_error_handler(|_| {});
         let gateway: gateway::Client = rpc.bootstrap(Side::Server);
-        let task = tokio::task::spawn_local(async move {
+        let task = GuardedTask::new(tokio::task::spawn_local(async move {
             let _ = rpc.await;
-        });
+        }));
 
         let mut request = gateway.login_request();
         request.get().set_user(user);
@@ -136,7 +167,7 @@ impl Session for Capnp {
         Ok(Self {
             chain,
             network_seen: None,
-            task,
+            task: task.into_task(),
         })
     }
 

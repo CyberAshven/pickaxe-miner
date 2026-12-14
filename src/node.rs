@@ -1160,7 +1160,7 @@ pub fn rpc_endpoint_and_login(url: &str) -> Result<(String, Option<(String, Stri
     if !matches!(target.scheme, NodeRpcScheme::Http | NodeRpcScheme::Https) {
         return Err("P2Pool needs the node's JSON-RPC (an http:// or https:// URL)".into());
     }
-    let login = node_rpc_basic_auth(&target)?.and_then(|auth| {
+    let login = node_rpc_basic_auth(&target, Credentials::Configured)?.and_then(|auth| {
         auth.split_once(':')
             .map(|(user, password)| (user.to_owned(), password.to_owned()))
     });
@@ -1173,18 +1173,52 @@ pub fn rpc_endpoint_and_login(url: &str) -> Result<(String, Option<(String, Stri
     Ok((format!("{scheme}://{host}:{}", target.port), login))
 }
 
+/// Whether a node call may send this computer's configured logins.
+/// What: `Configured` uses everything a URL, the environment and this
+/// computer's node files give. `LocalOnly` keeps the environment's login and
+/// token out of a call to another computer; only a loopback address, whose
+/// login comes from that node's own files, gets one.
+/// Why: discovery finds an address by a port that answers, not by its
+/// identity. A probe must not hand a configured password or gRPC token to
+/// whatever answers there before the operator has confirmed the node's
+/// certificate fingerprint.
+/// Look here if: discovery probes send a login, or a configured node stops
+/// answering.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Credentials {
+    Configured,
+    LocalOnly,
+}
+
+/// Whether a call may use the environment's logins for `host`: always when
+/// the operator chose the node, and for a node on this computer, whose own
+/// files give its login.
+pub(crate) fn uses_environment(host: &str, credentials: Credentials) -> bool {
+    credentials == Credentials::Configured || bchd::loopback(host)
+}
+
 /// Builds the HTTP basic-auth header for a node request.
-fn node_rpc_basic_auth(target: &NodeRpcTarget) -> Result<Option<String>, String> {
-    let env_user = std::env::var(NODE_RPC_USER_ENV).ok();
-    let env_password = std::env::var(NODE_RPC_PASSWORD_ENV).ok();
+fn node_rpc_basic_auth(
+    target: &NodeRpcTarget,
+    credentials: Credentials,
+) -> Result<Option<String>, String> {
+    let configured = uses_environment(&target.host, credentials);
+    let env_user = configured
+        .then(|| std::env::var(NODE_RPC_USER_ENV).ok())
+        .flatten();
+    let env_password = configured
+        .then(|| std::env::var(NODE_RPC_PASSWORD_ENV).ok())
+        .flatten();
+    let env_cookie = configured
+        .then(|| std::env::var_os(NODE_RPC_COOKIE_ENV).map(PathBuf::from))
+        .flatten();
     node_rpc_login(
         target,
         env_user.as_deref(),
         env_password.as_deref(),
         // A cookie file saved for this host and port comes
         // before the one the environment names for every node.
-        saved_cookie(&target.host, target.port)
-            .or_else(|| std::env::var_os(NODE_RPC_COOKIE_ENV).map(PathBuf::from)),
+        saved_cookie(&target.host, target.port).or(env_cookie),
         &bchn_data_dirs(),
     )
 }
@@ -1620,15 +1654,35 @@ impl NodeCheck {
     }
 }
 
-/// Checks the node at `url` for `network` (see `NodeCheck`).
+/// Checks the node at `url` for `network` (see `NodeCheck`), with the
+/// logins a URL, the environment and this computer's node files give.
 pub fn check_node(url: &str, network: crate::config::MiningNetwork) -> NodeCheck {
+    check_node_with(url, network, Credentials::Configured)
+}
+
+/// Checks a node the setup found for `network`, without sending the
+/// environment's login or gRPC token to another computer: a probe proves
+/// only that something answers on a port, not that it is the node the
+/// operator meant (see `Credentials`).
+pub(crate) fn check_node_for_discovery(
+    url: &str,
+    network: crate::config::MiningNetwork,
+) -> NodeCheck {
+    check_node_with(url, network, Credentials::LocalOnly)
+}
+
+fn check_node_with(
+    url: &str,
+    network: crate::config::MiningNetwork,
+    credentials: Credentials,
+) -> NodeCheck {
     let (connect, read) = (Duration::from_secs(3), Duration::from_secs(5));
     let label = |network: crate::config::MiningNetwork| match network {
         crate::config::MiningNetwork::Mainnet => "Mainnet",
         crate::config::MiningNetwork::Chipnet => "Chipnet",
     };
     let first_line = |error: String| error.lines().next().unwrap_or_default().to_owned();
-    let info = match node_info_timed(url, connect, read) {
+    let info = match node_info_timed(url, connect, read, credentials) {
         Ok(info) => info,
         Err(error) if error == NODE_RPC_LOGIN_REFUSED => return NodeCheck::NeedsLogin,
         Err(error) => return NodeCheck::NoAnswer(first_line(error)),
@@ -1652,7 +1706,14 @@ pub fn check_node(url: &str, network: crate::config::MiningNetwork) -> NodeCheck
     }
     let (fork, expected) = network.fork_block();
     if info.blocks >= u64::from(fork) {
-        match rpc_call_timed(url, "getblockhash", json!([fork]), connect, read) {
+        match rpc_call_timed(
+            url,
+            "getblockhash",
+            json!([fork]),
+            connect,
+            read,
+            credentials,
+        ) {
             Ok(block)
                 if block
                     .as_str()
@@ -1661,8 +1722,15 @@ pub fn check_node(url: &str, network: crate::config::MiningNetwork) -> NodeCheck
             Err(error) => return NodeCheck::NoAnswer(first_line(error)),
         }
     }
-    let follows_photon =
-        rpc_call_timed(url, "gettxout", json!(["00".repeat(32), 0]), connect, read).is_ok();
+    let follows_photon = rpc_call_timed(
+        url,
+        "gettxout",
+        json!(["00".repeat(32), 0]),
+        connect,
+        read,
+        credentials,
+    )
+    .is_ok();
     NodeCheck::Ready {
         info,
         follows_photon,
@@ -1671,15 +1739,32 @@ pub fn check_node(url: &str, network: crate::config::MiningNetwork) -> NodeCheck
 
 /// Asks a node for its client, chain and sync state.
 pub fn node_info(url: &str) -> Result<NodeInfo, String> {
-    node_info_timed(url, RPC_CONNECT_TIMEOUT, RPC_READ_TIMEOUT)
+    node_info_timed(
+        url,
+        RPC_CONNECT_TIMEOUT,
+        RPC_READ_TIMEOUT,
+        Credentials::Configured,
+    )
 }
 
-fn node_info_timed(url: &str, connect: Duration, read: Duration) -> Result<NodeInfo, String> {
+fn node_info_timed(
+    url: &str,
+    connect: Duration,
+    read: Duration,
+    credentials: Credentials,
+) -> Result<NodeInfo, String> {
     // The chain first (a dead node fails once), then the client
     // name, which a node without getnetworkinfo leaves as the name its
     // gRPC or Cap'n Proto answer gives ("bchd", "Knuth"), or "BCH node".
-    let chain = rpc_call_timed(url, "getblockchaininfo", json!([]), connect, read)?;
-    let network = rpc_call_timed(url, "getnetworkinfo", json!([]), connect, read).ok();
+    let chain = rpc_call_timed(
+        url,
+        "getblockchaininfo",
+        json!([]),
+        connect,
+        read,
+        credentials,
+    )?;
+    let network = rpc_call_timed(url, "getnetworkinfo", json!([]), connect, read, credentials).ok();
     let client = network
         .as_ref()
         .and_then(|network| network.get("subversion"))
@@ -1761,6 +1846,7 @@ pub fn probe_local_node(network: crate::config::MiningNetwork) -> LocalNode {
         local_node_url(network),
         Duration::from_secs(3),
         Duration::from_secs(5),
+        Credentials::Configured,
     ) {
         Ok(info) => LocalNode::Found(info),
         Err(error) if error == NODE_RPC_LOGIN_REFUSED => LocalNode::NeedsLogin,
@@ -2029,33 +2115,42 @@ pub fn is_loopback_host(host: &str) -> bool {
 }
 
 // bchd found by the setup
-// What: bchd's gRPC URL at `host:port`, with its JSON-RPC one port below
-// (`#rpc=`). A bchd on this computer is checked against its own rpc.cert,
-// read for each connection. Another one's certificate is read now and
-// pinned in the URL (`#cert-sha256=`), which the setup shows: the miner can
-// compare it with `openssl x509 -in rpc.cert -noout -fingerprint -sha256`
-// on the node. A certificate that changes later is refused.
+// What: bchd's gRPC URL at `host:port`, with its JSON-RPC port (`#rpc=`)
+// when bchd.conf on this computer names it. A bchd on this computer is
+// checked against its own rpc.cert, read for each connection. Another one's
+// certificate is read now and pinned in the URL (`#cert-sha256=`), which the
+// setup shows: the miner can compare it with
+// `openssl x509 -in rpc.cert -noout -fingerprint -sha256` on the node. A
+// certificate that changes later is refused.
 // Why: bchd's certificate is self-signed, so no system check accepts it,
-// and a bchd needed its certificate copied over by hand.
-// Look here if: a bchd found by the setup refuses its certificate.
+// and a bchd needed its certificate copied over by hand. The JSON-RPC port
+// is not guessed one below the gRPC port: bchd configures the two listeners
+// independently, and a guessed port that another program holds would
+// receive the mining calls. A remote bchd gets `#rpc=<port>` from the
+// operator, who knows it.
+// Look here if: a bchd found by the setup refuses its certificate, or has no
+// templates.
 pub fn bchd_url(host: &str, port: u16, timeout: Duration) -> Result<String, String> {
     let authority = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
-    let rpc = port
-        .checked_sub(1)
-        .filter(|rpc| *rpc != 0)
-        .ok_or("bchd's gRPC port has no JSON-RPC port below it")?;
+    let rpc = bchd::rpc_port(host, port);
+    let with_rpc = |fragment: &str| match rpc {
+        Some(rpc) if fragment.is_empty() => format!("grpcs://{authority}#rpc={rpc}"),
+        Some(rpc) => format!("grpcs://{authority}#{fragment}&rpc={rpc}"),
+        None if fragment.is_empty() => format!("grpcs://{authority}"),
+        None => format!("grpcs://{authority}#{fragment}"),
+    };
     if bchd::certificate_pin(host, port).is_some() {
-        return Ok(format!("grpcs://{authority}#rpc={rpc}"));
+        return Ok(with_rpc(""));
     }
     let certificate = crate::tls::peek_certificate(host, port, timeout)?;
-    Ok(format!(
-        "grpcs://{authority}#cert-sha256={}&rpc={rpc}",
+    Ok(with_rpc(&format!(
+        "cert-sha256={}",
         hex::encode(crate::tls::certificate_sha256(&certificate))
-    ))
+    )))
 }
 
 /// Extracts a valid mining target from a node RPC response.
@@ -2191,6 +2286,7 @@ pub(crate) fn rpc_call(url: &str, method: &str, params: Value) -> Result<Value, 
         params,
         RPC_CONNECT_TIMEOUT,
         rpc_read_timeout(method),
+        Credentials::Configured,
     )
 }
 
@@ -2200,16 +2296,17 @@ fn rpc_call_timed(
     params: Value,
     connect: Duration,
     read: Duration,
+    credentials: Credentials,
 ) -> Result<Value, String> {
     let target = parse_node_rpc_target(url)?;
     match target.scheme {
         NodeRpcScheme::Http | NodeRpcScheme::Https => {
-            json_rpc_call(&target, method, params, connect, read)
+            json_rpc_call(&target, method, params, connect, read, credentials)
         }
         NodeRpcScheme::Grpc | NodeRpcScheme::Grpcs => {
-            grpc_call(&target, method, params, connect, read)
+            grpc_call(&target, method, params, connect, read, credentials)
         }
-        NodeRpcScheme::Capnp => capnp_call(&target, method, params, connect, read),
+        NodeRpcScheme::Capnp => capnp_call(&target, method, params, connect, read, credentials),
     }
 }
 
@@ -2254,16 +2351,22 @@ fn grpc_call(
     params: Value,
     connect: Duration,
     read: Duration,
+    credentials: Credentials,
 ) -> Result<Value, String> {
     #[cfg(feature = "node-grpc")]
-    let result = grpc::call(target, method, params.clone(), connect, read);
+    let result = grpc::call(target, method, params.clone(), connect, read, credentials);
     #[cfg(not(feature = "node-grpc"))]
     let result: Result<Value, String> =
         Err("this Pickaxe build has no gRPC: use the node's JSON-RPC".into());
     match (result, target.rpc_port) {
-        (Err(error), Some(port)) if interface::is_not_offered(&error) => {
-            json_rpc_call(&target.json_rpc_at(port), method, params, connect, read)
-        }
+        (Err(error), Some(port)) if interface::is_not_offered(&error) => json_rpc_call(
+            &target.json_rpc_at(port),
+            method,
+            params,
+            connect,
+            read,
+            credentials,
+        ),
         (result, _) => result,
     }
 }
@@ -2289,12 +2392,13 @@ fn capnp_call(
     params: Value,
     connect: Duration,
     read: Duration,
+    credentials: Credentials,
 ) -> Result<Value, String> {
     #[cfg(feature = "node-capnp")]
-    return capnp::call(target, method, params, connect, read);
+    return capnp::call(target, method, params, connect, read, credentials);
     #[cfg(not(feature = "node-capnp"))]
     {
-        let _ = (target, method, params, connect, read);
+        let _ = (target, method, params, connect, read, credentials);
         Err("this Pickaxe build has no Cap'n Proto: use the node's JSON-RPC".into())
     }
 }
@@ -2305,8 +2409,9 @@ fn json_rpc_call(
     params: Value,
     connect: Duration,
     read: Duration,
+    credentials: Credentials,
 ) -> Result<Value, String> {
-    let auth = node_rpc_basic_auth(target)?;
+    let auth = node_rpc_basic_auth(target, credentials)?;
     let host = &target.host;
     let port = target.port;
     let path = &target.path;
@@ -2550,6 +2655,33 @@ mod gbt_tests {
         assert!(select_node_rpc_basic_auth(None, Some("rpc-user"), None).is_err());
         assert!(select_node_rpc_basic_auth(None, None, Some("rpc-password")).is_err());
         assert_eq!(select_node_rpc_basic_auth(None, None, None).unwrap(), None);
+    }
+
+    // What: a discovery probe keeps the environment's login and gRPC token
+    // at home, while a node the operator chose still gets them, and a node
+    // on this computer keeps the login from its own files.
+    // Why: discovery knows only that something answers on a port; the
+    // operator's password or token must not reach that address before its
+    // fingerprint is confirmed.
+    // Look here if: discovery sends a login, or a chosen node stops
+    // answering.
+    #[test]
+    fn a_discovery_probe_never_uses_the_environment_login() {
+        for local in ["127.0.0.1", "localhost", "::1", "[::1]"] {
+            assert!(
+                uses_environment(local, Credentials::LocalOnly),
+                "{local} is this computer"
+            );
+        }
+        assert!(!uses_environment("192.168.1.20", Credentials::LocalOnly));
+        assert_eq!(
+            parse_node_rpc_target("grpc://192.168.1.20:8335#rpc=8334")
+                .unwrap()
+                .url_auth,
+            None,
+            "a discovered URL carries no login"
+        );
+        assert!(uses_environment("192.168.1.20", Credentials::Configured));
     }
 
     #[test]

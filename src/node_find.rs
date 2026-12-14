@@ -331,13 +331,13 @@ fn probe(
         Kind::Node(who) => {
             drop(stream);
             let url = format!("http://{authority}");
-            let check = crate::node::check_node(&url, network);
+            let check = crate::node::check_node_for_discovery(&url, network);
             // No JSON-RPC here: a Knuth built with gRPC or Cap'n Proto
             // (plain text, so on this computer only).
             if matches!(check, NodeCheck::NoAnswer(_)) && crate::node::is_loopback_host(host) {
                 for scheme in ["grpc", "capnp"] {
                     let url = format!("{scheme}://{authority}");
-                    let check = crate::node::check_node(&url, network);
+                    let check = crate::node::check_node_for_discovery(&url, network);
                     if !matches!(check, NodeCheck::NoAnswer(_)) {
                         return Some(Found::Node {
                             url,
@@ -354,7 +354,7 @@ fn probe(
             let url =
                 crate::node::bchd_url(host, port, connect.max(Duration::from_secs(3))).ok()?;
             Found::Node {
-                check: crate::node::check_node(&url, network),
+                check: crate::node::check_node_for_discovery(&url, network),
                 url,
                 who: "bchd",
             }

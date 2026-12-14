@@ -79,7 +79,14 @@ Pickaxe follows Knuth's rules for its interfaces:
 - Mining needs JSON-RPC on every node. Block templates and block
   submission are not in bchd's gRPC or Knuth's gRPC and Cap'n Proto, so
   ASIC mining uses `getblocktemplate` and `submitblock` over JSON-RPC (on
-  bchd through `#rpc=`).
+  bchd through `#rpc=`). A bchd on this computer gets `#rpc=` from its
+  `bchd.conf`; another computer's needs it from you, because bchd sets its
+  two listeners independently and the port below its gRPC one is not
+  necessarily its JSON-RPC one.
+- A search is not a login. The setup probes an address only to see what
+  answers. Until you confirm a bchd certificate's fingerprint, a probe sends
+  no password or token from the environment; it does read `bchd.conf` for
+  local logins, which cannot leave this computer.
 
 ### bchd with nothing to set up
 
@@ -90,8 +97,11 @@ accepts.
   (`~/.bchd` on Linux, `~/Library/Application Support/Bchd` on macOS,
   `%LOCALAPPDATA%\Bchd` on Windows) for each connection and accepts that
   certificate. It reads `rpcuser`, `rpcpass` and `grpcauthtoken` from
-  `bchd.conf` there, for bchd's ports only (JSON-RPC 8334, 18334 and 48334,
-  gRPC 8335, 18335 and 48335).
+  `bchd.conf` there, for the ports that file's `rpclisten` and `grpclisten`
+  name: a transport it names listens only where it says, and one it does not
+  name keeps bchd's defaults (JSON-RPC 8334, 18334 and 48334, gRPC 8335,
+  18335 and 48335). A listener that is not in `bchd.conf` is therefore not
+  assumed to be bchd's: the login would reach whatever holds that port.
 - bchd on another computer: the setup's search reads the certificate bchd
   shows and saves its SHA-256 in the URL,
   `grpcs://192.168.1.20:8335#cert-sha256=HEX&rpc=8334`, and shows it.

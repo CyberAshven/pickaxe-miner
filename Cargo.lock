@@ -4738,6 +4738,7 @@ dependencies = [
  "tungstenite",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wgpu 30.0.2",
  "wgpu 31.0.1",
  "windows-sys 0.101.0",
  "winit",

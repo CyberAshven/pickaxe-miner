@@ -53,8 +53,11 @@ struct Conf {
     rpcpass: Option<String>,
     grpcauthtoken: Option<String>,
     rpccert: Option<PathBuf>,
-    /// Ports named by `rpclisten` and `grpclisten`.
-    ports: Vec<u16>,
+    /// Ports named by `rpclisten` and `grpclisten`. Each listener replaces
+    /// that transport's defaults, as bchd does, so a named `rpclisten` means
+    /// the RPC port is not 8334 any more.
+    rpc_ports: Vec<u16>,
+    grpc_ports: Vec<u16>,
 }
 
 impl Conf {
@@ -81,7 +84,11 @@ impl Conf {
                         .rsplit_once(':')
                         .and_then(|(_, port)| port.parse::<u16>().ok())
                     {
-                        conf.ports.push(port);
+                        if key.trim().eq_ignore_ascii_case("rpclisten") {
+                            conf.rpc_ports.push(port);
+                        } else {
+                            conf.grpc_ports.push(port);
+                        }
                     }
                 }
                 _ => {}
@@ -96,9 +103,23 @@ impl Conf {
             .map(|text| Self::parse(&text))
     }
 
-    /// Whether `port` is one of this bchd's.
+    /// Whether `port` is one of this bchd's listeners. A transport the
+    /// configuration names listens only on the ports it names; one it does
+    /// not name keeps bchd's defaults. A default port is therefore no
+    /// evidence that bchd listens there: anything else on it would receive
+    /// bchd's login.
     fn serves(&self, port: u16) -> bool {
-        RPC_PORTS.contains(&port) || GRPC_PORTS.contains(&port) || self.ports.contains(&port)
+        let rpc = if self.rpc_ports.is_empty() {
+            RPC_PORTS.contains(&port)
+        } else {
+            self.rpc_ports.contains(&port)
+        };
+        let grpc = if self.grpc_ports.is_empty() {
+            GRPC_PORTS.contains(&port)
+        } else {
+            self.grpc_ports.contains(&port)
+        };
+        rpc || grpc
     }
 }
 
@@ -128,6 +149,36 @@ fn login_in(host: &str, port: u16, dirs: &[PathBuf]) -> Option<String> {
 pub(crate) fn grpc_token(host: &str, port: u16) -> Option<String> {
     let (_, conf) = local(host, port, &home_dirs())?;
     conf.grpcauthtoken
+}
+
+/// The JSON-RPC port of the bchd at `host:grpc_port` on this computer: the
+/// one bchd.conf names for it, or bchd's default beside its default gRPC
+/// port. Neither transport's defaults stand in for a listener the
+/// configuration replaces, and a configuration that names several ports for
+/// one transport names no single node, so it gives none.
+pub(crate) fn rpc_port(host: &str, grpc_port: u16) -> Option<u16> {
+    rpc_port_in(host, grpc_port, &home_dirs())
+}
+
+fn rpc_port_in(host: &str, grpc_port: u16, dirs: &[PathBuf]) -> Option<u16> {
+    let (_, conf) = local(host, grpc_port, dirs)?;
+    let default_rpc = || {
+        GRPC_PORTS
+            .iter()
+            .position(|port| *port == grpc_port)
+            .map(|index| RPC_PORTS[index])
+    };
+    match (conf.rpc_ports.as_slice(), conf.grpc_ports.as_slice()) {
+        // One listener per transport: the same bchd's two ports.
+        ([rpc], [_]) => Some(*rpc),
+        // bchd's defaults beside this gRPC listener.
+        ([], [_]) => default_rpc(),
+        // Its own RPC listener beside bchd's default gRPC port.
+        ([rpc], []) => GRPC_PORTS.contains(&grpc_port).then_some(*rpc),
+        // No listener named: bchd's default ports.
+        ([], []) => default_rpc(),
+        _ => None,
+    }
 }
 
 /// The SHA-256 of the rpc.cert of a bchd at `host:port` on this computer.
@@ -194,8 +245,34 @@ mod tests {
         assert_eq!(conf.rpcuser.as_deref(), Some("alice"));
         assert_eq!(conf.rpcpass.as_deref(), Some("secret"));
         assert_eq!(conf.grpcauthtoken.as_deref(), Some("tok"));
-        assert!(conf.ports.contains(&48335) && conf.ports.contains(&48334));
-        assert!(conf.serves(8334) && !conf.serves(8332));
+        assert!(conf.rpc_ports.contains(&48334) && conf.grpc_ports.contains(&48335));
+        // bchd listens where its configuration says, so its own ports answer
+        // and a default one does not: something else may sit on 8334.
+        assert!(conf.serves(48334) && conf.serves(48335));
+        assert!(!conf.serves(8334) && !conf.serves(8335) && !conf.serves(8332));
+
+        // A transport the configuration does not name keeps its defaults.
+        let grpc_only = Conf::parse("[Application Options]\ngrpclisten=0.0.0.0:9335\n");
+        assert!(grpc_only.serves(9335) && grpc_only.serves(8334));
+        assert!(!grpc_only.serves(8335));
+    }
+
+    // What: a named listener ends its transport's defaults, so a default
+    // port no longer identifies this bchd.
+    // Why: bchd can answer gRPC on 8335 and JSON-RPC on 9334. Treating 8334
+    // as bchd's would send bchd's login to whatever listens there.
+    // Look here if: bchd's login or token goes to an unexpected port.
+    #[test]
+    fn a_named_listener_is_the_only_port_of_its_transport() {
+        let conf = Conf::parse(
+            "[Application Options]\n\
+             rpclisten=127.0.0.1:9334\n\
+             grpclisten=0.0.0.0:8335\n\
+             rpcuser=alice\n\
+             rpcpass=secret\n",
+        );
+        assert!(conf.serves(9334) && conf.serves(8335));
+        assert!(!conf.serves(8334) && !conf.serves(48334));
     }
 
     // What: bchd's login and certificate are used only for this computer
@@ -211,10 +288,9 @@ mod tests {
             login_in("127.0.0.1", 48334, &dirs).as_deref(),
             Some("alice:secret")
         );
-        assert_eq!(
-            login_in("localhost", 8334, &dirs).as_deref(),
-            Some("alice:secret")
-        );
+        // This bchd.conf names its own listeners, so its login is not sent
+        // to the default RPC port (another program may hold it).
+        assert_eq!(login_in("localhost", 8334, &dirs), None);
         assert_eq!(login_in("192.168.1.20", 48334, &dirs), None);
         assert_eq!(login_in("127.0.0.1", 8332, &dirs), None);
         let pin = certificate_pin_in("[::1]", 48335, &dirs).unwrap();
@@ -230,10 +306,60 @@ mod tests {
     fn a_bchd_folder_without_a_certificate_is_not_bchd() {
         let dir = home_with(Some(CONF), None);
         assert_eq!(
-            login_in("127.0.0.1", 8334, std::slice::from_ref(&dir)),
+            login_in("127.0.0.1", 48334, std::slice::from_ref(&dir)),
             None
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // What: the JSON-RPC port beside a gRPC one is the one bchd.conf names,
+    // or bchd's default beside its default gRPC port, and never a guess.
+    // Why: `bchd_url` puts this port in `#rpc=`, which makes mining calls go
+    // there; bchd can configure rpclisten and grpclisten independently, so a
+    // guessed port could be another program's.
+    // Look here if: a discovered bchd has no templates, or one with a custom
+    // RPC port does.
+    #[test]
+    fn a_bchds_json_rpc_port_comes_from_its_configuration() {
+        let named = home_with(Some(CONF), Some(PEM));
+        assert_eq!(
+            rpc_port_in("127.0.0.1", 48335, std::slice::from_ref(&named)),
+            Some(48334)
+        );
+        // Its gRPC port is named, so the default one is not this bchd's.
+        assert_eq!(
+            rpc_port_in("127.0.0.1", 8335, std::slice::from_ref(&named)),
+            None
+        );
+        let _ = std::fs::remove_dir_all(named);
+
+        let defaults = home_with(
+            Some("[Application Options]\nrpcuser=a\nrpcpass=b\n"),
+            Some(PEM),
+        );
+        for (grpc, rpc) in [(8335, 8334), (18335, 18334), (48335, 48334)] {
+            assert_eq!(
+                rpc_port_in("127.0.0.1", grpc, std::slice::from_ref(&defaults)),
+                Some(rpc)
+            );
+        }
+        // A JSON-RPC port is not what was asked for.
+        assert_eq!(
+            rpc_port_in("127.0.0.1", 8334, std::slice::from_ref(&defaults)),
+            None
+        );
+        let _ = std::fs::remove_dir_all(defaults);
+
+        // A custom gRPC listener leaves no way to know the RPC one.
+        let custom = home_with(Some("grpclisten=0.0.0.0:9335\n"), Some(PEM));
+        assert_eq!(
+            rpc_port_in("127.0.0.1", 9335, std::slice::from_ref(&custom)),
+            None
+        );
+        let _ = std::fs::remove_dir_all(custom);
+
+        // Another computer has no bchd.conf here to read.
+        assert_eq!(rpc_port_in("192.168.1.20", 8335, &[]), None);
     }
 
     #[test]
