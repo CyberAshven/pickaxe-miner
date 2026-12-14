@@ -2861,6 +2861,58 @@ mod tests {
         assert_eq!(cfg.payout_address, crate::config::DONATION_ADDRESS);
     }
 
+    /// A node's MINE button (BCHN Dirty's `src/qt/pickaxelauncher.cpp`)
+    /// starts `pickaxe-gui` with this command line, so every mode mines on
+    /// that node: its RPC, its block notices, tokens from the node rather
+    /// than Fulcrum, and the payout it offers for a first profile. A saved
+    /// profile keeps its own payout; the node and source still win.
+    #[test]
+    fn a_nodes_mine_button_hands_the_window_its_node() {
+        for (network, rpc, zmq) in [
+            (
+                config::MiningNetwork::Mainnet,
+                "http://127.0.0.1:8332",
+                "tcp://127.0.0.1:28332",
+            ),
+            (
+                config::MiningNetwork::Chipnet,
+                "http://127.0.0.1:48332",
+                "tcp://127.0.0.1:48336",
+            ),
+        ] {
+            let payout = tx::p2pkh_hash_to_cashaddr_for_network(&[0x42; 20], network).unwrap();
+            let mut line = vec!["pickaxe", "gui", "--start", "--network", network.as_str()];
+            line.extend([
+                "--node-rpc",
+                rpc,
+                "--node-zmq",
+                zmq,
+                "--source",
+                "node",
+                "--address",
+                &payout,
+            ]);
+            let args = cli::Cli::try_parse_from(&line).unwrap();
+            assert!(matches!(
+                args.command,
+                Some(cli::Commands::Gui { start: true })
+            ));
+            let cfg = runtime_config_from_cli(&args).unwrap();
+            assert_eq!(cfg.network, network);
+            assert_eq!(cfg.node_url.as_deref(), Some(rpc));
+            assert_eq!(cfg.node_zmq, config::NodeZmq::At(zmq.into()));
+            assert_eq!(cfg.source, config::JobSource::Node);
+            assert_eq!(cfg.payout_address, payout);
+            let overrides = setup_overrides(&args, &[]);
+            assert_eq!(overrides.network, Some(network));
+            assert_eq!(overrides.node_rpc.as_deref(), Some(rpc));
+            assert_eq!(overrides.source.as_deref(), Some("node"));
+            // The payout is only the first profile's: a saved one keeps its
+            // own.
+            assert!(overrides.token.is_none() && overrides.gpus.is_none());
+        }
+    }
+
     #[test]
     fn split_2_percent_floor() {
         let (m, d) = RuntimeConfig::split_reward(100);
