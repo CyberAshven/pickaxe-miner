@@ -27,7 +27,7 @@ pub fn command(
             match release::installed(&home)? {
                 Some(installed) => println!(
                     "installed: {} ({})",
-                    installed.tag,
+                    installed.label(),
                     installed.binary.display()
                 ),
                 None => println!("installed: none"),
@@ -36,7 +36,7 @@ pub fn command(
                 Ok(Check::UpToDate(tag)) => println!("newest:    {tag} (up to date)"),
                 Ok(Check::Available { release, .. }) => println!(
                     "newest:    {}{}, {} (run `pickaxe p2pool update`)",
-                    release.tag,
+                    release.label(),
                     if release.prerelease {
                         ", pre-release"
                     } else {
@@ -70,7 +70,7 @@ pub fn command(
             Check::Available { current, release } if *check => {
                 println!(
                     "P2Pool {} is available{}; `pickaxe p2pool update` installs it.",
-                    release.tag,
+                    release.label(),
                     current.map_or(String::new(), |tag| format!(" (installed: {tag})"))
                 );
                 Ok(())
@@ -288,7 +288,11 @@ pub(crate) fn prepare(
         (Some(current), Ok(Check::Available { release, .. }))
             if settings.auto_update && !no_update =>
         {
-            println!("Updating P2Pool {} to {}…", current.tag, release.tag);
+            println!(
+                "Updating P2Pool {} to {}…",
+                current.label(),
+                release.label()
+            );
             match release::install(home, &release) {
                 Ok(installed) => Ok((installed, Update::UpToDate)),
                 Err(error) => Ok((current, Update::Failed(format!("{}: {error}", release.tag)))),
@@ -442,7 +446,7 @@ fn report(
     match update {
         Update::Available(release) => println!(
             "P2Pool {} is available: `pickaxe p2pool update`, or auto-update on.",
-            release.tag
+            release.label()
         ),
         Update::Failed(error) => println!("P2Pool update failed: {error}"),
         Update::Unknown(error) => println!("P2Pool updates unknown: {error}"),
@@ -622,7 +626,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &Shown<'_>) {
         Update::UpToDate => "up to date".to_owned(),
         Update::Available(release) => format!(
             "{} is available{}",
-            release.tag,
+            release.label(),
             if state.auto_update {
                 " (installs at the next start)"
             } else {

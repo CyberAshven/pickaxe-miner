@@ -14,8 +14,11 @@ mining OSes, and a Docker image ([README](README.md), [guide](docs/guide.md)).
   to**, never "an ASIC miner". The ASICs mine BCH, and ASIC tokens such as SAFA
   through merge mining.
 - **Hosting**: a P2Pool v2 node, and GPU farms (a coordinator with rigs).
-- **Nodes**: BCHN or Knuth over JSON-RPC, with Fulcrum as the fallback
-  ([node requirements](docs/node-requirements.md)).
+- **Nodes**: BCHN, bchd or Knuth over JSON-RPC, and reads over bchd's gRPC
+  and Knuth's gRPC or Cap'n Proto, with Fulcrum as the fallback
+  ([node requirements](docs/node-requirements.md)). Every interface answers
+  in BCHN's JSON; `node::interface::METHODS` is the one table of what each
+  answers.
 - **Names in the setup**: Solo, Public Solo Endpoint, Non-custodial Pool,
   P2Pool v2, Join a pool. A pool is people sharing rewards.
 

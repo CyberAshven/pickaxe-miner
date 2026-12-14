@@ -814,9 +814,14 @@ so recovery does not count the same outcome twice. Accepted/rejected block
 counters persist; share and retry counters describe the current server run.
 The legacy JSON `blocks_unconfirmed` field aliases the current pending count.
 
-The journal holds up to 64 pending blocks with 64 MiB of aggregate raw block
-data and 1,024 recent completion receipts. These are storage bounds, not BCH
-consensus limits. Storage failure or exhaustion stops the server before an
+The journal holds up to 64 pending blocks and 1,024 recent completion
+receipts. A saved block may be as large as the largest block size limit the
+node's templates have named, rounded up to a 64 MiB step, at least 64 MiB
+and at most 4 GiB (a P2P message's 32-bit length); the pending blocks
+together hold at most one such block. BCH's limit follows ABLA, so the bound
+follows it too, and a bound above 64 MiB is saved in the journal with the
+first block that needs it. These are storage bounds, not BCH consensus
+limits. Storage failure or exhaustion stops the server before an
 unsaved block is acknowledged. Corrupt or mismatched state is preserved and
 causes a startup error. Abrupt-exit, restart, lost-reply and failed-write tests
 use synthetic solved blocks; actual node/ASIC evidence is recorded separately.

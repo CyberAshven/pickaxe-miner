@@ -74,6 +74,15 @@ impl Release {
         self.signed_sums.is_some() && !crate::update::trust::P2POOL_TRUSTED_KEYS.is_empty()
     }
 
+    /// Its tag and, when GitHub gives the archive's digest, the build: a
+    /// release rebuilt on the same tag then reads as a different one.
+    pub fn label(&self) -> String {
+        match self.digest {
+            Some(digest) => labelled(&self.tag, &hex::encode(digest)),
+            None => self.tag.clone(),
+        }
+    }
+
     /// How its download is checked, for status lines.
     pub fn signature_text(&self) -> &'static str {
         if self.may_be_signed() {
@@ -149,6 +158,31 @@ pub struct Installed {
     pub previous: Option<Box<Installed>>,
 }
 
+impl Installed {
+    /// Its tag and build, as `Release::label` names a release.
+    pub fn label(&self) -> String {
+        labelled(&self.tag, &self.sha256)
+    }
+
+    /// Whether `release` is this very build: the same tag, and the same
+    /// archive when GitHub gives its digest. P2Pool's releases are rebuilt
+    /// on the same tag (`v0.0.1-alpha`), so the tag alone cannot tell.
+    fn is(&self, release: &Release) -> bool {
+        self.tag == release.tag
+            && release
+                .digest
+                .is_none_or(|digest| self.sha256.eq_ignore_ascii_case(&hex::encode(digest)))
+    }
+}
+
+/// `tag build 1a2b3c4d`: the first 8 hex digits of the archive's SHA-256.
+fn labelled(tag: &str, sha256: &str) -> String {
+    match sha256.get(..8) {
+        Some(build) => format!("{tag} build {build}"),
+        None => tag.to_owned(),
+    }
+}
+
 fn record_path(home: &Path) -> PathBuf {
     home.join("installed.json")
 }
@@ -176,10 +210,11 @@ pub enum Check {
     },
 }
 
-/// Compares the newest release with the installed version.
+/// Compares the newest release with the installed version: a new tag, or
+/// the same tag rebuilt, is available.
 pub fn compare(installed: Option<&Installed>, newest: Release) -> Check {
     match installed {
-        Some(current) if current.tag == newest.tag => Check::UpToDate(current.tag.clone()),
+        Some(current) if current.is(&newest) => Check::UpToDate(current.tag.clone()),
         current => Check::Available {
             current: current.map(|current| current.tag.clone()),
             release: newest,
@@ -194,9 +229,24 @@ pub fn check(home: &Path) -> Result<Check, String> {
         .ok("P2Pool's release list")?;
     let list: serde_json::Value =
         serde_json::from_slice(&list).map_err(|error| format!("P2Pool's release list: {error}"))?;
-    let newest = newest(&list, asset)
+    let mut newest = newest(&list, asset)
         .ok_or_else(|| format!("no release of {REPOSITORY} has {asset} and its .sha256"))?;
-    Ok(compare(installed(home)?.as_ref(), newest))
+    let installed = installed(home)?;
+    // Without GitHub's digest, the published .sha256 tells whether the
+    // installed tag was rebuilt.
+    if newest.digest.is_none()
+        && installed
+            .as_ref()
+            .is_some_and(|current| current.tag == newest.tag)
+    {
+        let published =
+            http::get(&newest.sha256_url, "*/*", 64 << 10, TIMEOUT)?.ok("the release's .sha256")?;
+        newest.digest = Some(parse_sha256(
+            &String::from_utf8_lossy(&published),
+            &newest.asset,
+        )?);
+    }
+    Ok(compare(installed.as_ref(), newest))
 }
 
 /// Downloads `release`, checks it against its published SHA-256 (and the
@@ -258,7 +308,7 @@ pub(crate) fn signed_checksum(
 ) -> Result<Option<[u8; 32]>, String> {
     use crate::update::trust::{self, Trust};
     match trust::verify(sums, Some(signature), keys) {
-        Trust::Signed { .. } => {
+        Trust::Signed { .. } | Trust::SignedSigstore { .. } => {
             let sums = std::str::from_utf8(sums).map_err(|_| "SHA256SUMS is not text")?;
             trust::sums_entry(sums, asset).map(Some)
         }
@@ -291,8 +341,9 @@ pub(crate) fn parse_sha256(text: &str, asset: &str) -> Result<[u8; 32], String> 
 }
 
 /// Installs a downloaded archive whose SHA-256 must be `expected`: unpacks
-/// it into `versions/<tag>`, finds the node binary and records it, keeping
-/// the version before it.
+/// it into `versions/<tag>-<first 12 hex of its SHA-256>`, finds the node
+/// binary and records it, keeping the version before it. A tag rebuilt
+/// gets a folder of its own, so the build before it stays to roll back to.
 pub fn install_archive(
     home: &Path,
     tag: &str,
@@ -309,7 +360,8 @@ pub fn install_archive(
         ));
     }
     let versions = home.join("versions");
-    let folder = safe_name(tag);
+    let sha256 = hex::encode(expected);
+    let folder = safe_name(&format!("{tag}-{}", &sha256[..12]));
     let staging = versions.join(format!(".{folder}.partial"));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|error| format!("{}: {error}", staging.display()))?;
@@ -335,16 +387,20 @@ pub fn install_archive(
     std::fs::rename(&staging, &destination)
         .map_err(|error| format!("{}: {error}", destination.display()))?;
     let binary = destination.join(found.strip_prefix(&staging).unwrap_or(&found));
-    let previous = installed(home)?
-        .filter(|current| current.tag != tag)
-        .map(|mut current| {
+    // The same build again keeps the version to roll back to; another one
+    // (a new tag, or this tag rebuilt) becomes it.
+    let previous = match installed(home)? {
+        Some(current) if current.sha256.eq_ignore_ascii_case(&sha256) => current.previous,
+        Some(mut current) => {
             current.previous = None;
-            Box::new(current)
-        });
+            Some(Box::new(current))
+        }
+        None => None,
+    };
     let record = Installed {
         tag: tag.to_owned(),
         binary,
-        sha256: hex::encode(expected),
+        sha256,
         installed_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs()),
@@ -488,7 +544,7 @@ pub(crate) mod tests {
         let current = Installed {
             tag: "v0.0.1-alpha".into(),
             binary: "x".into(),
-            sha256: String::new(),
+            sha256: "CD".repeat(32),
             installed_at: 0,
             signed: false,
             previous: None,
@@ -497,6 +553,38 @@ pub(crate) mod tests {
             compare(Some(&current), release.clone()),
             Check::UpToDate("v0.0.1-alpha".into())
         );
+        assert_eq!(release.label(), "v0.0.1-alpha build cdcdcdcd");
+        assert_eq!(current.label(), "v0.0.1-alpha build CDCDCDCD");
+        // The same tag rebuilt: GitHub's digest differs from the installed
+        // archive's, so it is available.
+        let rebuilt = Installed {
+            sha256: "cd".repeat(31) + "ce",
+            ..current.clone()
+        };
+        assert!(matches!(
+            compare(Some(&rebuilt), release.clone()),
+            Check::Available { current: Some(ref tag), .. } if tag == "v0.0.1-alpha"
+        ));
+        // With no digest to compare, the tag decides (check() reads the
+        // .sha256 file first).
+        let undigested = Release {
+            digest: None,
+            ..release.clone()
+        };
+        assert_eq!(undigested.label(), "v0.0.1-alpha");
+        assert_eq!(
+            compare(Some(&rebuilt), undigested),
+            Check::UpToDate("v0.0.1-alpha".into())
+        );
+        // Another tag is available whatever its digest.
+        let older = Installed {
+            tag: "v0.0.0".into(),
+            ..current
+        };
+        assert!(matches!(
+            compare(Some(&older), release.clone()),
+            Check::Available { current: Some(ref tag), .. } if tag == "v0.0.0"
+        ));
         assert!(matches!(
             compare(None, release),
             Check::Available { current: None, .. }
@@ -589,7 +677,8 @@ pub(crate) mod tests {
         assert_eq!(installed(&home).unwrap(), None);
         let one = install_archive(&home, "v1", asset, &first, sum).unwrap();
         assert_eq!(std::fs::read(&one.binary).unwrap(), b"node one");
-        assert!(one.binary.starts_with(home.join("versions").join("v1")));
+        let folder = format!("v1-{}", &hex::encode(sum)[..12]);
+        assert!(one.binary.starts_with(home.join("versions").join(folder)));
         assert_eq!(one.previous, None);
         let second = archive(&[(BINARY, b"node two")]);
         let two = install_archive(&home, "v2", asset, &second, sha256(&second)).unwrap();
@@ -609,6 +698,32 @@ pub(crate) mod tests {
         let error = install_archive(&home, "v3", asset, &empty, sha256(&empty)).unwrap_err();
         assert!(error.contains(BINARY), "{error}");
         assert_eq!(installed(&home).unwrap().unwrap().tag, "v1");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_tag_rebuilt_installs_beside_the_build_before_it() {
+        let home = super::super::test_dir("rebuilt");
+        let asset = asset_name().unwrap_or("p2poolv2_node.tar.xz");
+        let first = archive(&[(BINARY, b"alpha build one")]);
+        let one = install_archive(&home, "v0.0.1-alpha", asset, &first, sha256(&first)).unwrap();
+        // The same build again keeps what there was to roll back to.
+        let again = install_archive(&home, "v0.0.1-alpha", asset, &first, sha256(&first)).unwrap();
+        assert_eq!(again.previous, None);
+        assert_eq!(again.binary, one.binary);
+        // The tag rebuilt: its own folder, and the first build kept.
+        let second = archive(&[(BINARY, b"alpha build two")]);
+        let two = install_archive(&home, "v0.0.1-alpha", asset, &second, sha256(&second)).unwrap();
+        assert_ne!(two.binary, one.binary);
+        assert_eq!(std::fs::read(&two.binary).unwrap(), b"alpha build two");
+        assert_eq!(two.previous.as_deref().unwrap().binary, one.binary);
+        assert_eq!(std::fs::read(&one.binary).unwrap(), b"alpha build one");
+        // Reinstalling it keeps the first build to go back to.
+        let three =
+            install_archive(&home, "v0.0.1-alpha", asset, &second, sha256(&second)).unwrap();
+        assert_eq!(three.previous.as_deref().unwrap().binary, one.binary);
+        let back = rollback(&home).unwrap();
+        assert_eq!(std::fs::read(&back.binary).unwrap(), b"alpha build one");
         std::fs::remove_dir_all(home).unwrap();
     }
 

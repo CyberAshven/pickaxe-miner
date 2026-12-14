@@ -127,6 +127,7 @@ pub fn latest_text(view: &PickaxeView) -> String {
 pub fn signature_text(trust: &Trust) -> String {
     match trust {
         Trust::Signed { key } => format!("signed with Pickaxe's key ({key}…)"),
+        Trust::SignedSigstore { identity } => format!("signed with Sigstore ({identity})"),
         Trust::Unsigned(why) => format!("Unsigned release: {}", why.why()),
     }
 }
@@ -245,8 +246,9 @@ pub fn pickaxe_section(
             "Auto-update: install signed releases by themselves",
         )
         .on_hover_text(
-            "A release installs by itself only when its checksum file is signed with the key \
-             built into Pickaxe. It applies at the next start, never during mining.",
+            "A release installs by itself only when its signature verifies (offline key or \
+             Sigstore/Cosign release workflow). It applies at the next start, never during \
+             mining.",
         );
     if response.changed() {
         out.push(Action::SetMode(if auto { Mode::On } else { Mode::Notify }));
@@ -279,7 +281,7 @@ pub fn pickaxe_section(
         let mut open = true;
         let why = match &offer.trust {
             Trust::Unsigned(why) => why.why(),
-            Trust::Signed { .. } => "",
+            Trust::Signed { .. } | Trust::SignedSigstore { .. } => "",
         };
         let body = format!(
             "Pickaxe {} is an unsigned release: {why}. Install it only if you checked its \
@@ -521,7 +523,7 @@ impl P2pool {
         view.installed = installed.as_ref().map(|installed| {
             format!(
                 "{}{}",
-                installed.tag,
+                installed.label(),
                 if installed.signed {
                     " (signed)"
                 } else {
@@ -592,7 +594,7 @@ impl P2pool {
                 Ok(Check::UpToDate(_)) => P2poolLatest::UpToDate,
                 Ok(Check::Available { release: found, .. }) => {
                     let latest = P2poolLatest::Available {
-                        tag: found.tag.clone(),
+                        tag: found.label(),
                         prerelease: found.prerelease,
                         signature: found.signature_text(),
                     };
@@ -676,6 +678,7 @@ pub(crate) mod tests {
                 digest: None,
                 sums_url: String::new(),
                 signature_url: None,
+                bundle_url: None,
             },
             trust: if signed {
                 Trust::Signed {
@@ -715,5 +718,9 @@ pub(crate) mod tests {
         assert_eq!(latest_text(&view), "v0.0.5, installed");
         assert!(signature_text(&offer(false).trust).starts_with("Unsigned release: "));
         assert!(signature_text(&offer(true).trust).starts_with("signed with Pickaxe's key"));
+        assert!(signature_text(&Trust::SignedSigstore {
+            identity: "https://github.com/CyberAshven/pickaxe-miner/.github/workflows/release.yml@refs/heads/master".into(),
+        })
+        .starts_with("signed with Sigstore ("));
     }
 }

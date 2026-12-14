@@ -1,7 +1,7 @@
 //! Finding BCH nodes, Fulcrum servers and ZMQ block notices on this computer
 //! or on another one the miner names. Only the network's usual ports are
-//! tried, at most ten, each once with a short timeout; a public address is
-//! tried only when the miner says so.
+//! tried, at most twelve, each once with a short timeout; a public address
+//! is tried only when the miner says so.
 
 use crate::config::MiningNetwork;
 use crate::node::NodeCheck;
@@ -12,8 +12,11 @@ use std::time::Duration;
 /// What usually answers at a port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// A node's JSON-RPC, and who usually listens there.
+    /// A node's JSON-RPC, and who usually listens there. On this computer a
+    /// Knuth built with gRPC or Cap'n Proto answers on the same port.
     Node(&'static str),
+    /// bchd's gRPC (TLS); its JSON-RPC is the port below.
+    Bchd,
     ElectrumTcp,
     ElectrumWs,
     ElectrumWss,
@@ -56,6 +59,34 @@ impl Found {
     /// One line for screens, never with a login.
     pub fn summary(&self) -> String {
         match self {
+            // A node read over gRPC or Cap'n Proto alone: no templates.
+            Self::Node {
+                url,
+                who,
+                check:
+                    NodeCheck::Ready {
+                        info,
+                        follows_photon,
+                    },
+            } if !crate::node::takes_templates(url) => format!(
+                "{who} at {url}: {} · {} · BCH ASIC templates need its JSON-RPC",
+                info.summary(),
+                if *follows_photon {
+                    "follows PHOTON"
+                } else {
+                    "PHOTON jobs come from Fulcrum"
+                }
+            ),
+            Self::Node {
+                url,
+                who,
+                check: NodeCheck::NeedsLogin,
+            } if !url.starts_with("http") => format!(
+                "{who} at {url}: wants its RPC login: give it its cookie file, or add it to the \
+                 URL as {}://USER:PASSWORD@{}",
+                url.split("://").next().unwrap_or_default(),
+                url.split_once("://").map_or("", |(_, rest)| rest)
+            ),
             Self::Node { url, who, check } => format!("{who} at {url}: {}", check.summary()),
             Self::Fulcrum {
                 url,
@@ -72,11 +103,12 @@ impl Found {
     }
 }
 
-/// The usual ports on `network`, at most ten.
+/// The usual ports on `network`, at most twelve.
 pub fn candidates(network: MiningNetwork) -> Vec<(u16, Kind)> {
     let mut ports = match network {
         MiningNetwork::Mainnet => vec![
             (8332, Kind::Node("Bitcoin Cash Node, Knuth or Flowee")),
+            (8335, Kind::Bchd),
             (50001, Kind::ElectrumTcp),
             (50021, Kind::ElectrumTcp),
             (50003, Kind::ElectrumWs),
@@ -86,6 +118,9 @@ pub fn candidates(network: MiningNetwork) -> Vec<(u16, Kind)> {
         MiningNetwork::Chipnet => vec![
             (48332, Kind::Node("Bitcoin Cash Node")),
             (8332, Kind::Node("Knuth (its default on every network)")),
+            // bchd on StartOS, then bchd's own default.
+            (48335, Kind::Bchd),
+            (18335, Kind::Bchd),
             (64001, Kind::ElectrumTcp),
             (50001, Kind::ElectrumTcp),
             (64003, Kind::ElectrumWs),
@@ -95,7 +130,7 @@ pub fn candidates(network: MiningNetwork) -> Vec<(u16, Kind)> {
             (28332, Kind::Zmq),
         ],
     };
-    ports.truncate(10);
+    ports.truncate(12);
     ports
 }
 
@@ -295,10 +330,32 @@ fn probe(
         Kind::Node(who) => {
             drop(stream);
             let url = format!("http://{authority}");
+            let check = crate::node::check_node_for_discovery(&url, network);
+            // No JSON-RPC here: a Knuth built with gRPC or Cap'n Proto
+            // (plain text, so on this computer only).
+            if matches!(check, NodeCheck::NoAnswer(_)) && crate::node::is_loopback_host(host) {
+                for scheme in ["grpc", "capnp"] {
+                    let url = format!("{scheme}://{authority}");
+                    let check = crate::node::check_node_for_discovery(&url, network);
+                    if !matches!(check, NodeCheck::NoAnswer(_)) {
+                        return Some(Found::Node {
+                            url,
+                            who: "Knuth",
+                            check,
+                        });
+                    }
+                }
+            }
+            Found::Node { check, url, who }
+        }
+        Kind::Bchd => {
+            drop(stream);
+            let url =
+                crate::node::bchd_url(host, port, connect.max(Duration::from_secs(3))).ok()?;
             Found::Node {
-                check: crate::node::check_node(&url, network),
+                check: crate::node::check_node_for_discovery(&url, network),
                 url,
-                who,
+                who: "bchd",
             }
         }
         Kind::Zmq => {
@@ -382,15 +439,17 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
-    // What: each network's usual ports are at most ten, nodes first, and
+    // What: each network's usual ports are at most twelve, nodes first, and
     // the ZMTP greeting is told from other bytes.
     // Look here if: candidates or is_zmtp_greeting changes.
     #[test]
-    fn this_computer_is_searched_on_at_most_ten_ports_and_nowhere_else() {
+    fn this_computer_is_searched_on_at_most_twelve_ports_and_nowhere_else() {
         for network in [MiningNetwork::Mainnet, MiningNetwork::Chipnet] {
             let ports = candidates(network);
-            assert!(!ports.is_empty() && ports.len() <= 10, "{network:?}");
+            // Nothing was cut to fit.
+            assert!(!ports.is_empty() && ports.len() < 12, "{network:?}");
             assert!(matches!(ports[0].1, Kind::Node(_)));
+            assert!(ports.iter().any(|(_, kind)| *kind == Kind::Bchd));
         }
         assert_eq!(candidates(MiningNetwork::Chipnet)[0].0, 48332);
         assert!(is_zmtp_greeting(&[0xff, 0, 0, 0, 0, 0, 0, 0, 1, 0x7f]));
@@ -604,6 +663,24 @@ mod tests {
             matches!(&found, Found::Fulcrum { report: Err(error), .. }
                 if error.contains("below mainnet's fork block at 478559")),
             "{found:?}"
+        );
+    }
+
+    #[test]
+    fn login_example_preserves_certificate_pin_and_rpc_fragment() {
+        let pin = "ab".repeat(32);
+        let url = format!("grpcs://192.168.1.20:8335#cert-sha256={pin}&rpc=8334");
+        let found = Found::Node {
+            url: url.clone(),
+            who: "bchd",
+            check: NodeCheck::NeedsLogin,
+        };
+        let summary = found.summary();
+        assert!(
+            summary.contains(&format!(
+                "grpcs://USER:PASSWORD@192.168.1.20:8335#cert-sha256={pin}&rpc=8334"
+            )),
+            "{summary}"
         );
     }
 }

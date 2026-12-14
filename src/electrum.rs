@@ -145,6 +145,33 @@ pub(crate) fn node_rpc(endpoint: &str, method: &str, params: &Value) -> Result<V
     }
 }
 
+/// Whether a `getrawtransaction` error without a block hash means the node
+/// lacks a transaction index or does not hold the transaction in its mempool,
+/// rather than a real transport/auth/RPC failure.
+fn is_unindexed_or_missing_tx(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("no such")
+        || lower.contains("no information available about transaction")
+        || lower.contains("transaction index must be enabled")
+        || lower.contains("bchd grpc without txindex")
+}
+
+/// Maximum number of recent blocks `node_raw_transaction` searches on
+/// `endpoint`. Typed Knuth (`capnp://`, or a gRPC endpoint whose `gettxout` is
+/// not offered) walks back at most `KNUTH_MAX_WALK` blocks from the tip
+/// (`KNUTH_MAX_WALK + 1` blocks total); local `grpc://` bchd keeps the full
+/// `NODE_RECENT_BLOCKS` range.
+fn recent_block_limit(endpoint: &str, gettxout_not_offered: bool) -> u64 {
+    let scheme = endpoint
+        .split_once("://")
+        .map(|(scheme, _)| scheme.to_ascii_lowercase());
+    if gettxout_not_offered || scheme.as_deref() == Some("capnp") {
+        (crate::node::interface::KNUTH_MAX_WALK + 1).min(NODE_RECENT_BLOCKS)
+    } else {
+        NODE_RECENT_BLOCKS
+    }
+}
+
 /// A transaction's bytes from a node without a transaction index: from its
 /// mempool; else from the block holding one of its unspent outputs; else from
 /// one of the last blocks. `None` when none of them has it.
@@ -153,9 +180,10 @@ pub(crate) fn node_raw_transaction(endpoint: &str, txid: &str) -> Result<Option<
     match rpc_call(endpoint, "getrawtransaction", json!([txid, false])) {
         Ok(Value::String(raw)) => return Ok(Some(raw)),
         Ok(_) => return Err("the node returned non-hex transaction data".into()),
-        // Without a transaction index a confirmed transaction is "no such";
+        // Without a transaction index a confirmed transaction is "no such"
+        // (BCHN/Knuth) or "transaction index must be enabled" (bchd);
         // anything else is the node failing.
-        Err(error) if error.to_ascii_lowercase().contains("no such") => {}
+        Err(error) if is_unindexed_or_missing_tx(&error) => {}
         Err(error) => return Err(error),
     }
     // A pruned node no longer has old blocks' data: not found there either.
@@ -176,8 +204,18 @@ pub(crate) fn node_raw_transaction(endpoint: &str, txid: &str) -> Result<Option<
     let tip = rpc_call(endpoint, "getblockcount", json!([]))?
         .as_u64()
         .ok_or("getblockcount returned a non-number")?;
+    let mut gettxout_not_offered = false;
     for vout in 0..4u32 {
-        let output = rpc_call(endpoint, "gettxout", json!([txid, vout, false]))?;
+        let output = match rpc_call(endpoint, "gettxout", json!([txid, vout, false])) {
+            Ok(output) => output,
+            // Typed Knuth (gRPC / Cap'n Proto) does not offer gettxout yet:
+            // skip the output probe and search recent blocks instead.
+            Err(error) if crate::node::interface::is_not_offered(&error) => {
+                gettxout_not_offered = true;
+                break;
+            }
+            Err(error) => return Err(error),
+        };
         let Some(confirmations) = output.get("confirmations").and_then(Value::as_u64) else {
             continue;
         };
@@ -189,8 +227,16 @@ pub(crate) fn node_raw_transaction(endpoint: &str, txid: &str) -> Result<Option<
             return Ok(Some(raw));
         }
     }
-    for depth in 0..NODE_RECENT_BLOCKS.min(tip + 1) {
-        let hash = rpc_call(endpoint, "getblockhash", json!([tip - depth]))?;
+    let recent_blocks = recent_block_limit(endpoint, gettxout_not_offered);
+    for depth in 0..recent_blocks.min(tip + 1) {
+        let hash = match rpc_call(endpoint, "getblockhash", json!([tip - depth])) {
+            Ok(hash) => hash,
+            // A transport whose walk stops earlier than `recent_blocks` (for
+            // instance Knuth reached over `grpcs://`) has no deeper blocks to
+            // check here.
+            Err(error) if error.contains("needs a query by height") => break,
+            Err(error) => return Err(error),
+        };
         if let Some(raw) = in_block(&hash)? {
             return Ok(Some(raw));
         }
@@ -1268,6 +1314,86 @@ mod tests {
             Err("Work queue depth exceeded"),
         )]);
         assert!(node_raw_transaction(&node, &txid).is_err());
+        server.join().unwrap();
+        // bchd JSON-RPC without txindex after a mempool miss continues to
+        // confirmed lookup instead of aborting.
+        let bchd_no_txindex =
+            "The transaction index must be enabled to query the blockchain (specify --txindex)";
+        let (node, server) = scripted_node(vec![
+            ("getrawtransaction", Err(bchd_no_txindex)),
+            ("getblockcount", Ok(json!(100))),
+            ("gettxout", Ok(json!({"confirmations": 2}))),
+            ("getblockhash", Ok(json!("99"))),
+            ("getrawtransaction", Ok(json!("dd"))),
+        ]);
+        assert_eq!(
+            node_raw_transaction(&node, &txid).unwrap().as_deref(),
+            Some("dd")
+        );
+        server.join().unwrap();
+        // Typed Knuth does not offer gettxout: skip the output probe and
+        // recover from recent blocks, while still propagating real probe errors.
+        let not_offered = "gettxout is not offered over Knuth gRPC: it needs the node's JSON-RPC";
+        assert_eq!(
+            not_offered,
+            crate::node::interface::not_offered("gettxout", "Knuth gRPC")
+        );
+        let (node, server) = scripted_node(vec![
+            ("getrawtransaction", Err(missing)),
+            ("getblockcount", Ok(json!(100))),
+            ("gettxout", Err(not_offered)),
+            ("getblockhash", Ok(json!("100"))),
+            ("getrawtransaction", Ok(json!("ee"))),
+        ]);
+        assert_eq!(
+            node_raw_transaction(&node, &txid).unwrap().as_deref(),
+            Some("ee")
+        );
+        server.join().unwrap();
+        let (node, server) = scripted_node(vec![
+            ("getrawtransaction", Err(missing)),
+            ("getblockcount", Ok(json!(100))),
+            ("gettxout", Err("connect: connection refused")),
+        ]);
+        assert!(node_raw_transaction(&node, &txid).is_err());
+        server.join().unwrap();
+        // Recent-block search depth matches each transport's walk limit,
+        // preserving 24 blocks for local `grpc://` bchd while capping typed
+        // Knuth at 17 blocks, and a height-walk error stops cleanly with None.
+        assert_eq!(
+            recent_block_limit("http://127.0.0.1:8332", false),
+            NODE_RECENT_BLOCKS
+        );
+        assert_eq!(
+            recent_block_limit("https://127.0.0.1:8334", false),
+            NODE_RECENT_BLOCKS
+        );
+        assert_eq!(
+            recent_block_limit("grpcs://127.0.0.1:8335", false),
+            NODE_RECENT_BLOCKS
+        );
+        assert_eq!(
+            recent_block_limit("grpc://127.0.0.1:8335", false),
+            NODE_RECENT_BLOCKS
+        );
+        assert_eq!(
+            recent_block_limit("grpc://127.0.0.1:8332", true),
+            crate::node::interface::KNUTH_MAX_WALK + 1
+        );
+        assert_eq!(
+            recent_block_limit("capnp://127.0.0.1:8332", false),
+            crate::node::interface::KNUTH_MAX_WALK + 1
+        );
+        let (node, server) = scripted_node(vec![
+            ("getrawtransaction", Err(missing)),
+            ("getblockcount", Ok(json!(100))),
+            ("gettxout", Err(not_offered)),
+            (
+                "getblockhash",
+                Err("getblockhash at height 83 needs a query by height, which Knuth gRPC lacks"),
+            ),
+        ]);
+        assert_eq!(node_raw_transaction(&node, &txid).unwrap(), None);
         server.join().unwrap();
     }
 

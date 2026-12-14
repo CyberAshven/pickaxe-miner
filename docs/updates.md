@@ -8,18 +8,37 @@ updates are in the same place in the window.
 ## The trust rule
 
 The GitHub account that publishes Pickaxe was used to push malicious code
-in 2026, so a GitHub release on its own proves nothing: anyone holding the
-account could publish one. A release is trusted only when its checksum file
-(`SHA256SUMS.txt`) carries a [minisign](https://jedisct1.github.io/minisign/)
-signature (`SHA256SUMS.txt.minisig`) from a public key compiled into
-Pickaxe (`TRUSTED_KEYS` in `src/update/trust.rs`). The owner keeps the
-secret key offline. It is never in the repository, on a build machine or in
-CI.
+in 2026, so an unverified GitHub release proves nothing: anyone holding the
+account could upload a tampered binary. Pickaxe verifies a release's checksum
+file (`SHA256SUMS.txt`) before trusting it:
+
+- **Offline minisign keys (`TRUSTED_KEYS` in `src/update/trust.rs`):** when
+  one or more offline public keys are compiled in, Pickaxe requires a valid
+  [minisign](https://jedisct1.github.io/minisign/) signature
+  (`SHA256SUMS.txt.minisig`) from one of those keys and never downgrades to
+  keyless Sigstore. The owner keeps the secret key offline; it is never in
+  the repository, on a build machine or in CI.
+- **Keyless Sigstore/Cosign (`PICKAXE_SIGSTORE` in `src/update/trust.rs`):**
+  when `TRUSTED_KEYS` is empty, Pickaxe verifies the Cosign bundle
+  (`SHA256SUMS.txt.sigstore.json`) published by `.github/workflows/release.yml`
+  offline against Sigstore's embedded production trusted root (Fulcio
+  certificate chain, CT SCT and Rekor transparency log inclusion proof). It
+  enforces the OIDC issuer (`https://token.actions.githubusercontent.com`),
+  workflow SAN (`CyberAshven/pickaxe-miner/.github/workflows/release.yml` at
+  `refs/heads/master` or `refs/tags/<tag>`), immutable repository ID
+  (`1378762437`), owner ID (`130158492`) and `github-hosted` runner claims.
+
+Keyless CI signing proves a release came from a `github-hosted` run of
+`release.yml` rather than an upload with a stolen token alone, and lets
+Auto-update run by default so users (and host launchers such as BCHN Dirty)
+receive verified updates automatically. An offline minisign key kept off
+GitHub goes further and prevents even a compromised GitHub account or
+workflow change from signing a release.
 
 | Release | What Pickaxe does |
 |---|---|
-| Signed with a compiled-in key, and the archive matches the signed checksum | Installs it by itself when Auto-update is on |
-| No key compiled in, no signature, an unknown key, or a signature that does not verify | Shows it, never installs it by itself. U, the Update button or `pickaxe update` say **Unsigned release** and why, then ask before installing |
+| Verified by a compiled-in offline minisign key, or (when `TRUSTED_KEYS` is empty) by Sigstore/Cosign for `release.yml`, and the archive matches the checksum | Installs it by itself when Auto-update is on |
+| Missing signature/bundle, untrusted workflow/identity, unknown key or invalid signature | Shows it, never installs it by itself. U, the Update button or `pickaxe update` say **Unsigned release** and why, then ask before installing |
 
 In every case:
 
@@ -32,14 +51,16 @@ In every case:
   (`release-assets.githubusercontent.com`, `objects.githubusercontent.com`).
 - The archive may be no larger than the size GitHub lists for it, and never
   more than 512 MiB. The release description may be at most 1 MiB, the
-  checksum file 64 KiB and the signature 4 KiB.
+  checksum file 64 KiB, the minisign signature 4 KiB and the Sigstore bundle
+  64 KiB.
 - Nothing is unpacked before the SHA-256 matches. Nothing from the archive
   runs before the next start, and only after it is in place.
 - Only minisign's default signatures (pre-hashed, `ED`) are accepted. Legacy
-  signatures (`minisign -l`) are refused.
+  signatures (`minisign -l`) are refused. Only detached blob `MessageSignature`
+  bundles are accepted for `SHA256SUMS.txt.sigstore.json`.
 
-This build ships with `TRUSTED_KEYS` empty, so no release installs by
-itself until the owner adds the key.
+This build ships with `PICKAXE_SIGSTORE` enabled and `TRUSTED_KEYS` empty, so
+releases signed by `.github/workflows/release.yml` auto-update by default.
 
 ## What you see
 
@@ -75,8 +96,8 @@ Pickaxe checks once at start and then every 6 hours, with one request to
 `releases/latest` that carries the last answer's ETag. An unchanged answer
 is a 304 and costs nothing against GitHub's rate limit. A start within 15
 minutes of the last check reuses that check. A newer release also needs its
-checksum file and signature, which are downloaded once and kept. Nothing
-else polls.
+checksum file and signature or Sigstore bundle, which are downloaded once and
+kept. Nothing else polls.
 
 `--no-update-check` turns checks, installs and the swap off for one run.
 `pickaxe update set --check off` turns checks off for good.
@@ -105,8 +126,8 @@ place:
 The swap waits, and says why, when another Pickaxe is running or a claim is
 pending: an ELECTRIC pot journal (`*.pending.json`) holding a claim, or a
 coordinator's `*.rig-winners.json` holding unclaimed winners. It also waits
-when the program is not a release package's `pickaxe(.exe)`, such as a
-development build.
+when the program is not a release package's `pickaxe(.exe)` or
+`pickaxe-gui(.exe)`, such as a development build.
 
 ## Commands
 
@@ -120,10 +141,25 @@ pickaxe update set --auto-update on|off
 pickaxe update set --check on|off
 ```
 
-Auto-update is on by default when the build has a signing key. Otherwise it
-is notify: Pickaxe tells you, and you install.
+Auto-update is on by default when the build has a trust policy (keyless
+Sigstore workflow or offline minisign key). Otherwise it is notify: Pickaxe
+tells you, and you install.
 
-## For the owner: signing releases
+## Verifying releases from downstream projects
+
+Downstream projects and users can verify any Pickaxe release directly with
+Cosign and GitHub CLI before trusting its checksums:
+
+```sh
+cosign verify-blob SHA256SUMS.txt \
+  --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  --certificate-identity-regexp "^https://github\.com/CyberAshven/pickaxe-miner/\.github/workflows/release\.yml@(refs/heads/master|refs/tags/pickaxe-miner-v.*)$"
+sha256sum -c SHA256SUMS.txt --ignore-missing
+gh attestation verify <archive> --repo CyberAshven/pickaxe-miner
+```
+
+## For the owner: offline minisign signing
 
 All of this happens on an offline computer that holds the secret key. The
 secret key never goes on this repository, a build machine or CI.

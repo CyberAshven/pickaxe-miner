@@ -156,6 +156,7 @@ fn a_release_that_is_not_newer_is_up_to_date_and_says_nothing() {
         digest: None,
         sums_url: "http://127.0.0.1:9/SHA256SUMS.txt".into(),
         signature_url: None,
+        bundle_url: None,
     };
     // Nothing is fetched: the version alone says it.
     let source = Source {
@@ -226,16 +227,36 @@ fn the_trust_rule_installs_only_signed_releases_by_themselves() {
         decide(&signed, Ask::Person { confirmed: false }),
         Decision::Install
     );
-    // Auto-update follows the key unless set; checks off turns it off.
+    let sigstore_signed = Trust::SignedSigstore {
+        identity:
+            "https://github.com/CyberAshven/pickaxe-miner/.github/workflows/release.yml@refs/heads/master"
+                .into(),
+    };
+    assert_eq!(
+        decide(&sigstore_signed, Ask::Auto { enabled: true }),
+        Decision::Install
+    );
+    assert_eq!(
+        decide(&sigstore_signed, Ask::Auto { enabled: false }),
+        Decision::Skip
+    );
+    assert_eq!(
+        decide(&sigstore_signed, Ask::Person { confirmed: false }),
+        Decision::Install
+    );
+    // Auto-update follows the trust policy unless set; checks off turns it off.
     let mut settings = Settings::default();
     assert_eq!(settings.auto_update(), trust::has_key());
+    assert!(trust::has_key());
+    assert_eq!(settings.mode(), Mode::On);
+    assert_eq!(Mode::On.next(true), Mode::Notify);
+    settings.set_mode(Mode::Notify);
     assert_eq!(settings.mode(), Mode::Notify);
     settings.set_mode(Mode::On);
     assert!(settings.auto_update());
     settings.set_mode(Mode::Off);
     assert!(!settings.check && !settings.auto_update());
     assert_eq!(settings.mode(), Mode::Off);
-    assert_eq!(Mode::On.next(true), Mode::Notify);
     assert_eq!(Mode::On.next(false), Mode::Off);
     assert_eq!(Mode::parse(" Notify ").unwrap(), Mode::Notify);
     assert!(Mode::parse("sometimes").is_err());
@@ -274,7 +295,7 @@ fn an_unsigned_release_never_installs_by_itself_and_installs_once_confirmed() {
         panic!("no restart while one is offered");
     };
     assert!(said.contains("Unsigned release v9.9.9"), "{said}");
-    assert!(said.contains(Unsigned::NoKey.why()), "{said}");
+    assert!(said.contains(Unsigned::NoSignature.why()), "{said}");
     assert!(said.contains("U again"), "{said}");
     assert!(matches!(updater.state(), State::Confirm(_)));
     // X keeps this version: back to the offer, its notice hidden.
@@ -406,6 +427,7 @@ fn the_notice_is_one_line_for_each_state() {
             digest: None,
             sums_url: String::new(),
             signature_url: None,
+            bundle_url: None,
         },
         trust: Trust::Signed { key: "RW".into() },
         expected: [0; 32],
@@ -507,4 +529,71 @@ fn a_pending_claim_or_rig_winner_holds_the_swap() {
     std::fs::write(dir.join("electric-mainnet-ab.pending.json"), b"{").unwrap();
     assert!(pending_claim(std::slice::from_ref(&dir)).is_some());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn signature_files_caches_bundle_refetches_missing_bundle_and_enforces_limit() {
+    let home = test_dir("sigstore-cache");
+    let archive = package();
+    let asset = release::asset_name(TAG).unwrap();
+    let sums = format!("{}  {asset}\n", hex::encode(sha256(&archive)));
+    let bundle_text = r#"{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}"#;
+    let size = archive.len() as u64;
+    let server = Server::start(move |head| {
+        let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+        let base = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Host: "))
+            .map(|host| format!("http://{}", host.trim()))
+            .unwrap_or_default();
+        match path.as_str() {
+            "/latest" => {
+                let mut json = release::tests::latest_json(&base, TAG, size, false);
+                json["assets"].as_array_mut().unwrap().push(serde_json::json!({
+                    "name": "SHA256SUMS.txt.sigstore.json",
+                    "size": bundle_text.len(),
+                    "browser_download_url": format!("{base}/download/SHA256SUMS.txt.sigstore.json"),
+                }));
+                ok(json.to_string().as_bytes(), "")
+            }
+            "/download/SHA256SUMS.txt" => ok(sums.as_bytes(), ""),
+            "/download/SHA256SUMS.txt.sigstore.json" => ok(bundle_text.as_bytes(), ""),
+            "/download/huge.sigstore.json" => ok(&vec![b'x'; 65 << 10], ""),
+            _ => not_found(),
+        }
+    });
+    let source = server.source();
+    let release = release::check(&source, &home, 100).unwrap();
+    let first = release::signature_files(&source, &home, &release).unwrap();
+    assert_eq!(first.bundle.as_deref(), Some(bundle_text));
+    assert_eq!(
+        server.asked_for("/download/SHA256SUMS.txt.sigstore.json"),
+        1
+    );
+
+    // Second call uses check.json cache without hitting the server again.
+    let second = release::signature_files(&source, &home, &release).unwrap();
+    assert_eq!(second, first);
+    assert_eq!(
+        server.asked_for("/download/SHA256SUMS.txt.sigstore.json"),
+        1
+    );
+
+    // Older check.json without bundle is re-fetched rather than treated as missing.
+    let mut stale = release::Cache::load(&home);
+    stale.bundle = None;
+    stale.save(&home).unwrap();
+    let refetched = release::signature_files(&source, &home, &release).unwrap();
+    assert_eq!(refetched.bundle.as_deref(), Some(bundle_text));
+    assert_eq!(
+        server.asked_for("/download/SHA256SUMS.txt.sigstore.json"),
+        2
+    );
+
+    // Bundles above BUNDLE_LIMIT (64 KiB) are refused.
+    let mut oversized = release;
+    oversized.bundle_url = Some(format!("{}/download/huge.sigstore.json", server.base));
+    assert!(release::signature_files(&source, &home, &oversized).is_err());
+
+    std::fs::remove_dir_all(home).unwrap();
 }

@@ -2474,10 +2474,10 @@ mod tests {
     }
 
     #[test]
-    fn release_workflow_prepares_pickaxe_miner_v0_0_6() {
+    fn release_workflow_prepares_pickaxe_miner_v0_0_7() {
         let workflow = include_str!("../.github/workflows/release.yml");
         let version = cargo_package_version(include_str!("../Cargo.toml"));
-        assert_eq!(version, "0.0.6");
+        assert_eq!(version, "0.0.7");
 
         let pattern = release_tag_pattern(workflow);
         assert!(
@@ -2490,13 +2490,13 @@ mod tests {
         assert!(!workflow.lines().any(|line| line.trim() == "- \"v*.*.*\""));
         assert!(workflow.contains("if [[ \"pickaxe-miner-v${version}\" != \"${TAG}\" ]]; then"));
         let tag = format!("pickaxe-miner-v{version}");
-        assert_eq!(tag, "pickaxe-miner-v0.0.6");
+        assert_eq!(tag, "pickaxe-miner-v0.0.7");
         assert_ne!(tag, format!("v{version}"));
 
         assert!(workflow.contains("release_title=\"Pickaxe Miner v${version}\""));
         assert!(workflow.contains("--title \"${release_title}\""));
         let title = format!("Pickaxe Miner v{version}");
-        assert_eq!(title, "Pickaxe Miner v0.0.6");
+        assert_eq!(title, "Pickaxe Miner v0.0.7");
 
         // Linux and Windows packages are named by the matrix's
         // arch, x86_64 and arm64.
@@ -2529,6 +2529,43 @@ mod tests {
         assert!(workflow.contains("\"${TAG}-windows-arm64.zip\""));
         assert!(workflow.contains("GH_REPO: ${{ github.repository }}"));
         assert!(workflow.contains("--repo \"${GH_REPO}\""));
+    }
+
+    // What: the window draws on eframe's own wgpu 30, which the root's wgpu 31
+    // no longer unifies with, so `gui` must turn that copy's native backends
+    // on; without them the release window panics with "No wgpu backend
+    // feature that is implemented for the target platform was enabled".
+    // Why: a dependency bump of the root wgpu silently split the two copies
+    // once already, and only a start of the window shows it.
+    // Look here if: `pickaxe gui` panics about backends on a release build.
+    #[test]
+    fn the_window_keeps_its_own_wgpu_backends() {
+        let cargo_toml = include_str!("../Cargo.toml");
+        let gui = cargo_toml
+            .lines()
+            .find_map(|line| line.strip_prefix("gui = "))
+            .expect("Cargo.toml gui feature");
+        assert!(gui.contains("\"dep:wgpu_30\""), "{gui}");
+
+        let window_wgpu = cargo_toml
+            .lines()
+            .find_map(|line| line.strip_prefix("wgpu_30 = "))
+            .expect("Cargo.toml wgpu_30 dependency");
+        assert!(window_wgpu.contains("package = \"wgpu\""), "{window_wgpu}");
+        assert!(window_wgpu.contains("version = \"30."), "{window_wgpu}");
+        assert!(
+            window_wgpu.contains("default-features = false"),
+            "{window_wgpu}"
+        );
+        // The same native backends the engine's wgpu has.
+        let engine_wgpu = cargo_toml
+            .lines()
+            .find_map(|line| line.strip_prefix("wgpu = "))
+            .expect("Cargo.toml wgpu dependency");
+        for backend in ["\"dx12\"", "\"metal\"", "\"vulkan\"", "\"wgsl\""] {
+            assert!(window_wgpu.contains(backend), "{window_wgpu}");
+            assert!(engine_wgpu.contains(backend), "{engine_wgpu}");
+        }
     }
 
     // What: a coordinator's one-line address carries its key; a bare
@@ -2859,6 +2896,58 @@ mod tests {
         let cfg = runtime_config_from_cli_with_base(&args, saved).unwrap();
         assert_eq!(cfg.intensity, 60);
         assert_eq!(cfg.payout_address, crate::config::DONATION_ADDRESS);
+    }
+
+    /// A node's MINE button (BCHN Dirty's `src/qt/pickaxelauncher.cpp`)
+    /// starts `pickaxe-gui` with this command line, so every mode mines on
+    /// that node: its RPC, its block notices, tokens from the node rather
+    /// than Fulcrum, and the payout it offers for a first profile. A saved
+    /// profile keeps its own payout; the node and source still win.
+    #[test]
+    fn a_nodes_mine_button_hands_the_window_its_node() {
+        for (network, rpc, zmq) in [
+            (
+                config::MiningNetwork::Mainnet,
+                "http://127.0.0.1:8332",
+                "tcp://127.0.0.1:28332",
+            ),
+            (
+                config::MiningNetwork::Chipnet,
+                "http://127.0.0.1:48332",
+                "tcp://127.0.0.1:48336",
+            ),
+        ] {
+            let payout = tx::p2pkh_hash_to_cashaddr_for_network(&[0x42; 20], network).unwrap();
+            let mut line = vec!["pickaxe", "gui", "--start", "--network", network.as_str()];
+            line.extend([
+                "--node-rpc",
+                rpc,
+                "--node-zmq",
+                zmq,
+                "--source",
+                "node",
+                "--address",
+                &payout,
+            ]);
+            let args = cli::Cli::try_parse_from(&line).unwrap();
+            assert!(matches!(
+                args.command,
+                Some(cli::Commands::Gui { start: true })
+            ));
+            let cfg = runtime_config_from_cli(&args).unwrap();
+            assert_eq!(cfg.network, network);
+            assert_eq!(cfg.node_url.as_deref(), Some(rpc));
+            assert_eq!(cfg.node_zmq, config::NodeZmq::At(zmq.into()));
+            assert_eq!(cfg.source, config::JobSource::Node);
+            assert_eq!(cfg.payout_address, payout);
+            let overrides = setup_overrides(&args, &[]);
+            assert_eq!(overrides.network, Some(network));
+            assert_eq!(overrides.node_rpc.as_deref(), Some(rpc));
+            assert_eq!(overrides.source.as_deref(), Some("node"));
+            // The payout is only the first profile's: a saved one keeps its
+            // own.
+            assert!(overrides.token.is_none() && overrides.gpus.is_none());
+        }
     }
 
     #[test]

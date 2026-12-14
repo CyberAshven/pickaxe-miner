@@ -8,7 +8,7 @@
 //! be renamed, not overwritten), the new ones copied in, and the version
 //! that ran is kept to roll back to. The files set aside are removed at a
 //! later start, once nothing runs from them.
-use super::release::{Release, Source, Version, BINARY};
+use super::release::{Release, Source, Version, BINARIES, BINARY, GUI_BINARY};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -115,6 +115,17 @@ pub fn download(
     Ok(body)
 }
 
+fn has_release_binary(dir: &Path) -> bool {
+    BINARIES.iter().any(|bin| dir.join(bin).is_file())
+}
+
+fn release_binary_name(program: &Path) -> Option<&'static str> {
+    let name = program.file_name()?;
+    BINARIES
+        .into_iter()
+        .find(|bin| name == std::ffi::OsStr::new(bin))
+}
+
 /// Installs a downloaded archive whose SHA-256 must be `expected`: unpacks
 /// it into `versions/<tag>/` and records it as pending for the next start.
 pub fn install_archive(
@@ -149,14 +160,16 @@ pub fn install_archive(
     }
     let Some(root) = package_root(&staging, 2) else {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(format!("{asset} has no {BINARY}; nothing was installed"));
+        return Err(format!(
+            "{asset} has no {BINARY} or {GUI_BINARY}; nothing was installed"
+        ));
     };
     let destination = versions.join(&folder);
     let mut record = Installed::load(home)?;
     let kept = [&record.current, &record.previous]
         .into_iter()
         .flatten()
-        .find(|entry| entry.folder.starts_with(&destination) && entry.folder.join(BINARY).is_file())
+        .find(|entry| entry.folder.starts_with(&destination) && has_release_binary(&entry.folder))
         .map(|entry| entry.folder.clone());
     let folder = match kept {
         // Already here (what runs, or the one to go back to): those files
@@ -182,17 +195,20 @@ pub fn install_archive(
         signed,
         installed_at: super::now(),
     };
-    if !entry.folder.join(BINARY).is_file() {
-        return Err(format!("{} has no {BINARY}", entry.folder.display()));
+    if !has_release_binary(&entry.folder) {
+        return Err(format!(
+            "{} has no {BINARY} or {GUI_BINARY}",
+            entry.folder.display()
+        ));
     }
     record.pending = Some(entry.clone());
     record.save(home)?;
     Ok(entry)
 }
 
-/// The folder in `dir`, or at most `depth` below it, that holds the binary.
+/// The folder in `dir`, or at most `depth` below it, that holds a release binary.
 fn package_root(dir: &Path, depth: usize) -> Option<PathBuf> {
-    if dir.join(BINARY).is_file() {
+    if has_release_binary(dir) {
         return Some(dir.to_path_buf());
     }
     if depth == 0 {
@@ -306,24 +322,25 @@ pub fn apply(
     let dir = program
         .parent()
         .ok_or_else(|| format!("{} has no folder", program.display()))?;
-    if program.file_name() != Some(std::ffi::OsStr::new(BINARY)) {
+    let Some(binary) = release_binary_name(program) else {
         return waiting(format!(
-            "{} is not a release package's {BINARY}, so it is not replaced; {} has the new files",
+            "{} is not a release package's {BINARY} or {GUI_BINARY}, so it is not replaced; \
+             {} has the new files",
             program.display(),
             pending.folder.display()
         ));
-    }
+    };
     if program.starts_with(home) {
         return waiting(format!(
             "{} runs from Pickaxe's own versions folder; start the installed Pickaxe instead",
             program.display()
         ));
     }
-    if !pending.folder.join(BINARY).is_file() {
+    if !pending.folder.join(binary).is_file() {
         record.pending = None;
         record.save(home)?;
         return Err(format!(
-            "{} is gone; the update was dropped",
+            "{} is gone or has no {binary}; the update was dropped",
             pending.folder.display()
         ));
     }
@@ -334,7 +351,7 @@ pub fn apply(
     let kept = match [&record.current, &record.previous]
         .into_iter()
         .flatten()
-        .find(|entry| entry.tag == running && entry.folder.join(BINARY).is_file())
+        .find(|entry| entry.tag == running && entry.folder.join(binary).is_file())
     {
         Some(entry) => entry.clone(),
         None => {
@@ -503,7 +520,7 @@ pub fn rollback(home: &Path, running: &str) -> Result<Entry, String> {
         .previous
         .clone()
         .ok_or("there is no earlier Pickaxe version to go back to")?;
-    if !previous.folder.join(BINARY).is_file() {
+    if !has_release_binary(&previous.folder) {
         return Err(format!("{} is gone", previous.folder.display()));
     }
     if previous.tag == running {
@@ -770,6 +787,91 @@ pub(crate) mod tests {
                 .file_name()
                 .to_string_lossy()
                 .starts_with(ASIDE_PREFIX)));
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn pickaxe_gui_swaps_itself_and_rolls_back() {
+        let home = super::super::test_dir("gui-swap-home");
+        let folder = super::super::test_dir("gui-swap-program");
+        std::fs::write(folder.join(BINARY), b"cli four").unwrap();
+        std::fs::write(folder.join(GUI_BINARY), b"gui four").unwrap();
+        std::fs::write(folder.join("README.md"), b"old readme").unwrap();
+        let gui_program = folder.join(GUI_BINARY);
+
+        // 1. Archive containing both BINARY and GUI_BINARY swaps cleanly.
+        let both = archive(&[
+            (BINARY, b"cli five"),
+            (GUI_BINARY, b"gui five"),
+            ("README.md", b"new readme"),
+        ]);
+        install_archive(
+            &home,
+            "pickaxe-miner-v0.0.5",
+            "a.zip",
+            &both,
+            sha256(&both),
+            true,
+        )
+        .unwrap();
+
+        // Development binaries still wait without replacing anything.
+        let dev_bin = folder.join("pickaxe_miner");
+        std::fs::write(&dev_bin, b"dev").unwrap();
+        assert!(matches!(
+            apply(&home, &dev_bin, "pickaxe-miner-v0.0.4", || None).unwrap(),
+            Applied::Waiting { .. }
+        ));
+
+        let applied = apply(&home, &gui_program, "pickaxe-miner-v0.0.4", || None).unwrap();
+        assert_eq!(
+            applied,
+            Applied::Swapped {
+                tag: "pickaxe-miner-v0.0.5".into(),
+                program: gui_program.clone()
+            }
+        );
+        assert_eq!(std::fs::read(folder.join(GUI_BINARY)).unwrap(), b"gui five");
+        assert_eq!(std::fs::read(folder.join(BINARY)).unwrap(), b"cli five");
+        assert_eq!(
+            std::fs::read(folder.join("README.md")).unwrap(),
+            b"new readme"
+        );
+        assert!(std::fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(ASIDE_PREFIX)));
+
+        // Rollback restores both binaries cleanly.
+        let back = rollback(&home, "pickaxe-miner-v0.0.5").unwrap();
+        assert_eq!(back.tag, "pickaxe-miner-v0.0.4");
+        let applied = apply(&home, &gui_program, "pickaxe-miner-v0.0.5", || None).unwrap();
+        assert!(
+            matches!(applied, Applied::Swapped { ref tag, .. } if tag == "pickaxe-miner-v0.0.4")
+        );
+        assert_eq!(std::fs::read(folder.join(GUI_BINARY)).unwrap(), b"gui four");
+        assert_eq!(std::fs::read(folder.join(BINARY)).unwrap(), b"cli four");
+
+        // 2. An archive lacking GUI_BINARY fails apply and leaves pickaxe-gui untouched.
+        let cli_only = archive(&[(BINARY, b"cli six")]);
+        install_archive(
+            &home,
+            "pickaxe-miner-v0.0.6",
+            "b.zip",
+            &cli_only,
+            sha256(&cli_only),
+            true,
+        )
+        .unwrap();
+        let error = apply(&home, &gui_program, "pickaxe-miner-v0.0.4", || None).unwrap_err();
+        assert!(error.contains(GUI_BINARY), "{error}");
+        assert_eq!(std::fs::read(folder.join(GUI_BINARY)).unwrap(), b"gui four");
+        assert_eq!(Installed::load(&home).unwrap().pending, None);
+
         std::fs::remove_dir_all(home).unwrap();
         std::fs::remove_dir_all(folder).unwrap();
     }
