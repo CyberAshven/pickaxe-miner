@@ -11,7 +11,7 @@
 //! Look here if: a Knuth over gRPC or Cap'n Proto shows the wrong network or
 //! height, or loses the PHOTON baton.
 
-use super::interface::not_offered;
+use super::interface::{not_offered, KNUTH_MAX_WALK};
 use super::wire::{self, display_hex, hash_from_display, Header};
 use crate::config::MiningNetwork;
 use serde_json::{json, Value};
@@ -43,7 +43,7 @@ pub(super) trait Reads {
 }
 
 /// Heights a walk back from the tip may cover, each one a block read.
-const MAX_WALK: u64 = 16;
+const MAX_WALK: u64 = KNUTH_MAX_WALK;
 
 fn param(params: &Value, at: usize) -> Option<&Value> {
     params.as_array().and_then(|params| params.get(at))

@@ -47,7 +47,10 @@ k-nuth/kth#867).
 ## Interfaces
 
 The node URL's scheme picks the interface. Nothing else is set: the setup's
-search finds each of these by itself.
+search checks the usual fixed ports and finds each of these by itself; a node
+on a custom port (such as a bchd with a custom `grpclisten`) needs its URL
+entered manually (`bchd.conf` supplies the fallback port only after discovery
+reaches a usual port).
 
 | URL | Interface | Node |
 |---|---|---|
@@ -131,7 +134,7 @@ Pickaxe, CashTokens included. "—" is a call the interface does not answer.
 | `getblock` | `GetRawBlock`, decoded by Pickaxe | `GetBlock`, decoded by Pickaxe | `getBlock`, decoded by Pickaxe |
 | `getrawtransaction` | `GetRawTransaction` | a mempool transaction by its txid; a confirmed one from the block the caller names (Knuth keeps no transaction index, k-nuth/kth#904) | a mempool transaction by its txid; a confirmed one from the block the caller names (Knuth keeps no transaction index, k-nuth/kth#904) |
 | `gettxout` | `GetUnspentOutput` | — | — |
-| `getrawmempool` | `GetMempool` with its transactions, linked by Pickaxe | — | — |
+| `getrawmempool` | `GetMempool` with its transactions, linked by Pickaxe (bchd v0.22.2 omits arrival times) | — | — |
 | `getmempoolinfo` | — | — | — |
 | `sendrawtransaction` | `SubmitTransaction` | — | — |
 | `getnetworkinfo` | — | — | — |

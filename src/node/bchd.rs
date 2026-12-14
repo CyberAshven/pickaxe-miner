@@ -109,30 +109,61 @@ impl Conf {
     /// evidence that bchd listens there: anything else on it would receive
     /// bchd's login.
     fn serves(&self, port: u16) -> bool {
-        let rpc = if self.rpc_ports.is_empty() {
+        self.serves_rpc(port) || self.serves_grpc(port)
+    }
+
+    /// Whether `port` is one of its JSON-RPC listeners: the ones it names, or
+    /// bchd's defaults when it names none.
+    fn serves_rpc(&self, port: u16) -> bool {
+        if self.rpc_ports.is_empty() {
             RPC_PORTS.contains(&port)
         } else {
             self.rpc_ports.contains(&port)
-        };
-        let grpc = if self.grpc_ports.is_empty() {
+        }
+    }
+
+    /// Whether `port` is one of its gRPC listeners: the ones it names, or
+    /// bchd's defaults when it names none.
+    fn serves_grpc(&self, port: u16) -> bool {
+        if self.grpc_ports.is_empty() {
             GRPC_PORTS.contains(&port)
         } else {
             self.grpc_ports.contains(&port)
-        };
-        rpc || grpc
+        }
+    }
+
+    /// The ports it names for one transport, each counted once: a `rpclisten`
+    /// per address (`127.0.0.1:8334`, `[::1]:8334`) names one port.
+    fn distinct_ports(ports: &[u16]) -> Vec<u16> {
+        let mut distinct: Vec<u16> = Vec::new();
+        for port in ports {
+            if !distinct.contains(port) {
+                distinct.push(*port);
+            }
+        }
+        distinct
     }
 }
 
-/// The local bchd whose files fit a node at `host:port`, with its folder.
-fn local(host: &str, port: u16, dirs: &[PathBuf]) -> Option<(PathBuf, Conf)> {
+/// The local bchd whose files fit a node at `host` matching `matches`, with its folder.
+fn local_matching(
+    host: &str,
+    dirs: &[PathBuf],
+    matches: impl Fn(&Conf) -> bool,
+) -> Option<(PathBuf, Conf)> {
     if !loopback(host) {
         return None;
     }
     dirs.iter().find_map(|dir| {
         let conf = Conf::read(dir).unwrap_or_default();
         let has_cert = dir.join("rpc.cert").is_file() || conf.rpccert.is_some();
-        (has_cert && conf.serves(port)).then(|| (dir.clone(), conf))
+        (has_cert && matches(&conf)).then(|| (dir.clone(), conf))
     })
+}
+
+/// The local bchd whose files fit a node at `host:port`, with its folder.
+fn local(host: &str, port: u16, dirs: &[PathBuf]) -> Option<(PathBuf, Conf)> {
+    local_matching(host, dirs, |conf| conf.serves(port))
 }
 
 /// The JSON-RPC login bchd.conf gives a bchd at `host:port` on this computer.
@@ -153,15 +184,19 @@ pub(crate) fn grpc_token(host: &str, port: u16) -> Option<String> {
 
 /// The JSON-RPC port of the bchd at `host:grpc_port` on this computer: the
 /// one bchd.conf names for it, or bchd's default beside its default gRPC
-/// port. Neither transport's defaults stand in for a listener the
-/// configuration replaces, and a configuration that names several ports for
-/// one transport names no single node, so it gives none.
+/// port. `grpc_port` must be one of its gRPC listeners, and neither
+/// transport's defaults stand in for a listener the configuration replaces.
+/// A configuration that names several distinct ports for a transport names no
+/// single node, so it gives none; the same port named for several addresses
+/// is one listener.
 pub(crate) fn rpc_port(host: &str, grpc_port: u16) -> Option<u16> {
     rpc_port_in(host, grpc_port, &home_dirs())
 }
 
 fn rpc_port_in(host: &str, grpc_port: u16, dirs: &[PathBuf]) -> Option<u16> {
-    let (dir, conf) = local(host, grpc_port, dirs)?;
+    // The question is about a gRPC listener; a JSON-RPC port that happens to
+    // be 8335 is another transport's listener and has no port below it.
+    let (dir, conf) = local_matching(host, dirs, |conf| conf.serves_grpc(grpc_port))?;
     // bchd's defaults are known only when there is no bchd.conf at all (bchd
     // then runs on its defaults) or it was read and names no listener. A
     // bchd.conf that is there but cannot be read says nothing about the ports,
@@ -176,15 +211,15 @@ fn rpc_port_in(host: &str, grpc_port: u16, dirs: &[PathBuf]) -> Option<u16> {
             .position(|port| *port == grpc_port)
             .map(|index| RPC_PORTS[index])
     };
-    match (conf.rpc_ports.as_slice(), conf.grpc_ports.as_slice()) {
-        // One listener per transport: the same bchd's two ports.
-        ([rpc], [_]) => Some(*rpc),
-        // bchd's defaults beside this gRPC listener.
-        ([], [_]) => default_rpc(),
-        // Its own RPC listener beside bchd's default gRPC port.
-        ([rpc], []) => GRPC_PORTS.contains(&grpc_port).then_some(*rpc),
-        // No listener named: bchd's default ports.
-        ([], []) => default_rpc(),
+    match (
+        Conf::distinct_ports(&conf.rpc_ports).as_slice(),
+        Conf::distinct_ports(&conf.grpc_ports).as_slice(),
+    ) {
+        // The one JSON-RPC listener it names beside at most one gRPC port.
+        ([rpc], [] | [_]) => Some(*rpc),
+        // No JSON-RPC listener named: bchd's default ports.
+        ([], [] | [_]) => default_rpc(),
+        // Several distinct ports for either transport: no single node.
         _ => None,
     }
 }
@@ -365,6 +400,58 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(custom);
+
+        // The port asked about must be a gRPC listener: a JSON-RPC port that
+        // happens to be 8335 is another transport's, with no port below it.
+        let crossed = home_with(
+            Some("rpclisten=127.0.0.1:8335\ngrpclisten=0.0.0.0:9335\n"),
+            Some(PEM),
+        );
+        assert_eq!(
+            rpc_port_in("127.0.0.1", 8335, std::slice::from_ref(&crossed)),
+            None
+        );
+        assert_eq!(
+            rpc_port_in("127.0.0.1", 9335, std::slice::from_ref(&crossed)),
+            Some(8335)
+        );
+        let _ = std::fs::remove_dir_all(crossed);
+
+        // One port named per address is one listener, not two.
+        let addresses = home_with(
+            Some(
+                "rpclisten=127.0.0.1:8334\nrpclisten=[::1]:8334\n\
+                 grpclisten=127.0.0.1:8335\ngrpclisten=[::1]:8335\n",
+            ),
+            Some(PEM),
+        );
+        assert_eq!(
+            rpc_port_in("127.0.0.1", 8335, std::slice::from_ref(&addresses)),
+            Some(8334)
+        );
+        // Two different JSON-RPC ports name no single node.
+        let several = home_with(
+            Some("rpclisten=127.0.0.1:8334\nrpclisten=127.0.0.1:9334\n"),
+            Some(PEM),
+        );
+        assert_eq!(
+            rpc_port_in("127.0.0.1", 8335, std::slice::from_ref(&several)),
+            None
+        );
+        // Two different gRPC ports name no single node either.
+        let several_grpc = home_with(
+            Some(
+                "rpclisten=127.0.0.1:8334\ngrpclisten=127.0.0.1:8335\ngrpclisten=127.0.0.1:9335\n",
+            ),
+            Some(PEM),
+        );
+        assert_eq!(
+            rpc_port_in("127.0.0.1", 8335, std::slice::from_ref(&several_grpc)),
+            None
+        );
+        let _ = std::fs::remove_dir_all(several_grpc);
+        let _ = std::fs::remove_dir_all(several);
+        let _ = std::fs::remove_dir_all(addresses);
 
         // Another computer has no bchd.conf here to read.
         assert_eq!(rpc_port_in("192.168.1.20", 8335, &[]), None);

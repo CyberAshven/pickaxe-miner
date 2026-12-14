@@ -2353,6 +2353,9 @@ fn grpc_call(
     read: Duration,
     credentials: Credentials,
 ) -> Result<Value, String> {
+    if !target.scheme.tls() {
+        plain_only_here(target, "Knuth gRPC")?;
+    }
     #[cfg(feature = "node-grpc")]
     let result = grpc::call(target, method, params.clone(), connect, read, credentials);
     #[cfg(not(feature = "node-grpc"))]
@@ -2373,7 +2376,6 @@ fn grpc_call(
 
 /// Knuth's gRPC and Cap'n Proto are plain text and listen only on its own
 /// computer; Pickaxe sends a login over them to this computer only.
-#[cfg(any(feature = "node-grpc", feature = "node-capnp"))]
 fn plain_only_here(target: &NodeRpcTarget, interface: &str) -> Result<(), String> {
     if bchd::loopback(&target.host) {
         return Ok(());
@@ -4393,5 +4395,16 @@ mod gbt_tests {
             );
             report(method, &format!("answers, refusing invalid data ({error})"));
         }
+    }
+
+    #[test]
+    fn remote_plaintext_grpc_rejects_unmapped_methods_before_rpc_fallback() {
+        let error = rpc_call(
+            "grpc://user:pass@192.168.1.20:8335#rpc=8334",
+            "getblocktemplate",
+            json!([]),
+        )
+        .unwrap_err();
+        assert!(error.contains("plain text"), "{error}");
     }
 }

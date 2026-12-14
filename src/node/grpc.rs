@@ -46,6 +46,10 @@ pub(super) fn call(
     read: Duration,
     credentials: super::Credentials,
 ) -> Result<Value, String> {
+    let tls = target.scheme.tls();
+    if !tls {
+        super::plain_only_here(target, "Knuth gRPC")?;
+    }
     // Neither service answers it: no connection is needed to say so.
     let offered = interface::METHODS
         .iter()
@@ -53,10 +57,6 @@ pub(super) fn call(
         .is_some_and(|known| known.bchd_grpc.is_some() || known.knuth_grpc.is_some());
     if !offered {
         return Err(not_offered(method, "gRPC"));
-    }
-    let tls = target.scheme.tls();
-    if !tls {
-        super::plain_only_here(target, "Knuth gRPC")?;
     }
     let login = Login {
         basic: super::node_rpc_basic_auth(target, credentials)?,
@@ -90,14 +90,14 @@ enum Service {
     Knuth,
 }
 
-struct Grpc {
-    client: tonic::client::Grpc<Channel>,
+struct Grpc<T = Channel> {
+    client: tonic::client::Grpc<T>,
     service: Service,
     login: Login,
     network_seen: Option<&'static str>,
 }
 
-impl Session for Grpc {
+impl Session for Grpc<Channel> {
     type Login = Login;
 
     async fn open(spec: &Spec, login: &Login) -> Result<Self, String> {
@@ -220,7 +220,31 @@ fn sources(error: &dyn std::error::Error) -> String {
     text
 }
 
-impl Grpc {
+/// Whether bchd rejected `GetBlockchainInfo` because its network switch lacks
+/// Chipnet (bchd v0.22.2 `bchrpc/server.go:388-405`).
+fn is_bchd_unknown_network(status: &Status) -> bool {
+    status.code() == Code::Internal
+        && status
+            .message()
+            .to_ascii_lowercase()
+            .contains("unknown network parameters")
+}
+
+/// Whether bchd rejected `GetRawTransaction` specifically because `--txindex`
+/// is disabled (`bchrpc/server.go:793-794`), as opposed to a transport failure.
+fn is_bchd_txindex_required(status: &Status) -> bool {
+    status.code() == Code::Unavailable
+        && status
+            .message()
+            .to_ascii_lowercase()
+            .contains("txindex required")
+}
+
+impl<T> Grpc<T>
+where
+    T: tonic::client::GrpcService<tonic::body::Body, ResponseBody = tonic::body::Body>,
+    T::Error: std::error::Error + Send + Sync + 'static,
+{
     fn label(&self) -> &'static str {
         match self.service {
             Service::Bchd => "bchd gRPC",
@@ -281,7 +305,107 @@ impl Grpc {
     }
 
     async fn bchd_info(&mut self) -> Result<BchdChain, Status> {
-        self.unary("/pb.bchrpc/GetBlockchainInfo", Empty {}).await
+        match self.unary("/pb.bchrpc/GetBlockchainInfo", Empty {}).await {
+            Ok(info) => Ok(info),
+            // bchd v0.22.2 omits ChipNetParams from GetBlockchainInfo's switch
+            // and returns Internal "unknown network parameters". Derive the
+            // tip and verify the Chipnet fork block via GetBlockInfo instead.
+            Err(status) if is_bchd_unknown_network(&status) => self.bchd_info_from_blocks().await,
+            Err(status) => Err(status),
+        }
+    }
+
+    async fn bchd_info_from_blocks(&mut self) -> Result<BchdChain, Status> {
+        let genesis = self
+            .unary::<_, BlockInfoReply>(
+                "/pb.bchrpc/GetBlockInfo",
+                BlockQuery {
+                    which: Some(HashOrHeight::Height(0)),
+                },
+            )
+            .await?
+            .info
+            .ok_or_else(|| Status::internal("bchd sent no genesis block"))?;
+        if genesis.confirmations < 1 {
+            return Err(Status::internal("bchd sent bad genesis confirmations"));
+        }
+        let best_height = genesis.confirmations - 1;
+        let mut tip = if best_height == 0 {
+            genesis.clone()
+        } else {
+            self.unary::<_, BlockInfoReply>(
+                "/pb.bchrpc/GetBlockInfo",
+                BlockQuery {
+                    which: Some(HashOrHeight::Height(best_height)),
+                },
+            )
+            .await?
+            .info
+            .ok_or_else(|| Status::internal("bchd sent no tip block"))?
+        };
+        // If a new block arrived between the genesis and tip reads, follow
+        // confirmations once so we report the current tip.
+        if tip.confirmations > 1 {
+            let next_height = tip.height.saturating_add(tip.confirmations - 1);
+            if let Ok(reply) = self
+                .unary::<_, BlockInfoReply>(
+                    "/pb.bchrpc/GetBlockInfo",
+                    BlockQuery {
+                        which: Some(HashOrHeight::Height(next_height)),
+                    },
+                )
+                .await
+            {
+                if let Some(newer) = reply.info {
+                    tip = newer;
+                }
+            }
+        }
+        let (fork_height, fork_hash_hex) = crate::config::MiningNetwork::Chipnet.fork_block();
+        let fork_height = i32::try_from(fork_height).unwrap_or(i32::MAX);
+        let bitcoin_net = if self.network_seen == Some("chip") {
+            5
+        } else if tip.height >= fork_height {
+            let fork_hash = hash_from_display(fork_hash_hex).map_err(Status::internal)?;
+            match self
+                .unary::<_, BlockInfoReply>(
+                    "/pb.bchrpc/GetBlockInfo",
+                    BlockQuery {
+                        which: Some(HashOrHeight::Hash(fork_hash.to_vec())),
+                    },
+                )
+                .await
+            {
+                Ok(reply)
+                    if reply
+                        .info
+                        .as_ref()
+                        .is_some_and(|info| info.height == fork_height) =>
+                {
+                    self.network_seen = Some("chip");
+                    5
+                }
+                Ok(_) => -1,
+                Err(status) if status.code() == Code::NotFound => -1,
+                Err(status) => return Err(status),
+            }
+        } else {
+            let chipnet_genesis =
+                hash_from_display(crate::config::MiningNetwork::Chipnet.genesis_block())
+                    .map_err(Status::internal)?;
+            if genesis.hash.as_slice() == chipnet_genesis.as_slice() {
+                5
+            } else {
+                -1
+            }
+        };
+        Ok(BchdChain {
+            best_height: tip.height,
+            best_block_hash: tip.hash,
+            bitcoin_net,
+            difficulty: tip.difficulty,
+            median_time: tip.median_time,
+        })
     }
 
     /// bchd's BlockInfo by hash or height; `None` when bchd has no such
@@ -415,7 +539,7 @@ impl Grpc {
                     // a block the caller names is searched below, and the rest
                     // goes to the node's JSON-RPC when the URL names its port
                     // (that one checks its mempool first).
-                    Err(status) if status.code() == Code::Unavailable => {
+                    Err(status) if is_bchd_txindex_required(&status) => {
                         unindexed = true;
                         None
                     }
@@ -455,25 +579,43 @@ impl Grpc {
                     .and_then(Value::as_u64)
                     .and_then(|index| u32::try_from(index).ok())
                     .ok_or("gettxout needs an output number")?;
-                let request = OutputQuery {
-                    hash: txid.to_vec(),
-                    index,
-                    include_mempool: verbose(params, 2, true),
-                };
-                let output = match self
-                    .unary::<_, UnspentOutput>("/pb.bchrpc/GetUnspentOutput", request)
-                    .await
-                {
-                    Ok(output) => output,
-                    // Spent or never there: BCHN's null.
-                    Err(status) if status.code() == Code::NotFound => return Ok(Value::Null),
-                    Err(status) => return Err(self.error(&status)),
-                };
-                let info = self
-                    .bchd_info()
-                    .await
-                    .map_err(|status| self.error(&status))?;
-                bchd_output_json(&output, &info)
+                let include_mempool = verbose(params, 2, true);
+                // Bracket the UTXO lookup with tip reads so `bestblock` and
+                // the output belong to the same chain snapshot; retry if a new
+                // block lands mid-read.
+                for _ in 0..3 {
+                    let before = self
+                        .bchd_info()
+                        .await
+                        .map_err(|status| self.error(&status))?;
+                    let request = OutputQuery {
+                        hash: txid.to_vec(),
+                        index,
+                        include_mempool,
+                    };
+                    let output = match self
+                        .unary::<_, UnspentOutput>("/pb.bchrpc/GetUnspentOutput", request)
+                        .await
+                    {
+                        Ok(output) => Some(output),
+                        // Spent or never there: BCHN's null.
+                        Err(status) if status.code() == Code::NotFound => None,
+                        Err(status) => return Err(self.error(&status)),
+                    };
+                    let after = self
+                        .bchd_info()
+                        .await
+                        .map_err(|status| self.error(&status))?;
+                    if before.best_height == after.best_height
+                        && before.best_block_hash == after.best_block_hash
+                    {
+                        return match output {
+                            Some(output) => bchd_output_json(&output, &after),
+                            None => Ok(Value::Null),
+                        };
+                    }
+                }
+                Err("bchd chain tip changed during gettxout".into())
             }
             "getrawmempool" => {
                 let verbose = verbose(params, 0, false);
@@ -512,7 +654,11 @@ impl Grpc {
     }
 }
 
-impl Reads for Grpc {
+impl<T> Reads for Grpc<T>
+where
+    T: tonic::client::GrpcService<tonic::body::Body, ResponseBody = tonic::body::Body>,
+    T::Error: std::error::Error + Send + Sync + 'static,
+{
     fn label(&self) -> &'static str {
         "Knuth gRPC"
     }
@@ -687,7 +833,10 @@ fn bchd_output_json(output: &UnspentOutput, info: &BchdChain) -> Result<Value, S
 }
 
 /// bchd's mempool as BCHN's getrawmempool: txids, or (verbose) each
-/// transaction's size, time and links to the others.
+/// transaction's size, links to the others, and arrival time when bchd
+/// supplies one (bchd v0.22.2 leaves `timestamp` unset at 0 for mempool
+/// entries, so `"time"` is omitted rather than presenting epoch 0 as an
+/// arrival time).
 fn bchd_mempool_json(mempool: &Mempool, verbose: bool) -> Result<Value, String> {
     if !verbose {
         return mempool
@@ -711,15 +860,15 @@ fn bchd_mempool_json(mempool: &Mempool, verbose: bool) -> Result<Value, String> 
     let mut entries = Map::new();
     for transaction in &transactions {
         let txid = display_hex(&hash32(&transaction.hash)?);
-        entries.insert(
-            txid,
-            json!({
-                "size": transaction.size,
-                "time": transaction.timestamp,
-                "depends": [],
-                "spentby": [],
-            }),
-        );
+        let mut entry = json!({
+            "size": transaction.size,
+            "depends": [],
+            "spentby": [],
+        });
+        if transaction.timestamp > 0 {
+            entry["time"] = json!(transaction.timestamp);
+        }
+        entries.insert(txid, entry);
     }
     for transaction in &transactions {
         let txid = display_hex(&hash32(&transaction.hash)?);
@@ -1157,7 +1306,8 @@ mod tests {
                 }),
             }],
             size: 200,
-            timestamp: 10,
+            // bchd v0.22.2 leaves mempool timestamps unset (0).
+            timestamp: 0,
         };
         let child = MempoolTransaction {
             hash: vec![2; 32],
@@ -1193,6 +1343,7 @@ mod tests {
         let child = hex::encode([2; 32]);
         assert_eq!(shown[&parent]["depends"], json!([]));
         assert_eq!(shown[&parent]["spentby"], json!([child]));
+        assert!(shown[&parent].get("time").is_none());
         assert_eq!(shown[&child]["depends"], json!([parent]));
         assert_eq!(shown[&child]["time"], 11);
     }
@@ -1263,5 +1414,264 @@ mod tests {
             assert_eq!(parsed.authority().unwrap().as_str(), authority(host, 8332));
         }
         assert!("http://::1:8332".parse::<http::Uri>().is_err());
+    }
+
+    type ScriptedStep = Result<Vec<u8>, (i32, &'static str)>;
+
+    /// A scripted gRPC service returning queued `(grpc_status, message_or_bytes)`
+    /// responses in order, used to test bchd fallback and snapshot paths.
+    #[derive(Clone)]
+    struct Scripted {
+        steps: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedStep>>>,
+    }
+
+    impl Scripted {
+        fn new(steps: Vec<ScriptedStep>) -> Self {
+            Self {
+                steps: std::sync::Arc::new(std::sync::Mutex::new(steps.into())),
+            }
+        }
+    }
+
+    /// A reply body carrying `prost::bytes::Bytes`, wrapped in `tonic::body::Body`.
+    struct ScriptedReply {
+        frames: std::collections::VecDeque<http_body::Frame<prost::bytes::Bytes>>,
+    }
+
+    impl http_body::Body for ScriptedReply {
+        type Data = prost::bytes::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Ready(self.frames.pop_front().map(Ok))
+        }
+    }
+
+    impl tower::Service<http::Request<tonic::body::Body>> for Scripted {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: http::Request<tonic::body::Body>) -> Self::Future {
+            let next = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected gRPC call");
+            let reply = match next {
+                Ok(message) => {
+                    let mut framed = vec![0u8];
+                    framed.extend((message.len() as u32).to_be_bytes());
+                    framed.extend(message);
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                    ScriptedReply {
+                        frames: [
+                            http_body::Frame::data(prost::bytes::Bytes::from(framed)),
+                            http_body::Frame::trailers(trailers),
+                        ]
+                        .into(),
+                    }
+                }
+                Err((code, message)) => {
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert(
+                        "grpc-status",
+                        http::HeaderValue::from_str(&code.to_string()).unwrap(),
+                    );
+                    trailers.insert(
+                        "grpc-message",
+                        http::HeaderValue::from_str(message).unwrap(),
+                    );
+                    ScriptedReply {
+                        frames: [http_body::Frame::trailers(trailers)].into(),
+                    }
+                }
+            };
+            std::future::ready(Ok(http::Response::builder()
+                .header("content-type", "application/grpc")
+                .body(tonic::body::Body::new(reply))
+                .expect("a response")))
+        }
+    }
+
+    fn scripted_bchd(steps: Vec<Result<Vec<u8>, (i32, &'static str)>>) -> Grpc<Scripted> {
+        Grpc {
+            client: client(Scripted::new(steps)),
+            service: Service::Bchd,
+            login: Login {
+                basic: None,
+                token: None,
+            },
+            network_seen: None,
+        }
+    }
+
+    #[test]
+    fn bchd_v0222_chipnet_falls_back_to_block_info() {
+        let (fork_height, _) = crate::config::MiningNetwork::Chipnet.fork_block();
+        let fork_height = i32::try_from(fork_height).unwrap();
+        let genesis = BlockInfoReply {
+            info: Some(BlockInfo {
+                hash: hash_from_display(crate::config::MiningNetwork::Chipnet.genesis_block())
+                    .unwrap()
+                    .to_vec(),
+                height: 0,
+                confirmations: 300_001,
+                ..Default::default()
+            }),
+        };
+        let tip = BlockInfoReply {
+            info: Some(BlockInfo {
+                hash: vec![0x22; 32],
+                height: 300_000,
+                confirmations: 1,
+                difficulty: 2.5,
+                median_time: unix_now(),
+                ..Default::default()
+            }),
+        };
+        let fork = BlockInfoReply {
+            info: Some(BlockInfo {
+                hash: vec![0x33; 32],
+                height: fork_height,
+                confirmations: 300_001 - fork_height,
+                ..Default::default()
+            }),
+        };
+        let mut grpc = scripted_bchd(vec![
+            // probe(): GetBlockchainInfo -> Internal unknown network parameters,
+            // then genesis, tip, and fork block.
+            Err((Code::Internal as i32, "unknown network parameters")),
+            Ok(genesis.encode_to_vec()),
+            Ok(tip.encode_to_vec()),
+            Ok(fork.encode_to_vec()),
+            // getblockchaininfo: network_seen is now cached, so only genesis + tip.
+            Err((Code::Internal as i32, "unknown network parameters")),
+            Ok(genesis.encode_to_vec()),
+            Ok(tip.encode_to_vec()),
+        ]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(grpc.probe()).unwrap();
+        let info = runtime
+            .block_on(grpc.bchd("getblockchaininfo", &json!([])))
+            .unwrap();
+        assert_eq!(info["chain"], "chip");
+        assert_eq!(info["blocks"], 300_000);
+        assert_eq!(info["bestblockhash"], hex::encode([0x22; 32]));
+
+        // A non-Chipnet fork past Chipnet's fork height must not be mislabeled as chip.
+        let mut wrong_chain = scripted_bchd(vec![
+            Err((Code::Internal as i32, "unknown network parameters")),
+            Ok(genesis.encode_to_vec()),
+            Ok(tip.encode_to_vec()),
+            Err((Code::NotFound as i32, "block not found")),
+        ]);
+        let info = runtime
+            .block_on(wrong_chain.bchd("getblockchaininfo", &json!([])))
+            .unwrap();
+        assert_eq!(info["chain"], "");
+    }
+
+    #[test]
+    fn bchd_getrawtransaction_distinguishes_txindex_required_from_transport_unavailable() {
+        let txid = "aa".repeat(32);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut no_index = scripted_bchd(vec![Err((Code::Unavailable as i32, "txindex required"))]);
+        let err = runtime
+            .block_on(no_index.bchd("getrawtransaction", &json!([txid, false])))
+            .unwrap_err();
+        assert!(interface::is_not_offered(&err), "{err}");
+
+        let mut transport = scripted_bchd(vec![Err((Code::Unavailable as i32, "transport error"))]);
+        let err = runtime
+            .block_on(transport.bchd("getrawtransaction", &json!([txid, false])))
+            .unwrap_err();
+        assert!(!interface::is_not_offered(&err), "{err}");
+        assert!(err.contains("transport error"), "{err}");
+    }
+
+    #[test]
+    fn bchd_gettxout_retries_on_tip_change_and_rejects_persistent_drift() {
+        let txid = "bb".repeat(32);
+        let tip_a = BchdChain {
+            bitcoin_net: 0,
+            best_height: 100,
+            best_block_hash: vec![0x11; 32],
+            difficulty: 1.0,
+            median_time: 1000,
+        };
+        let tip_b = BchdChain {
+            bitcoin_net: 0,
+            best_height: 101,
+            best_block_hash: vec![0x22; 32],
+            difficulty: 1.0,
+            median_time: 1001,
+        };
+        let utxo_a = UnspentOutput {
+            pubkey_script: vec![0x51],
+            value: 5_000,
+            is_coinbase: false,
+            block_height: 99,
+            cash_token: None,
+        };
+        let utxo_b = UnspentOutput {
+            pubkey_script: vec![0x52],
+            value: 6_000,
+            is_coinbase: false,
+            block_height: 0x7fff_ffff,
+            cash_token: None,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // Attempt 1 sees tip A -> utxo_a -> tip B (mismatch, retries).
+        // Attempt 2 sees tip B -> utxo_b -> tip B (consistent, returns utxo_b at tip B).
+        let mut grpc = scripted_bchd(vec![
+            Ok(tip_a.encode_to_vec()),
+            Ok(utxo_a.encode_to_vec()),
+            Ok(tip_b.encode_to_vec()),
+            Ok(tip_b.encode_to_vec()),
+            Ok(utxo_b.encode_to_vec()),
+            Ok(tip_b.encode_to_vec()),
+        ]);
+        let shown = runtime
+            .block_on(grpc.bchd("gettxout", &json!([txid, 0, true])))
+            .unwrap();
+        assert_eq!(shown["bestblock"], hex::encode([0x22; 32]));
+        assert_eq!(shown["scriptPubKey"]["hex"], "52");
+        assert_eq!(shown["confirmations"], 0);
+
+        // Persistent tip drift across all 3 attempts returns an error.
+        let mut unstable = scripted_bchd(vec![
+            Ok(tip_a.encode_to_vec()),
+            Ok(utxo_a.encode_to_vec()),
+            Ok(tip_b.encode_to_vec()),
+            Ok(tip_a.encode_to_vec()),
+            Ok(utxo_a.encode_to_vec()),
+            Ok(tip_b.encode_to_vec()),
+            Ok(tip_a.encode_to_vec()),
+            Ok(utxo_a.encode_to_vec()),
+            Ok(tip_b.encode_to_vec()),
+        ]);
+        let err = runtime
+            .block_on(unstable.bchd("gettxout", &json!([txid, 0, true])))
+            .unwrap_err();
+        assert!(err.contains("tip changed"), "{err}");
     }
 }

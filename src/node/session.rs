@@ -197,6 +197,9 @@ mod tests {
     static CALLED: AtomicUsize = AtomicUsize::new(0);
 
     /// A node that takes `spec.connect` to open and `spec.port` ms to answer.
+    static OPEN_STARTED: OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
+    static OPEN_RELEASE: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+
     struct Slow {
         call: Duration,
     }
@@ -205,7 +208,19 @@ mod tests {
         type Login = ();
 
         async fn open(spec: &Spec, _: &()) -> Result<Self, String> {
-            tokio::time::sleep(spec.connect).await;
+            if !spec.connect.is_zero() {
+                let (lock, ready) = OPEN_STARTED
+                    .get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                let mut rx = OPEN_RELEASE
+                    .get_or_init(|| tokio::sync::watch::channel(false).0)
+                    .subscribe();
+                {
+                    let mut started = lock.lock().unwrap();
+                    *started = true;
+                    ready.notify_all();
+                }
+                let _ = rx.wait_for(|released| *released).await;
+            }
             Ok(Self {
                 call: Duration::from_millis(u64::from(spec.port)),
             })
@@ -213,7 +228,9 @@ mod tests {
 
         async fn call(&mut self, _method: &str, _params: &Value) -> Result<Value, String> {
             CALLED.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(self.call).await;
+            if !self.call.is_zero() {
+                tokio::time::sleep(self.call).await;
+            }
             Ok(json!(null))
         }
     }
@@ -237,15 +254,18 @@ mod tests {
     fn a_request_that_expired_in_the_queue_never_reaches_the_node() {
         static THREADS: OnceLock<Threads<()>> = OnceLock::new();
         let key = "session-test-expired".to_string();
+        let (lock, ready) =
+            OPEN_STARTED.get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = OPEN_RELEASE.get_or_init(|| tokio::sync::watch::channel(false).0);
 
-        // Holds the node's thread while it opens, then answers once.
+        // Holds the node's thread inside `Slow::open` until released.
         let first = std::thread::spawn({
             let key = key.clone();
             move || {
                 call::<Slow>(
                     &THREADS,
                     key,
-                    spec(600, 5),
+                    spec(1, 0),
                     (),
                     "getblockcount",
                     json!([]),
@@ -253,18 +273,24 @@ mod tests {
                 )
             }
         });
-        std::thread::sleep(Duration::from_millis(100));
-        // Queued behind it, and given up on before the worker frees up.
+        {
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = ready.wait(started).unwrap();
+            }
+        }
+        // Queued behind `first`, and guaranteed to expire before `first` is released.
         let second = call::<Slow>(
             &THREADS,
             key.clone(),
-            spec(0, 5),
+            spec(0, 0),
             (),
             "sendrawtransaction",
             json!([]),
-            Duration::from_millis(150),
+            Duration::from_millis(50),
         );
         assert!(second.is_err(), "{second:?}");
+        let _ = release.send(true);
         assert!(first.join().unwrap().is_ok());
         assert_eq!(
             CALLED.load(Ordering::SeqCst),
