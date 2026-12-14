@@ -308,7 +308,7 @@ pub(crate) fn signed_checksum(
 ) -> Result<Option<[u8; 32]>, String> {
     use crate::update::trust::{self, Trust};
     match trust::verify(sums, Some(signature), keys) {
-        Trust::Signed { .. } => {
+        Trust::Signed { .. } | Trust::SignedSigstore { .. } => {
             let sums = std::str::from_utf8(sums).map_err(|_| "SHA256SUMS is not text")?;
             trust::sums_entry(sums, asset).map(Some)
         }

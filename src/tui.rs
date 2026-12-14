@@ -11718,9 +11718,16 @@ mod tests {
         setup.open_settings(SettingsRow::AutoUpdate);
         let (label, value, hint) = settings_line(&setup, SettingsRow::AutoUpdate);
         assert_eq!((label, hint), ("Pickaxe updates", "< >"));
-        // No signing key in this build: notify by default, and it says so.
         assert_eq!(value.text, crate::update::Settings::default().describe());
-        assert!(value.text.starts_with("notify"), "{}", value.text);
+        assert!(
+            value.text.starts_with(if crate::update::trust::has_key() {
+                "on:"
+            } else {
+                "notify"
+            }),
+            "{}",
+            value.text
+        );
         assert_eq!(
             settings_kind(&setup, SettingsRow::AutoUpdate),
             ItemKind::Cycle { enter: None }
