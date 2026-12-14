@@ -2,18 +2,30 @@
 //!
 //! A GitHub release alone is not trusted: the account that publishes them
 //! was used to push malicious code in 2026, so whoever holds it can publish
-//! a release too. A release is trusted only when its checksum file
-//! (`SHA256SUMS.txt`) carries a minisign signature (`SHA256SUMS.txt.minisig`)
-//! from a public key compiled in below, whose secret key the owner keeps
-//! offline. The archive must then match the checksum the signed file gives.
+//! a release too.
 //!
-//! Without a key here, or without a valid signature on a release, Pickaxe
-//! still checks for releases and shows them, but installs one only when
-//! asked, after saying it is unsigned and why.
+//! When offline minisign keys are compiled into `TRUSTED_KEYS`, a release is
+//! trusted only when its checksum file (`SHA256SUMS.txt`) carries a valid
+//! minisign signature (`SHA256SUMS.txt.minisig`) from one of those keys
+//! (never downgrading to keyless). Otherwise, when `PICKAXE_SIGSTORE` is
+//! configured, Pickaxe verifies `SHA256SUMS.txt.sigstore.json` against
+//! Sigstore's embedded production trusted root and enforces the GitHub Actions
+//! workflow OIDC identity, repository ID, owner ID, allowed refs and
+//! `github-hosted` runner claims. The archive must then match the checksum
+//! the verified checksum file gives.
+//!
+//! Without any trust policy configured, or without a valid signature on a
+//! release, Pickaxe still checks for releases and shows them, but installs
+//! one only when asked, after saying it is unsigned and why.
+
+use sigstore_verify::trust_root::{TrustedRoot, SIGSTORE_PRODUCTION_TRUSTED_ROOT};
+use sigstore_verify::types::{Artifact, Bundle, SignatureContent};
+use sigstore_verify::{Error as SigstoreError, SubjectAltName, VerificationPolicy, Verifier};
+use std::sync::OnceLock;
 
 /// Minisign public keys whose signatures Pickaxe trusts: the second line of
-/// `minisign.pub` (it starts with `RW`), one string per key. Empty: no
-/// release is trusted, so none installs by itself.
+/// `minisign.pub` (it starts with `RW`), one string per key. Non-empty:
+/// offline minisign is required and never downgrades to keyless Sigstore.
 pub const TRUSTED_KEYS: &[&str] = &[];
 
 /// The same for P2Pool's releases (`p2pool::release`), when they publish a
@@ -21,40 +33,78 @@ pub const TRUSTED_KEYS: &[&str] = &[];
 /// its published SHA-256 only, and shows as unsigned.
 pub const P2POOL_TRUSTED_KEYS: &[&str] = &[];
 
+/// Policy for keyless Sigstore/Cosign verification over a release checksum
+/// file (`SHA256SUMS.txt.sigstore.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SigstorePolicy {
+    pub oidc_issuer: &'static str,
+    pub repository_uri: &'static str,
+    pub repository_id: &'static str,
+    pub owner_id: &'static str,
+    pub workflow_path: &'static str,
+    pub allowed_refs: &'static [&'static str],
+}
+
+/// Keyless Sigstore/Cosign verification policy for Pickaxe's own GitHub
+/// release workflow (`release.yml` on GitHub-hosted runners).
+pub const PICKAXE_SIGSTORE: Option<SigstorePolicy> = Some(SigstorePolicy {
+    oidc_issuer: "https://token.actions.githubusercontent.com",
+    repository_uri: "https://github.com/CyberAshven/pickaxe-miner",
+    repository_id: "1378762437",
+    owner_id: "130158492",
+    workflow_path: ".github/workflows/release.yml",
+    allowed_refs: &["refs/heads/master"],
+});
+
+/// Keyless Sigstore/Cosign policy for P2Pool's releases (`p2pool::release`).
+pub const P2POOL_SIGSTORE: Option<SigstorePolicy> = None;
+
 /// The checksum file a release publishes beside its archives, and the
 /// older name it may have.
 pub const SUMS_NAMES: [&str; 2] = ["SHA256SUMS.txt", "SHA256SUMS"];
 
-/// The signature file for a checksum file.
+/// The minisign signature file for a checksum file.
 pub fn signature_name(sums: &str) -> String {
     format!("{sums}.minisig")
 }
 
-/// Whether this build trusts any key for Pickaxe's releases.
+/// The Sigstore/Cosign bundle file for a checksum file.
+pub fn bundle_name(sums: &str) -> String {
+    format!("{sums}.sigstore.json")
+}
+
+/// Whether this build trusts any key or Sigstore workflow for Pickaxe's
+/// releases.
 pub fn has_key() -> bool {
-    !TRUSTED_KEYS.is_empty()
+    !TRUSTED_KEYS.is_empty() || PICKAXE_SIGSTORE.is_some()
 }
 
 /// What a release's signature says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trust {
-    /// Signed by one of the trusted keys (the start of the key, to tell
-    /// keys apart).
+    /// Signed by one of the trusted minisign keys (the start of the key, to
+    /// tell keys apart).
     Signed {
         key: String,
+    },
+    /// Signed by a trusted keyless Sigstore/Cosign bundle (the signing
+    /// certificate's SAN identity).
+    SignedSigstore {
+        identity: String,
     },
     Unsigned(Unsigned),
 }
 
 impl Trust {
     pub fn is_signed(&self) -> bool {
-        matches!(self, Self::Signed { .. })
+        matches!(self, Self::Signed { .. } | Self::SignedSigstore { .. })
     }
 
     /// One short word or phrase for status lines.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Signed { .. } => "signed",
+            Self::SignedSigstore { .. } => "signed (Sigstore)",
             Self::Unsigned(_) => "unsigned",
         }
     }
@@ -63,16 +113,19 @@ impl Trust {
 /// Why a release counts as unsigned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unsigned {
-    /// This build has no key to check a signature with.
+    /// This build has no key or workflow policy to check a signature with.
     NoKey,
     /// The release publishes no signature file.
     NoSignature,
     /// The signature is from a key this build does not trust.
     UnknownKey,
+    /// The Sigstore certificate is valid, but does not match the expected
+    /// release workflow identity or runner claims.
+    UntrustedIdentity,
     /// The signature does not match the checksum file: the file was changed
     /// after it was signed, or the signature was made for another file.
     BadSignature,
-    /// The signature file is not a minisign signature.
+    /// The signature file could not be decoded.
     Unreadable,
 }
 
@@ -86,15 +139,19 @@ impl Unsigned {
                  account could publish"
             }
             Self::NoSignature => {
-                "the release has no signature from Pickaxe's signing key, so it cannot be told \
-                 from a release anyone with access to the GitHub account could publish"
+                "the release has no signature from Pickaxe's signing key or release workflow, so \
+                 it cannot be told from an unverified upload"
             }
             Self::UnknownKey => "the release is signed with a key this build does not trust",
+            Self::UntrustedIdentity => {
+                "the release's Sigstore certificate is not from Pickaxe's release workflow on \
+                 GitHub-hosted runners"
+            }
             Self::BadSignature => {
                 "the release's signature does not match its checksum file: the file was changed \
                  after it was signed"
             }
-            Self::Unreadable => "the release's signature file is not a minisign signature",
+            Self::Unreadable => "the release's signature file is not a readable signature",
         }
     }
 }
@@ -129,6 +186,116 @@ pub fn verify(sums: &[u8], signature: Option<&str>, keys: &[&str]) -> Trust {
         }
     }
     Trust::Unsigned(why)
+}
+
+fn production_verifier() -> Result<&'static Verifier, &'static str> {
+    static VERIFIER: OnceLock<Result<Verifier, String>> = OnceLock::new();
+    VERIFIER
+        .get_or_init(|| {
+            let root = TrustedRoot::from_json(SIGSTORE_PRODUCTION_TRUSTED_ROOT)
+                .map_err(|error| error.to_string())?;
+            Verifier::new(&root).map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(String::as_str)
+}
+
+/// Verifies `bundle_json` (`SHA256SUMS.txt.sigstore.json`) over `sums`
+/// against Sigstore's embedded production trusted root and `policy`. Only
+/// detached blob message signatures are accepted.
+pub fn verify_sigstore(
+    sums: &[u8],
+    bundle_json: Option<&str>,
+    tag: &str,
+    policy: &SigstorePolicy,
+) -> Trust {
+    let Some(bundle_json) = bundle_json else {
+        return Trust::Unsigned(Unsigned::NoSignature);
+    };
+    let Ok(bundle) = Bundle::from_json(bundle_json) else {
+        return Trust::Unsigned(Unsigned::Unreadable);
+    };
+    if !matches!(bundle.content, SignatureContent::MessageSignature(_)) {
+        return Trust::Unsigned(Unsigned::BadSignature);
+    }
+    verify_bundle_with_policy(sums, &bundle, tag, policy)
+}
+
+fn verify_bundle_with_policy<'a>(
+    artifact: impl Into<Artifact<'a>>,
+    bundle: &Bundle,
+    tag: &str,
+    policy: &SigstorePolicy,
+) -> Trust {
+    let Ok(verifier) = production_verifier() else {
+        return Trust::Unsigned(Unsigned::BadSignature);
+    };
+    let verification_policy = VerificationPolicy::any_identity().require_issuer(policy.oidc_issuer);
+    let result = match verifier.verify(artifact, bundle, &verification_policy) {
+        Ok(result) => result,
+        Err(SigstoreError::IssuerMismatch { .. } | SigstoreError::IdentityMismatch { .. }) => {
+            return Trust::Unsigned(Unsigned::UntrustedIdentity);
+        }
+        Err(_) => return Trust::Unsigned(Unsigned::BadSignature),
+    };
+    if !(result.certificate_verified() && result.sct_verified() && result.tlog_verified()) {
+        return Trust::Unsigned(Unsigned::BadSignature);
+    }
+    if result.issuer() != Some(policy.oidc_issuer) {
+        return Trust::Unsigned(Unsigned::UntrustedIdentity);
+    }
+    let Some(cert) = result.certificate() else {
+        return Trust::Unsigned(Unsigned::UntrustedIdentity);
+    };
+    let Some(SubjectAltName::Uri(san)) = result.identity() else {
+        return Trust::Unsigned(Unsigned::UntrustedIdentity);
+    };
+    let tag_ref = format!("refs/tags/{tag}");
+    let matched_ref = std::iter::once(tag_ref.as_str())
+        .chain(policy.allowed_refs.iter().copied())
+        .find(|git_ref| {
+            let expected = format!(
+                "{}/{}@{git_ref}",
+                policy.repository_uri, policy.workflow_path
+            );
+            san == &expected
+        });
+    let Some(matched_ref) = matched_ref else {
+        return Trust::Unsigned(Unsigned::UntrustedIdentity);
+    };
+    let claims = &cert.ci_claims;
+    if claims.build_signer_uri.as_deref() != Some(san.as_str())
+        || claims.runner_environment.as_deref() != Some("github-hosted")
+        || claims.source_repository_uri.as_deref() != Some(policy.repository_uri)
+        || claims.source_repository_identifier.as_deref() != Some(policy.repository_id)
+        || claims.source_repository_owner_identifier.as_deref() != Some(policy.owner_id)
+        || claims.source_repository_ref.as_deref() != Some(matched_ref)
+    {
+        return Trust::Unsigned(Unsigned::UntrustedIdentity);
+    }
+    Trust::SignedSigstore {
+        identity: san.clone(),
+    }
+}
+
+/// Checks a release checksum file: compiled-in offline minisign keys take
+/// precedence and never downgrade to keyless Sigstore; otherwise Sigstore is
+/// checked when `sigstore` is configured.
+pub fn verify_release(
+    sums: &[u8],
+    minisig: Option<&str>,
+    sigstore_bundle: Option<&str>,
+    tag: &str,
+    minisign_keys: &[&str],
+    sigstore: Option<&SigstorePolicy>,
+) -> Trust {
+    if !minisign_keys.is_empty() {
+        return verify(sums, minisig, minisign_keys);
+    }
+    if let Some(policy) = sigstore {
+        return verify_sigstore(sums, sigstore_bundle, tag, policy);
+    }
+    Trust::Unsigned(Unsigned::NoKey)
 }
 
 /// The SHA-256 a checksum file (`sha256sum` output: `HEX  NAME` or
@@ -235,12 +402,127 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
     }
 
     #[test]
-    fn this_build_ships_without_a_key() {
-        // The owner adds the key, made offline; until then no release
-        // installs by itself (docs/updates.md).
+    fn this_build_trusts_sigstore_release_workflow() {
         assert!(TRUSTED_KEYS.is_empty() && P2POOL_TRUSTED_KEYS.is_empty());
-        assert!(!has_key());
+        assert!(PICKAXE_SIGSTORE.is_some());
+        assert!(P2POOL_SIGSTORE.is_none());
+        assert!(has_key());
         assert_eq!(signature_name("SHA256SUMS.txt"), "SHA256SUMS.txt.minisig");
+        assert_eq!(
+            bundle_name("SHA256SUMS.txt"),
+            "SHA256SUMS.txt.sigstore.json"
+        );
+    }
+
+    #[test]
+    fn real_v006_sigstore_bundle_verifies_under_policy_and_rejects_mutations() {
+        use base64::Engine as _;
+        const V006_BUNDLE: &str = include_str!("testdata/v0.0.6-attestation.sigstore.json");
+        const V006_LINUX_X86_64_SHA256: &str =
+            "4cc4911e48384e17e2dc4e2b98fedc0c4fe5640ed1c5d5c5a39de7a3d95e2573";
+
+        let policy = PICKAXE_SIGSTORE.expect("Pickaxe ships with a Sigstore policy");
+        let bundle = Bundle::from_json(V006_BUNDLE).unwrap();
+        let digest = sigstore_verify::types::Sha256Hash::from_hex(V006_LINUX_X86_64_SHA256)
+            .expect("valid v0.0.6 sha256");
+
+        assert_eq!(
+            verify_bundle_with_policy(digest, &bundle, "pickaxe-miner-v0.0.6", &policy),
+            Trust::SignedSigstore {
+                identity:
+                    "https://github.com/CyberAshven/pickaxe-miner/.github/workflows/release.yml@refs/heads/master"
+                        .into(),
+            }
+        );
+
+        // Detached checksum signing accepts MessageSignature bundles only, not DSSE.
+        assert_eq!(
+            verify_sigstore(b"sums", Some(V006_BUNDLE), "pickaxe-miner-v0.0.6", &policy),
+            Trust::Unsigned(Unsigned::BadSignature)
+        );
+        assert_eq!(
+            verify_sigstore(b"sums", None, "pickaxe-miner-v0.0.6", &policy),
+            Trust::Unsigned(Unsigned::NoSignature)
+        );
+        assert_eq!(
+            verify_sigstore(b"sums", Some("{not json"), "pickaxe-miner-v0.0.6", &policy),
+            Trust::Unsigned(Unsigned::Unreadable)
+        );
+
+        // Flipping 1 hex char in the digest breaks artifact binding.
+        let wrong_digest = sigstore_verify::types::Sha256Hash::from_hex(
+            "5cc4911e48384e17e2dc4e2b98fedc0c4fe5640ed1c5d5c5a39de7a3d95e2573",
+        )
+        .unwrap();
+        assert_eq!(
+            verify_bundle_with_policy(wrong_digest, &bundle, "pickaxe-miner-v0.0.6", &policy),
+            Trust::Unsigned(Unsigned::BadSignature)
+        );
+
+        // Mutating 1 byte of the DSSE signature fails verification.
+        let mut mutated_json: serde_json::Value = serde_json::from_str(V006_BUNDLE).unwrap();
+        let sig_b64 = mutated_json["dsseEnvelope"]["signatures"][0]["sig"]
+            .as_str()
+            .unwrap();
+        let mut sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(sig_b64)
+            .unwrap();
+        sig_bytes[10] ^= 0x01;
+        mutated_json["dsseEnvelope"]["signatures"][0]["sig"] =
+            serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(sig_bytes));
+        let mutated_bundle = Bundle::from_json(&mutated_json.to_string()).unwrap();
+        assert_eq!(
+            verify_bundle_with_policy(digest, &mutated_bundle, "pickaxe-miner-v0.0.6", &policy),
+            Trust::Unsigned(Unsigned::BadSignature)
+        );
+
+        // Mutating any policy claim one at a time fails with UntrustedIdentity.
+        let bad_policies = [
+            SigstorePolicy {
+                oidc_issuer: "https://accounts.google.com",
+                ..policy
+            },
+            SigstorePolicy {
+                repository_uri: "https://github.com/evil/pickaxe-miner",
+                ..policy
+            },
+            SigstorePolicy {
+                repository_id: "9999999",
+                ..policy
+            },
+            SigstorePolicy {
+                owner_id: "9999999",
+                ..policy
+            },
+            SigstorePolicy {
+                workflow_path: ".github/workflows/ci.yml",
+                ..policy
+            },
+            SigstorePolicy {
+                allowed_refs: &[],
+                ..policy
+            },
+        ];
+        for bad in bad_policies {
+            assert_eq!(
+                verify_bundle_with_policy(digest, &bundle, "pickaxe-miner-v0.0.6", &bad),
+                Trust::Unsigned(Unsigned::UntrustedIdentity),
+                "{bad:?}"
+            );
+        }
+
+        // Offline minisign keys never downgrade to keyless Sigstore.
+        assert_eq!(
+            verify_release(
+                SIGNED,
+                None,
+                Some(V006_BUNDLE),
+                "pickaxe-miner-v0.0.6",
+                &[KEY],
+                Some(&policy),
+            ),
+            Trust::Unsigned(Unsigned::NoSignature)
+        );
     }
 
     #[test]

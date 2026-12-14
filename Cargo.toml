@@ -93,6 +93,11 @@ libloading = "0.9"
 # SHA256SUMS, checked against the public key compiled into Pickaxe. By
 # minisign's author; no dependencies, MIT.
 minisign-verify = "0.3.0"
+# Pickaxe's own updates (src/update): keyless Sigstore/Cosign bundle
+# verification against Sigstore's embedded production trusted root
+# (offline, no TUF network call or Tokio runtime; reuses aws-lc-rs and
+# rustls-webpki).
+sigstore-verify = { version = "0.18.0", default-features = false, features = ["aws-lc-rs"] }
 pollster = { version = "1.0", optional = true }
 # Device reports and controls for the ASIC server's workers.
 # asic-rs (256 Foundation, Apache-2.0) knows most SHA-256 makes and firmwares;

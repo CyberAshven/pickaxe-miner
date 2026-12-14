@@ -529,7 +529,7 @@ impl Updater {
                 Decision::Confirm => {
                     let why = match &offer.trust {
                         Trust::Unsigned(why) => why.why(),
-                        Trust::Signed { .. } => "",
+                        Trust::Signed { .. } | Trust::SignedSigstore { .. } => "",
                     };
                     let text = format!(
                         "Unsigned release {}: {why}. Press U again to install it anyway \
@@ -635,9 +635,15 @@ impl Updater {
     }
 
     fn offer_or_up_to_date(&self, checked: Result<Release, String>) {
-        match checked
-            .and_then(|release| offer(&self.source, &self.home, release, trust::TRUSTED_KEYS))
-        {
+        match checked.and_then(|release| {
+            offer_with(
+                &self.source,
+                &self.home,
+                release,
+                trust::TRUSTED_KEYS,
+                trust::PICKAXE_SIGSTORE.as_ref(),
+            )
+        }) {
             Ok(Some(offer)) => {
                 // The confirmation a person is being asked stays.
                 if !matches!(self.state(), State::Confirm(ref asked) if *asked == offer) {
@@ -716,6 +722,18 @@ pub fn offer(
     release: Release,
     keys: &[&str],
 ) -> Result<Option<Offer>, String> {
+    offer_with(source, home, release, keys, None)
+}
+
+/// Like [`offer`], with an optional keyless Sigstore/Cosign policy used when
+/// `keys` is empty.
+pub fn offer_with(
+    source: &Source,
+    home: &Path,
+    release: Release,
+    keys: &[&str],
+    sigstore: Option<&trust::SigstorePolicy>,
+) -> Result<Option<Offer>, String> {
     if release.version <= Version::running() {
         return Ok(None);
     }
@@ -727,9 +745,16 @@ pub fn offer(
             return Ok(None);
         }
     }
-    let (sums, signature) = release::signature_files(source, home, &release)?;
-    let trust = trust::verify(sums.as_bytes(), signature.as_deref(), keys);
-    let expected = trust::sums_entry(&sums, &release.asset)?;
+    let files = release::signature_files(source, home, &release)?;
+    let trust = trust::verify_release(
+        files.sums.as_bytes(),
+        files.signature.as_deref(),
+        files.bundle.as_deref(),
+        &release.tag,
+        keys,
+        sigstore,
+    );
+    let expected = trust::sums_entry(&files.sums, &release.asset)?;
     if let Some(digest) = &release.digest {
         if *digest != hex::encode(expected) {
             return Err(format!(

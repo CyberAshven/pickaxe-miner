@@ -17,12 +17,22 @@ pub const BINARY: &str = if cfg!(windows) {
 } else {
     "pickaxe"
 };
+/// The desktop window binary in a release archive.
+pub const GUI_BINARY: &str = if cfg!(windows) {
+    "pickaxe-gui.exe"
+} else {
+    "pickaxe-gui"
+};
+/// Any release executable whose presence marks a valid package and whose
+/// running process may swap itself on update.
+pub const BINARIES: [&str; 2] = [BINARY, GUI_BINARY];
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest release description taken.
 const LIST_LIMIT: usize = 1 << 20;
 /// The largest checksum file and signature taken.
 const SUMS_LIMIT: usize = 64 << 10;
 const SIGNATURE_LIMIT: usize = 4 << 10;
+const BUNDLE_LIMIT: usize = 64 << 10;
 
 /// A version as Pickaxe's tags and Cargo.toml give it: MAJOR.MINOR.PATCH.
 /// Pre-releases (a `-` suffix) never parse, so they are never offered.
@@ -99,6 +109,9 @@ pub struct Release {
     /// The checksum file's minisign signature, when the release has one.
     #[serde(default)]
     pub signature_url: Option<String>,
+    /// The checksum file's Sigstore/Cosign bundle, when the release has one.
+    #[serde(default)]
+    pub bundle_url: Option<String>,
 }
 
 /// The release in GitHub's `releases/latest` answer, when it is a full
@@ -154,6 +167,7 @@ pub fn parse_latest(release: &serde_json::Value) -> Result<Release, String> {
             .map(str::to_ascii_lowercase),
         sums_url: url(sums).ok_or_else(|| format!("{sums_name} has no download"))?,
         signature_url: find(&super::trust::signature_name(sums_name)).and_then(url),
+        bundle_url: find(&super::trust::bundle_name(sums_name)).and_then(url),
         asset,
         tag,
     })
@@ -239,9 +253,11 @@ pub struct Cache {
     pub release: Option<Release>,
     /// Why the newest release cannot be offered, when it cannot.
     pub problem: Option<String>,
-    /// The release's checksum file and signature, once downloaded.
+    /// The release's checksum file, minisign signature and Sigstore bundle,
+    /// once downloaded.
     pub sums: Option<String>,
     pub signature: Option<String>,
+    pub bundle: Option<String>,
 }
 
 impl Cache {
@@ -292,6 +308,7 @@ pub fn check(source: &Source, home: &Path, now: u64) -> Result<Release, String> 
                     if previous.as_deref() != Some(release.tag.as_str()) {
                         cache.sums = None;
                         cache.signature = None;
+                        cache.bundle = None;
                     }
                     cache.release = Some(release);
                     cache.problem = None;
@@ -317,39 +334,79 @@ pub fn check(source: &Source, home: &Path, now: u64) -> Result<Release, String> 
     }
 }
 
-/// The release's checksum file and signature (if it has one), from the
-/// cache or downloaded once and saved.
+/// The downloaded verification files for a release: `SHA256SUMS.txt` and any
+/// accompanying minisign signature or Sigstore/Cosign bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureFiles {
+    pub sums: String,
+    pub signature: Option<String>,
+    pub bundle: Option<String>,
+}
+
+fn fetch_optional_text(
+    source: &Source,
+    url: Option<&str>,
+    limit: usize,
+    what: &str,
+) -> Result<Option<String>, String> {
+    let Some(url) = url else {
+        return Ok(None);
+    };
+    let body = source.get(url, "*/*", limit, None, None)?.ok(what)?;
+    String::from_utf8(body)
+        .map(Some)
+        .map_err(|_| format!("{what} is not text"))
+}
+
+/// The release's checksum file, minisign signature and Sigstore/Cosign bundle
+/// (each if published), from the cache or downloaded once and saved.
 pub fn signature_files(
     source: &Source,
     home: &Path,
     release: &Release,
-) -> Result<(String, Option<String>), String> {
+) -> Result<SignatureFiles, String> {
     let mut cache = Cache::load(home);
     let current = cache.release.as_ref() == Some(release);
     if current {
-        if let Some(sums) = &cache.sums {
-            return Ok((sums.clone(), cache.signature.clone()));
+        let signature_ready = release.signature_url.is_none() || cache.signature.is_some();
+        let bundle_ready = release.bundle_url.is_none() || cache.bundle.is_some();
+        if signature_ready && bundle_ready {
+            if let Some(sums) = &cache.sums {
+                return Ok(SignatureFiles {
+                    sums: sums.clone(),
+                    signature: cache.signature.clone(),
+                    bundle: cache.bundle.clone(),
+                });
+            }
         }
     }
     let sums = source
         .get(&release.sums_url, "*/*", SUMS_LIMIT, None, None)?
         .ok("the release's SHA256SUMS")?;
     let sums = String::from_utf8(sums).map_err(|_| "the release's SHA256SUMS is not text")?;
-    let signature = match &release.signature_url {
-        Some(url) => {
-            let body = source
-                .get(url, "*/*", SIGNATURE_LIMIT, None, None)?
-                .ok("the release's signature")?;
-            Some(String::from_utf8(body).map_err(|_| "the release's signature is not text")?)
-        }
-        None => None,
-    };
+    let signature = fetch_optional_text(
+        source,
+        release.signature_url.as_deref(),
+        SIGNATURE_LIMIT,
+        "the release's signature",
+    )?;
+    let bundle = fetch_optional_text(
+        source,
+        release.bundle_url.as_deref(),
+        BUNDLE_LIMIT,
+        "the release's Sigstore bundle",
+    )?;
     if current {
         cache.sums = Some(sums.clone());
         cache.signature = signature.clone();
+        cache.bundle = bundle.clone();
         cache.save(home)?;
     }
-    Ok((sums, signature))
+    Ok(SignatureFiles {
+        sums,
+        signature,
+        bundle,
+    })
 }
 
 #[cfg(test)]
@@ -429,7 +486,19 @@ pub(crate) mod tests {
             .notes_url
             .ends_with("/releases/tag/pickaxe-miner-v0.0.5"));
         let unsigned = latest_json("https://github.com/x", "pickaxe-miner-v0.0.5", 51, false);
-        assert_eq!(parse_latest(&unsigned).unwrap().signature_url, None);
+        let parsed_unsigned = parse_latest(&unsigned).unwrap();
+        assert_eq!(parsed_unsigned.signature_url, None);
+        assert_eq!(parsed_unsigned.bundle_url, None);
+        let mut with_bundle = unsigned;
+        with_bundle["assets"].as_array_mut().unwrap().push(json!({
+            "name": "SHA256SUMS.txt.sigstore.json",
+            "size": 1024,
+            "browser_download_url": "https://github.com/x/download/SHA256SUMS.txt.sigstore.json"
+        }));
+        assert_eq!(
+            parse_latest(&with_bundle).unwrap().bundle_url.as_deref(),
+            Some("https://github.com/x/download/SHA256SUMS.txt.sigstore.json")
+        );
         // Drafts, pre-releases, other tags and releases without the
         // archive or the checksum file are not offered.
         for (field, value) in [("draft", json!(true)), ("prerelease", json!(true))] {

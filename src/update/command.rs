@@ -2,7 +2,7 @@
 //! `pickaxe p2pool` does for P2Pool.
 use super::install::{self, Installed};
 use super::release::{self, Source, Version};
-use super::{decide, home, now, offer, running_tag, trust, Ask, Decision, Settings};
+use super::{decide, home, now, offer_with, running_tag, trust, Ask, Decision, Settings};
 use crate::cli::UpdateCommand;
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -65,7 +65,14 @@ fn on_off(value: &str, flag: &str) -> Result<bool, String> {
 fn update(home: &Path, check_only: bool, yes: bool) -> Result<(), String> {
     let source = Source::github();
     let release = release::check(&source, home, now())?;
-    let Some(offer) = offer(&source, home, release, trust::TRUSTED_KEYS)? else {
+    let Some(offer) = offer_with(
+        &source,
+        home,
+        release,
+        trust::TRUSTED_KEYS,
+        trust::PICKAXE_SIGSTORE.as_ref(),
+    )?
+    else {
         match Installed::load(home)?.pending {
             Some(pending) => println!(
                 "Pickaxe {} is installed and starts the next time you start Pickaxe.",
@@ -85,6 +92,9 @@ fn update(home: &Path, check_only: bool, yes: bool) -> Result<(), String> {
     );
     match &offer.trust {
         trust::Trust::Signed { key } => println!("Signed with Pickaxe's key ({key}…)."),
+        trust::Trust::SignedSigstore { identity } => {
+            println!("Signed with Sigstore ({identity}).");
+        }
         trust::Trust::Unsigned(why) => println!("Unsigned release: {}.", why.why()),
     }
     if check_only {
@@ -190,10 +200,16 @@ fn status(home: &Path, blocked: impl FnOnce() -> Option<String>) -> Result<Strin
     let _ = writeln!(
         out,
         "signing:   {}",
-        if trust::has_key() {
+        if !trust::TRUSTED_KEYS.is_empty() {
             format!(
                 "this build trusts {} key(s); only releases signed with one install by themselves",
                 trust::TRUSTED_KEYS.len()
+            )
+        } else if let Some(policy) = &trust::PICKAXE_SIGSTORE {
+            format!(
+                "this build verifies Sigstore/Cosign ({}/{} on GitHub-hosted runners); only \
+                 verified releases install by themselves",
+                policy.repository_uri, policy.workflow_path
             )
         } else {
             "this build has no signing key; no release installs by itself".into()
@@ -227,8 +243,8 @@ mod tests {
         assert!(text.contains("installed: nothing waits"), "{text}");
         assert!(text.contains("previous:  none"), "{text}");
         assert!(text.contains("not checked yet"), "{text}");
-        assert!(text.contains("no signing key"), "{text}");
-        assert!(text.contains("tells you"), "{text}");
+        assert!(text.contains("Sigstore/Cosign"), "{text}");
+        assert!(text.contains("install by themselves"), "{text}");
         let record = Installed {
             pending: Some(install::Entry {
                 tag: "pickaxe-miner-v9.9.9".into(),
