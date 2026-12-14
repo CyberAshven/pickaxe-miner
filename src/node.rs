@@ -1155,15 +1155,41 @@ fn select_node_rpc_basic_auth(
 /// A node as another program needs it (BCH P2Pool): its URL
 /// without a login, and the login Pickaxe would send, from the URL, the
 /// environment or a cookie file, so that program needs no cookie support.
+/// Credentials loaded automatically from `bchd.conf` are withheld because the
+/// external program does not enforce Pickaxe's local `rpc.cert` pin.
 pub fn rpc_endpoint_and_login(url: &str) -> Result<(String, Option<(String, String)>), String> {
+    let files = COOKIE_FILES
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    rpc_endpoint_and_login_from(url, &files, &bchn_data_dirs(), &bchd::home_dirs())
+}
+
+fn rpc_endpoint_and_login_from(
+    url: &str,
+    saved_cookies: &[(String, u16, PathBuf)],
+    data_dirs: &[PathBuf],
+    bchd_dirs: &[PathBuf],
+) -> Result<(String, Option<(String, String)>), String> {
     let target = parse_node_rpc_target(url)?;
     if !matches!(target.scheme, NodeRpcScheme::Http | NodeRpcScheme::Https) {
         return Err("P2Pool needs the node's JSON-RPC (an http:// or https:// URL)".into());
     }
-    let login = node_rpc_basic_auth(&target, Credentials::Configured)?.and_then(|auth| {
-        auth.split_once(':')
-            .map(|(user, password)| (user.to_owned(), password.to_owned()))
-    });
+    let (auth, required_bchd_pin) = node_rpc_basic_auth_from(
+        &target,
+        Credentials::Configured,
+        saved_cookies,
+        data_dirs,
+        bchd_dirs,
+    )?;
+    let login = if required_bchd_pin.is_some() {
+        None
+    } else {
+        auth.and_then(|auth| {
+            auth.split_once(':')
+                .map(|(user, password)| (user.to_owned(), password.to_owned()))
+        })
+    };
     let scheme = target.scheme.name();
     let host = if target.host.contains(':') {
         format!("[{}]", target.host)
@@ -4618,6 +4644,21 @@ mod gbt_tests {
             node_rpc_basic_auth_from(&mismatched, Credentials::Configured, &[], &[], &bchd_dirs)
                 .unwrap(),
             (None, None)
+        );
+        // P2Pool handoff never forwards auto-loaded bchd.conf credentials
+        // (P2Pool does not enforce Pickaxe's local rpc.cert pin), while an
+        // explicit URL login still passes through.
+        assert_eq!(
+            rpc_endpoint_and_login_from("https://127.0.0.1:48334", &[], &[], &bchd_dirs).unwrap(),
+            ("https://127.0.0.1:48334".to_owned(), None)
+        );
+        assert_eq!(
+            rpc_endpoint_and_login_from("https://bob:pw@127.0.0.1:48334", &[], &[], &bchd_dirs)
+                .unwrap(),
+            (
+                "https://127.0.0.1:48334".to_owned(),
+                Some(("bob".to_owned(), "pw".to_owned()))
+            )
         );
         let _ = std::fs::remove_dir_all(dir);
     }

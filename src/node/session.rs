@@ -128,7 +128,12 @@ fn start<S: Session>(key: &str) -> tokio::sync::mpsc::UnboundedSender<Request<S:
         };
         let local = tokio::task::LocalSet::new();
         local.block_on(&runtime, async move {
-            let mut session: Option<(S::Login, S)> = None;
+            struct Live<S: Session> {
+                login: S::Login,
+                tls: Option<(Vec<[u8; 32]>, bool)>,
+                session: S,
+            }
+            let mut session: Option<Live<S>> = None;
             while let Some(request) = requests.recv().await {
                 // A caller that gave up while this request waited must not
                 // have it sent afterwards (a queued transaction submission
@@ -144,16 +149,20 @@ fn start<S: Session>(key: &str) -> tokio::sync::mpsc::UnboundedSender<Request<S:
                     continue;
                 }
                 let answer = tokio::time::timeout(remaining, async {
-                    let stale = session
-                        .as_ref()
-                        .is_none_or(|(login, _)| *login != request.login);
+                    let stale = session.as_ref().is_none_or(|live| {
+                        live.login != request.login || live.tls != request.spec.tls
+                    });
                     if stale {
                         session = None;
                         let opened = S::open(&request.spec, &request.login).await?;
-                        session = Some((request.login.clone(), opened));
+                        session = Some(Live {
+                            login: request.login.clone(),
+                            tls: request.spec.tls.clone(),
+                            session: opened,
+                        });
                     }
-                    let (_, live) = session.as_mut().ok_or("no connection")?;
-                    live.call(&request.method, &request.params).await
+                    let live = session.as_mut().ok_or("no connection")?;
+                    live.session.call(&request.method, &request.params).await
                 })
                 .await
                 .unwrap_or_else(|_| Err("the node did not answer in time".into()));
@@ -310,5 +319,76 @@ mod tests {
         );
         assert!(third.is_ok(), "{third:?}");
         assert_eq!(CALLED.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_tls_pin_or_strictness_change_reopens_the_session() {
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
+        struct Counting;
+        impl Session for Counting {
+            type Login = ();
+            async fn open(_: &Spec, _: &()) -> Result<Self, String> {
+                OPENED.fetch_add(1, Ordering::SeqCst);
+                Ok(Self)
+            }
+            async fn call(&mut self, _: &str, _: &Value) -> Result<Value, String> {
+                Ok(json!(null))
+            }
+        }
+        static THREADS: OnceLock<Threads<()>> = OnceLock::new();
+        let key = "session-test-tls-reopen".to_string();
+        let make_spec = |pin: u8, only_pins: bool| Spec {
+            host: "127.0.0.1".into(),
+            port: 8335,
+            tls: Some((vec![[pin; 32]], only_pins)),
+            connect: Duration::from_secs(1),
+        };
+        call::<Counting>(
+            &THREADS,
+            key.clone(),
+            make_spec(1, false),
+            (),
+            "getblockcount",
+            json!([]),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(OPENED.load(Ordering::SeqCst), 1);
+        // Same pin and strictness reuses the live session.
+        call::<Counting>(
+            &THREADS,
+            key.clone(),
+            make_spec(1, false),
+            (),
+            "getblockcount",
+            json!([]),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(OPENED.load(Ordering::SeqCst), 1);
+        // Changing strictness (only_pins) forces a reconnect.
+        call::<Counting>(
+            &THREADS,
+            key.clone(),
+            make_spec(1, true),
+            (),
+            "getblockcount",
+            json!([]),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(OPENED.load(Ordering::SeqCst), 2);
+        // Changing the certificate pin forces a reconnect.
+        call::<Counting>(
+            &THREADS,
+            key,
+            make_spec(2, true),
+            (),
+            "getblockcount",
+            json!([]),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(OPENED.load(Ordering::SeqCst), 3);
     }
 }
