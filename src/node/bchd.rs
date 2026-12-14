@@ -161,7 +161,15 @@ pub(crate) fn rpc_port(host: &str, grpc_port: u16) -> Option<u16> {
 }
 
 fn rpc_port_in(host: &str, grpc_port: u16, dirs: &[PathBuf]) -> Option<u16> {
-    let (_, conf) = local(host, grpc_port, dirs)?;
+    let (dir, conf) = local(host, grpc_port, dirs)?;
+    // bchd's defaults are known only when there is no bchd.conf at all (bchd
+    // then runs on its defaults) or it was read and names no listener. A
+    // bchd.conf that is there but cannot be read says nothing about the ports,
+    // and its certificate alone does not make the port below a gRPC one the
+    // JSON-RPC one: the endpoint stays read-only instead.
+    if dir.join("bchd.conf").exists() && Conf::read(&dir).is_none() {
+        return None;
+    }
     let default_rpc = || {
         GRPC_PORTS
             .iter()
@@ -360,6 +368,29 @@ mod tests {
 
         // Another computer has no bchd.conf here to read.
         assert_eq!(rpc_port_in("192.168.1.20", 8335, &[]), None);
+
+        // No bchd.conf at all: bchd runs on its defaults, so they stand.
+        let fresh = home_with(None, Some(PEM));
+        assert_eq!(
+            rpc_port_in("127.0.0.1", 8335, std::slice::from_ref(&fresh)),
+            Some(8334)
+        );
+        let _ = std::fs::remove_dir_all(fresh);
+
+        // A bchd.conf that exists but cannot be read leaves the port unknown,
+        // even beside a certificate on disk: bchd's defaults are not evidence
+        // of what it listens on. (A directory here stands in for a file the
+        // process cannot read; it works the same when the test runs as root.)
+        let unreadable = home_with(None, Some(PEM));
+        std::fs::create_dir_all(unreadable.join("bchd.conf")).unwrap();
+        for port in [8335, 8334, 18335] {
+            assert_eq!(
+                rpc_port_in("127.0.0.1", port, std::slice::from_ref(&unreadable)),
+                None,
+                "{port}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(unreadable);
     }
 
     #[test]

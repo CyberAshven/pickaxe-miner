@@ -101,7 +101,10 @@ accepts.
   name: a transport it names listens only where it says, and one it does not
   name keeps bchd's defaults (JSON-RPC 8334, 18334 and 48334, gRPC 8335,
   18335 and 48335). A listener that is not in `bchd.conf` is therefore not
-  assumed to be bchd's: the login would reach whatever holds that port.
+  assumed to be bchd's: the login would reach whatever holds that port. If
+  `bchd.conf` is there but cannot be read, no JSON-RPC port is assumed and
+  the gRPC URL carries no `#rpc=`: the certificate on disk says which bchd
+  answered, not which ports it listens on.
 - bchd on another computer: the setup's search reads the certificate bchd
   shows and saves its SHA-256 in the URL,
   `grpcs://192.168.1.20:8335#cert-sha256=HEX&rpc=8334`, and shows it.
