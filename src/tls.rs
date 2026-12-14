@@ -476,7 +476,10 @@ mod tests {
         let started = std::time::Instant::now();
         let result = peek_certificate("127.0.0.1", port, Duration::from_millis(150));
         let elapsed = started.elapsed();
-        assert!(result.is_err(), "{result:?}");
+        assert!(
+            result.is_err(),
+            "expected fragmented handshake to fail at the single deadline"
+        );
         assert!(
             elapsed < Duration::from_millis(600),
             "fragmented handshake exceeded single deadline: {elapsed:?}"
