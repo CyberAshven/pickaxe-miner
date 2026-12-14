@@ -2474,19 +2474,15 @@ fn capnp_call(
     }
 }
 
-fn json_rpc_call(
+fn json_rpc_http_request(
     target: &NodeRpcTarget,
     method: &str,
-    params: Value,
-    connect: Duration,
-    read: Duration,
-    credentials: Credentials,
-) -> Result<Value, String> {
-    let (auth, required_bchd_pin) = node_rpc_basic_auth_with_pin(target, credentials)?;
+    params: &Value,
+    auth: Option<&str>,
+) -> String {
     let host = &target.host;
     let port = target.port;
     let path = &target.path;
-
     let body = json!({"jsonrpc":"1.0","id":"pickaxe","method":method,"params":params}).to_string();
     let host_header = if host.contains(':') {
         format!("[{host}]")
@@ -2497,12 +2493,54 @@ fn json_rpc_call(
         "POST {path} HTTP/1.1\r\nHost: {host_header}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    if let Some(a) = auth.as_deref() {
+    if let Some(a) = auth {
         let b64 = simple_b64(a.as_bytes());
         req.push_str(&format!("Authorization: Basic {b64}\r\n"));
     }
     req.push_str("\r\n");
     req.push_str(&body);
+    req
+}
+
+fn json_rpc_exchange(stream: &mut dyn NodeRpcStream, req: &str) -> Result<Value, String> {
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
+
+    let mut resp = Vec::new();
+    stream
+        .read_to_end(&mut resp)
+        .map_err(|e| format!("read: {e}"))?;
+    let text = String::from_utf8_lossy(&resp);
+    let Some(idx) = text.find("\r\n\r\n") else {
+        return Err("malformed HTTP response".into());
+    };
+    // BCHN answers a wrong or missing login with HTTP 401 and no body.
+    if text.split_whitespace().nth(1) == Some("401") {
+        return Err(NODE_RPC_LOGIN_REFUSED.into());
+    }
+    let body = text[idx + 4..].trim();
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("json: {e}"))?;
+    if let Some(err) = v.get("error") {
+        if !err.is_null() {
+            return Err(format!("rpc error: {err}"));
+        }
+    }
+    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn json_rpc_call(
+    target: &NodeRpcTarget,
+    method: &str,
+    params: Value,
+    connect: Duration,
+    read: Duration,
+    credentials: Credentials,
+) -> Result<Value, String> {
+    let (auth, required_bchd_pin) = node_rpc_basic_auth_with_pin(target, credentials)?;
+    let req = json_rpc_http_request(target, method, &params, auth.as_deref());
+    let host = &target.host;
+    let port = target.port;
 
     let addr = (host.as_str(), port)
         .to_socket_addrs()
@@ -2528,30 +2566,7 @@ fn json_rpc_call(
     } else {
         Box::new(tcp_stream)
     };
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("write: {e}"))?;
-
-    let mut resp = Vec::new();
-    stream
-        .read_to_end(&mut resp)
-        .map_err(|e| format!("read: {e}"))?;
-    let text = String::from_utf8_lossy(&resp);
-    let Some(idx) = text.find("\r\n\r\n") else {
-        return Err("malformed HTTP response".into());
-    };
-    // BCHN answers a wrong or missing login with HTTP 401 and no body.
-    if text.split_whitespace().nth(1) == Some("401") {
-        return Err(NODE_RPC_LOGIN_REFUSED.into());
-    }
-    let body = text[idx + 4..].trim();
-    let v: Value = serde_json::from_str(body).map_err(|e| format!("json: {e}"))?;
-    if let Some(err) = v.get("error") {
-        if !err.is_null() {
-            return Err(format!("rpc error: {err}"));
-        }
-    }
-    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    json_rpc_exchange(stream.as_mut(), &req)
 }
 
 /// Base64-encodes credentials for the RPC authorization header.
@@ -4492,15 +4507,51 @@ mod gbt_tests {
         let cookies = vec![("192.168.1.20".to_owned(), 8332, cookie)];
 
         let remote_http = parse_node_rpc_target("http://192.168.1.20:8332").unwrap();
-        assert_eq!(
+        let (local_only_auth, _) =
             node_rpc_basic_auth_from(&remote_http, Credentials::LocalOnly, &cookies, &[], &[])
-                .unwrap(),
-            (None, None)
-        );
-        assert_eq!(
+                .unwrap();
+        assert_eq!(local_only_auth, None);
+        let (configured_auth, _) =
             node_rpc_basic_auth_from(&remote_http, Credentials::Configured, &cookies, &[], &[])
-                .unwrap(),
-            (Some("__cookie__:deadbeef".to_owned()), None)
+                .unwrap();
+        assert_eq!(configured_auth.as_deref(), Some("__cookie__:deadbeef"));
+
+        // Exercise the HTTP wire path for both modes and inspect the actual
+        // Authorization header received by the peer.
+        let send_wire = |auth: Option<&str>| -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body = r#"{"result":1,"error":null,"id":"pickaxe"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                raw
+            });
+            let req = json_rpc_http_request(&remote_http, "getblockcount", &json!([]), auth);
+            let mut client = TcpStream::connect(addr).unwrap();
+            assert_eq!(json_rpc_exchange(&mut client, &req).unwrap(), json!(1));
+            server.join().unwrap()
+        };
+        let probe_wire = send_wire(local_only_auth.as_deref());
+        assert!(
+            !probe_wire.to_ascii_lowercase().contains("authorization:"),
+            "{probe_wire}"
+        );
+        let configured_wire = send_wire(configured_auth.as_deref());
+        let expected_auth = format!(
+            "Authorization: Basic {}\r\n",
+            simple_b64(b"__cookie__:deadbeef")
+        );
+        assert!(
+            configured_wire.contains(&expected_auth),
+            "{configured_wire}"
         );
         // Same for a remote grpcs:// discovery probe (e.g. if Knuth fallback runs).
         let remote_grpcs = parse_node_rpc_target("grpcs://192.168.1.20:8332").unwrap();

@@ -157,17 +157,18 @@ fn is_unindexed_or_missing_tx(error: &str) -> bool {
 }
 
 /// Maximum number of recent blocks `node_raw_transaction` searches on
-/// `endpoint`. Knuth's typed gRPC and Cap'n Proto walk back at most
-/// `KNUTH_MAX_WALK` blocks from the tip (`KNUTH_MAX_WALK + 1` blocks total).
-fn recent_block_limit(endpoint: &str) -> u64 {
+/// `endpoint`. Typed Knuth (`capnp://`, or a gRPC endpoint whose `gettxout` is
+/// not offered) walks back at most `KNUTH_MAX_WALK` blocks from the tip
+/// (`KNUTH_MAX_WALK + 1` blocks total); local `grpc://` bchd keeps the full
+/// `NODE_RECENT_BLOCKS` range.
+fn recent_block_limit(endpoint: &str, gettxout_not_offered: bool) -> u64 {
     let scheme = endpoint
         .split_once("://")
         .map(|(scheme, _)| scheme.to_ascii_lowercase());
-    match scheme.as_deref() {
-        Some("grpc" | "capnp") => {
-            (crate::node::interface::KNUTH_MAX_WALK + 1).min(NODE_RECENT_BLOCKS)
-        }
-        _ => NODE_RECENT_BLOCKS,
+    if gettxout_not_offered || scheme.as_deref() == Some("capnp") {
+        (crate::node::interface::KNUTH_MAX_WALK + 1).min(NODE_RECENT_BLOCKS)
+    } else {
+        NODE_RECENT_BLOCKS
     }
 }
 
@@ -203,12 +204,16 @@ pub(crate) fn node_raw_transaction(endpoint: &str, txid: &str) -> Result<Option<
     let tip = rpc_call(endpoint, "getblockcount", json!([]))?
         .as_u64()
         .ok_or("getblockcount returned a non-number")?;
+    let mut gettxout_not_offered = false;
     for vout in 0..4u32 {
         let output = match rpc_call(endpoint, "gettxout", json!([txid, vout, false])) {
             Ok(output) => output,
             // Typed Knuth (gRPC / Cap'n Proto) does not offer gettxout yet:
             // skip the output probe and search recent blocks instead.
-            Err(error) if crate::node::interface::is_not_offered(&error) => break,
+            Err(error) if crate::node::interface::is_not_offered(&error) => {
+                gettxout_not_offered = true;
+                break;
+            }
             Err(error) => return Err(error),
         };
         let Some(confirmations) = output.get("confirmations").and_then(Value::as_u64) else {
@@ -222,7 +227,7 @@ pub(crate) fn node_raw_transaction(endpoint: &str, txid: &str) -> Result<Option<
             return Ok(Some(raw));
         }
     }
-    let recent_blocks = recent_block_limit(endpoint);
+    let recent_blocks = recent_block_limit(endpoint, gettxout_not_offered);
     for depth in 0..recent_blocks.min(tip + 1) {
         let hash = match rpc_call(endpoint, "getblockhash", json!([tip - depth])) {
             Ok(hash) => hash,
@@ -1352,26 +1357,31 @@ mod tests {
         ]);
         assert!(node_raw_transaction(&node, &txid).is_err());
         server.join().unwrap();
-        // Recent-block search depth matches each transport's walk limit, and a
-        // height-walk error stops cleanly with None.
+        // Recent-block search depth matches each transport's walk limit,
+        // preserving 24 blocks for local `grpc://` bchd while capping typed
+        // Knuth at 17 blocks, and a height-walk error stops cleanly with None.
         assert_eq!(
-            recent_block_limit("http://127.0.0.1:8332"),
+            recent_block_limit("http://127.0.0.1:8332", false),
             NODE_RECENT_BLOCKS
         );
         assert_eq!(
-            recent_block_limit("https://127.0.0.1:8334"),
+            recent_block_limit("https://127.0.0.1:8334", false),
             NODE_RECENT_BLOCKS
         );
         assert_eq!(
-            recent_block_limit("grpcs://127.0.0.1:8335"),
+            recent_block_limit("grpcs://127.0.0.1:8335", false),
             NODE_RECENT_BLOCKS
         );
         assert_eq!(
-            recent_block_limit("grpc://127.0.0.1:8332"),
+            recent_block_limit("grpc://127.0.0.1:8335", false),
+            NODE_RECENT_BLOCKS
+        );
+        assert_eq!(
+            recent_block_limit("grpc://127.0.0.1:8332", true),
             crate::node::interface::KNUTH_MAX_WALK + 1
         );
         assert_eq!(
-            recent_block_limit("capnp://127.0.0.1:8332"),
+            recent_block_limit("capnp://127.0.0.1:8332", false),
             crate::node::interface::KNUTH_MAX_WALK + 1
         );
         let (node, server) = scripted_node(vec![
