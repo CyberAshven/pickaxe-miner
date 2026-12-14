@@ -58,21 +58,30 @@ pub(super) fn call(
     if !offered {
         return Err(not_offered(method, "gRPC"));
     }
+    let env_token = std::env::var(GRPC_TOKEN_ENV)
+        .ok()
+        .filter(|_| super::uses_environment(&target.host, credentials));
+    // bchd.conf's gRPC token is loaded only over TLS and strictly pinned to
+    // that local bchd's rpc.cert (no system-CA fallback).
+    let bchd_token = if env_token.is_none() && tls {
+        super::bchd::grpc_token(&target.host, target.port)
+            .filter(|(_, pin)| target.pin.is_none_or(|explicit| explicit == *pin))
+    } else {
+        None
+    };
+    let required_bchd_pin = bchd_token.as_ref().map(|(_, pin)| *pin);
     let login = Login {
         basic: super::node_rpc_basic_auth(target, credentials)?,
         // The environment's token is for the operator's own node; a
         // discovery probe does not send it to an address it has not
         // authenticated (a local bchd's token still comes from its own
-        // bchd.conf, which is loopback only).
-        token: std::env::var(GRPC_TOKEN_ENV)
-            .ok()
-            .filter(|_| super::uses_environment(&target.host, credentials))
-            .or_else(|| super::bchd::grpc_token(&target.host, target.port)),
+        // bchd.conf, which is loopback only and pinned to rpc.cert).
+        token: env_token.or_else(|| bchd_token.map(|(token, _)| token)),
     };
     let spec = Spec {
         host: target.host.clone(),
         port: target.port,
-        tls: tls.then(|| target.tls_pins()),
+        tls: tls.then(|| target.tls_pins_with_required(required_bchd_pin)),
         connect,
     };
     let key = format!(
@@ -1417,18 +1426,21 @@ mod tests {
     }
 
     type ScriptedStep = Result<Vec<u8>, (i32, &'static str)>;
+    type AuthHeaderPair = (Option<String>, Option<String>);
 
     /// A scripted gRPC service returning queued `(grpc_status, message_or_bytes)`
-    /// responses in order, used to test bchd fallback and snapshot paths.
+    /// responses in order and recording each request's auth headers.
     #[derive(Clone)]
     struct Scripted {
         steps: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedStep>>>,
+        auth_headers: std::sync::Arc<std::sync::Mutex<Vec<AuthHeaderPair>>>,
     }
 
     impl Scripted {
         fn new(steps: Vec<ScriptedStep>) -> Self {
             Self {
                 steps: std::sync::Arc::new(std::sync::Mutex::new(steps.into())),
+                auth_headers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }
         }
     }
@@ -1462,7 +1474,21 @@ mod tests {
             std::task::Poll::Ready(Ok(()))
         }
 
-        fn call(&mut self, _: http::Request<tonic::body::Body>) -> Self::Future {
+        fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+            let authorization = request
+                .headers()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let token = request
+                .headers()
+                .get("authenticationtoken")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            self.auth_headers
+                .lock()
+                .unwrap()
+                .push((authorization, token));
             let next = self
                 .steps
                 .lock()
@@ -1673,5 +1699,60 @@ mod tests {
             .block_on(unstable.bchd("gettxout", &json!([txid, 0, true])))
             .unwrap_err();
         assert!(err.contains("tip changed"), "{err}");
+    }
+
+    #[test]
+    fn remote_grpc_probe_sends_no_auth_headers_even_on_knuth_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "pickaxe-grpc-probe-auth-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cookie = dir.join(".cookie");
+        std::fs::write(&cookie, "__cookie__:cafe").unwrap();
+        let cookies = vec![("192.168.1.20".to_owned(), 8335, cookie)];
+        let target = super::super::parse_node_rpc_target("grpcs://192.168.1.20:8335").unwrap();
+        let (basic, _) = super::super::node_rpc_basic_auth_from(
+            &target,
+            super::super::Credentials::LocalOnly,
+            &cookies,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(basic, None);
+
+        let knuth_chain = KnuthChain {
+            network: 1,
+            block_height: 10,
+            best_block_hash: vec![0x33; 32],
+            header_height: 10,
+        };
+        let service = Scripted::new(vec![
+            Err((Code::Unimplemented as i32, "unknown service pb.bchrpc")),
+            Ok(knuth_chain.encode_to_vec()),
+        ]);
+        let headers = service.auth_headers.clone();
+        let mut grpc = Grpc {
+            client: client(service),
+            service: Service::Bchd,
+            login: Login { basic, token: None },
+            network_seen: None,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // Mimic open()'s bchd -> Knuth Unimplemented fallback.
+        match runtime.block_on(grpc.probe()) {
+            Err(status) if status.code() == Code::Unimplemented => {
+                grpc.service = Service::Knuth;
+                runtime.block_on(grpc.probe()).unwrap();
+            }
+            other => panic!("expected Unimplemented fallback, got {other:?}"),
+        }
+        let seen = headers.lock().unwrap();
+        assert_eq!(seen.as_slice(), &[(None, None), (None, None)]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

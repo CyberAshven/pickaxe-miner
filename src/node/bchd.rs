@@ -20,7 +20,7 @@ pub(crate) const RPC_PORTS: [u16; 3] = [8334, 18334, 48334];
 pub(crate) const GRPC_PORTS: [u16; 3] = [8335, 18335, 48335];
 
 /// bchd's home folders (`bchutil.AppDataDir("bchd", false)`).
-fn home_dirs() -> Vec<PathBuf> {
+pub(crate) fn home_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -108,6 +108,7 @@ impl Conf {
     /// not name keeps bchd's defaults. A default port is therefore no
     /// evidence that bchd listens there: anything else on it would receive
     /// bchd's login.
+    #[cfg(test)]
     fn serves(&self, port: u16) -> bool {
         self.serves_rpc(port) || self.serves_grpc(port)
     }
@@ -161,25 +162,34 @@ fn local_matching(
     })
 }
 
-/// The local bchd whose files fit a node at `host:port`, with its folder.
-fn local(host: &str, port: u16, dirs: &[PathBuf]) -> Option<(PathBuf, Conf)> {
-    local_matching(host, dirs, |conf| conf.serves(port))
+/// The SHA-256 of the PEM certificate named by `conf` or `dir/rpc.cert`.
+fn cert_pin(dir: &Path, conf: &Conf) -> Option<[u8; 32]> {
+    let path = conf.rpccert.clone().unwrap_or_else(|| dir.join("rpc.cert"));
+    let pem = std::fs::read_to_string(path).ok()?;
+    let der = pem_certificate(&pem)?;
+    Some(crate::tls::certificate_sha256(&der))
 }
 
-/// The JSON-RPC login bchd.conf gives a bchd at `host:port` on this computer.
-pub(crate) fn login(host: &str, port: u16) -> Option<String> {
-    login_in(host, port, &home_dirs())
+/// The JSON-RPC login and required local certificate pin bchd.conf gives a
+/// bchd JSON-RPC listener at `host:port` on this computer.
+pub(crate) fn login_in(host: &str, port: u16, dirs: &[PathBuf]) -> Option<(String, [u8; 32])> {
+    let (dir, conf) = local_matching(host, dirs, |conf| conf.serves_rpc(port))?;
+    let pin = cert_pin(&dir, &conf)?;
+    Some((format!("{}:{}", conf.rpcuser?, conf.rpcpass?), pin))
 }
 
-fn login_in(host: &str, port: u16, dirs: &[PathBuf]) -> Option<String> {
-    let (_, conf) = local(host, port, dirs)?;
-    Some(format!("{}:{}", conf.rpcuser?, conf.rpcpass?))
+/// The gRPC token and required local certificate pin bchd.conf sets for a bchd
+/// gRPC listener at `host:port` on this computer.
+#[cfg(feature = "node-grpc")]
+pub(crate) fn grpc_token(host: &str, port: u16) -> Option<(String, [u8; 32])> {
+    grpc_token_in(host, port, &home_dirs())
 }
 
-/// The gRPC token bchd.conf sets for a bchd at `host:port` on this computer.
-pub(crate) fn grpc_token(host: &str, port: u16) -> Option<String> {
-    let (_, conf) = local(host, port, &home_dirs())?;
-    conf.grpcauthtoken
+#[cfg(any(feature = "node-grpc", test))]
+fn grpc_token_in(host: &str, port: u16, dirs: &[PathBuf]) -> Option<(String, [u8; 32])> {
+    let (dir, conf) = local_matching(host, dirs, |conf| conf.serves_grpc(port))?;
+    let pin = cert_pin(&dir, &conf)?;
+    Some((conf.grpcauthtoken?, pin))
 }
 
 /// The JSON-RPC port of the bchd at `host:grpc_port` on this computer: the
@@ -224,17 +234,27 @@ fn rpc_port_in(host: &str, grpc_port: u16, dirs: &[PathBuf]) -> Option<u16> {
     }
 }
 
-/// The SHA-256 of the rpc.cert of a bchd at `host:port` on this computer.
-pub(crate) fn certificate_pin(host: &str, port: u16) -> Option<[u8; 32]> {
-    certificate_pin_in(host, port, &home_dirs())
+/// The SHA-256 of the rpc.cert of a bchd JSON-RPC listener at `host:port` on
+/// this computer.
+pub(crate) fn rpc_certificate_pin(host: &str, port: u16) -> Option<[u8; 32]> {
+    certificate_pin_in(host, port, false, &home_dirs())
 }
 
-fn certificate_pin_in(host: &str, port: u16, dirs: &[PathBuf]) -> Option<[u8; 32]> {
-    let (dir, conf) = local(host, port, dirs)?;
-    let path = conf.rpccert.unwrap_or_else(|| dir.join("rpc.cert"));
-    let pem = std::fs::read_to_string(path).ok()?;
-    let der = pem_certificate(&pem)?;
-    Some(crate::tls::certificate_sha256(&der))
+/// The SHA-256 of the rpc.cert of a bchd gRPC listener at `host:port` on this
+/// computer.
+pub(crate) fn grpc_certificate_pin(host: &str, port: u16) -> Option<[u8; 32]> {
+    certificate_pin_in(host, port, true, &home_dirs())
+}
+
+fn certificate_pin_in(host: &str, port: u16, is_grpc: bool, dirs: &[PathBuf]) -> Option<[u8; 32]> {
+    let (dir, conf) = local_matching(host, dirs, |conf| {
+        if is_grpc {
+            conf.serves_grpc(port)
+        } else {
+            conf.serves_rpc(port)
+        }
+    })?;
+    cert_pin(&dir, &conf)
 }
 
 /// The first certificate in a PEM file, as DER.
@@ -327,21 +347,39 @@ mod tests {
     fn local_bchd_files_are_used_only_for_its_own_ports_here() {
         let dir = home_with(Some(CONF), Some(PEM));
         let dirs = [dir.clone()];
+        let expected_pin = crate::tls::certificate_sha256(&[0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(
-            login_in("127.0.0.1", 48334, &dirs).as_deref(),
-            Some("alice:secret")
+            login_in("127.0.0.1", 48334, &dirs),
+            Some(("alice:secret".to_owned(), expected_pin))
         );
+        // Transport-specific: JSON-RPC login never goes to a gRPC listener, and
+        // gRPC token never goes to a JSON-RPC listener.
+        assert_eq!(login_in("127.0.0.1", 48335, &dirs), None);
+        assert_eq!(
+            grpc_token_in("127.0.0.1", 48335, &dirs),
+            Some(("tok".to_owned(), expected_pin))
+        );
+        assert_eq!(grpc_token_in("127.0.0.1", 48334, &dirs), None);
         // This bchd.conf names its own listeners, so its login is not sent
         // to the default RPC port (another program may hold it).
         assert_eq!(login_in("localhost", 8334, &dirs), None);
         assert_eq!(login_in("192.168.1.20", 48334, &dirs), None);
         assert_eq!(login_in("127.0.0.1", 8332, &dirs), None);
-        let pin = certificate_pin_in("[::1]", 48335, &dirs).unwrap();
+        let pin = certificate_pin_in("[::1]", 48335, true, &dirs).unwrap();
+        assert_eq!(pin, expected_pin);
+        assert_eq!(certificate_pin_in("[::1]", 48335, false, &dirs), None);
+        assert_eq!(certificate_pin_in("10.0.0.5", 48335, true, &dirs), None);
+        // An unparseable rpc.cert cannot pin the peer, so no credentials load.
+        let bad_cert = home_with(Some(CONF), Some("not a pem certificate"));
         assert_eq!(
-            pin,
-            crate::tls::certificate_sha256(&[0, 1, 2, 3, 4, 5, 6, 7])
+            login_in("127.0.0.1", 48334, std::slice::from_ref(&bad_cert)),
+            None
         );
-        assert_eq!(certificate_pin_in("10.0.0.5", 48335, &dirs), None);
+        assert_eq!(
+            grpc_token_in("127.0.0.1", 48335, std::slice::from_ref(&bad_cert)),
+            None
+        );
+        let _ = std::fs::remove_dir_all(bad_cert);
         let _ = std::fs::remove_dir_all(dir);
     }
 
