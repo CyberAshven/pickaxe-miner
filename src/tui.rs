@@ -346,21 +346,48 @@ pub fn asic_serve_command(
     let joining = !upstream.is_empty() || own_p2pool;
     let solo = !joining && !public;
     let everywhere = |port: u16| std::net::SocketAddr::from(([0, 0, 0, 0], port));
+    // A public P2Pool node can accept prepared declarations.
+    let job_declaration = options
+        .job_declaration
+        .filter(|_| {
+            matches!(
+                server,
+                ServerSetup::JoinPool { .. } | ServerSetup::JoinP2Pool { .. }
+            )
+        })
+        .map(|mode| match mode {
+            crate::config::SavedDeclaration::Full => crate::cli::JobDeclarationMode::Full,
+            crate::config::SavedDeclaration::Coinbase => crate::cli::JobDeclarationMode::Coinbase,
+            crate::config::SavedDeclaration::FullRequired => {
+                crate::cli::JobDeclarationMode::FullRequired
+            }
+            crate::config::SavedDeclaration::CoinbaseRequired => {
+                crate::cli::JobDeclarationMode::CoinbaseRequired
+            }
+        });
     Some(crate::cli::StratumV2Command::Serve {
-        // What: the SV2 port a setup passes on: the node and pool modes'
-        // server, and Join a pool's door to the remote pool; an adapter
-        // without the door passes none and binds --sv1-listen alone.
-        // Why: --upstream with an explicit --listen opens the SV2 door, so
-        // a join setup passes the port only once its door is chosen;
-        // emitting it unconditionally would bind every join setup's
-        // default into a node this computer already runs.
+        // What: the SV2 port a setup passes on: wherever this server serves
+        // work of its own (solo, a public pool, a pool's P2Pool, Job
+        // Declaration at a pool), and Join a pool's door to the remote
+        // pool once it is opened. A join that only relays (a pool, a P2Pool
+        // node, your own P2Pool node) passes none and binds --sv1-listen
+        // alone.
+        // Why: an explicit --listen opens the SV2 door wherever this server
+        // relays work, so a join setup passes the port only once its door is
+        // chosen; emitting it unconditionally would open a door on every
+        // interface that nobody asked for. Under Job Declaration the server
+        // builds the jobs and its SV2 devices connect at this port, as
+        // before the door existed.
         // Look here if: a join setup passes --listen without wanting a
-        // door, or a serving mode stops passing it.
-        listen: if upstream.is_empty() || options.sv2_door {
-            Some(everywhere(options.sv2_port))
-        } else {
-            None
-        },
+        // door, or a serving mode (Job Declaration included) stops passing
+        // it.
+        // The door is the pool join's alone: a door chosen there and left
+        // set when the setup moves to your own P2Pool node opens nothing.
+        listen: (!joining
+            || public
+            || job_declaration.is_some()
+            || (options.sv2_door && !upstream.is_empty()))
+        .then(|| everywhere(options.sv2_port)),
         sv1_listen: Some(everywhere(options.sv1_port)),
         donation: None,
         upstream_user: upstream_user.filter(|_| !upstream.is_empty()),
@@ -395,27 +422,7 @@ pub fn asic_serve_command(
                 crate::config::SavedAccept::Coinbase => crate::cli::AcceptJobDeclaration::Coinbase,
                 crate::config::SavedAccept::Both => crate::cli::AcceptJobDeclaration::Both,
             }),
-        // A public P2Pool node can accept prepared declarations.
-        job_declaration: options
-            .job_declaration
-            .filter(|_| {
-                matches!(
-                    server,
-                    ServerSetup::JoinPool { .. } | ServerSetup::JoinP2Pool { .. }
-                )
-            })
-            .map(|mode| match mode {
-                crate::config::SavedDeclaration::Full => crate::cli::JobDeclarationMode::Full,
-                crate::config::SavedDeclaration::Coinbase => {
-                    crate::cli::JobDeclarationMode::Coinbase
-                }
-                crate::config::SavedDeclaration::FullRequired => {
-                    crate::cli::JobDeclarationMode::FullRequired
-                }
-                crate::config::SavedDeclaration::CoinbaseRequired => {
-                    crate::cli::JobDeclarationMode::CoinbaseRequired
-                }
-            }),
+        job_declaration,
         template_provider: Vec::new(),
         p2pool_prepare_api: options.p2pool_prepare_api.clone().filter(|_| {
             matches!(server, ServerSetup::JoinP2Pool { .. }) && options.job_declaration.is_some()
@@ -2966,18 +2973,20 @@ impl SetupFlow {
     }
 
     // The join adapter's SV2 door
-    // What: a setup that works at a remote pool (`--upstream`) serves no
-    // SV2 of its own until its door (`--listen`) is opened, so the SV2
-    // door row shows only for it.
-    // Why: every other mode binds its SV2 server always, and a toggle
+    // What: a setup that works at a remote pool (`--upstream`) without Job
+    // Declaration serves no SV2 of its own until its door (`--listen`) is
+    // opened, so the SV2 door row shows only for it.
+    // Why: every other mode binds its SV2 server always, Job Declaration
+    // at a pool included (the server builds the jobs there), and a toggle
     // there would have no effect.
-    // Look here if: the SV2 door row shows in a mode without an upstream,
-    // or stops showing for a pool join.
+    // Look here if: the SV2 door row shows in a mode without an upstream
+    // or under Job Declaration, or stops showing for a pool join.
     fn joins_remote_pool(&self) -> bool {
-        matches!(
-            self.server_setup(),
-            Some(ServerSetup::JoinPool { .. } | ServerSetup::JoinP2Pool { .. })
-        )
+        self.job_declaration.is_none()
+            && matches!(
+                self.server_setup(),
+                Some(ServerSetup::JoinPool { .. } | ServerSetup::JoinP2Pool { .. })
+            )
     }
 
     // Your own P2Pool's settings
@@ -3125,7 +3134,7 @@ impl SetupFlow {
             sv1_port: ports(options.sv1_port, DEFAULT_SV1_PORT),
             sv2_port: ports(options.sv2_port, DEFAULT_SV2_PORT),
             // The SV2 door is saved for a pool join with an address to
-            // join; your own P2Pool node opens its door anyway.
+            // join; your own P2Pool node has none.
             sv2_door: options.sv2_door && mode == SavedMode::AsicJoin && join.is_some(),
             start_difficulty: options.start_difficulty.filter(|_| asic),
             backups: if asic {
@@ -10510,6 +10519,71 @@ mod tests {
         reopened.apply_saved_server(Some(&saved));
         assert!(reopened.sv2_door);
         assert!(listen(&reopened).is_some());
+        // Under Job Declaration the server builds the jobs and binds its
+        // SV2 port, so the row is the plain SV2 port again.
+        setup.job_declaration = Some(crate::config::SavedDeclaration::Full);
+        assert_eq!(settings_kind(&setup, SettingsRow::Sv2Port), ItemKind::Text);
+    }
+
+    // What: which setups pass --listen: every mode that serves work of
+    // its own (solo, a public pool, a pool's P2Pool, Job Declaration at a
+    // pool or a P2Pool node) on the SV2 port on every interface; a join
+    // that only relays (a pool, a P2Pool node, your own P2Pool node)
+    // only once its door is open, and your own P2Pool node never, even
+    // with a door left set from a pool join.
+    // Why: an explicit --listen opens a door wherever the server relays,
+    // so passing it where nobody asked binds an SV2 port on every
+    // interface; and a Job Declaration join that lost it would serve its
+    // SV2 devices on 127.0.0.1:3336 only.
+    // Look here if: a setup's SV2 port binds without being asked to, or a
+    // serving mode stops binding it.
+    #[test]
+    fn only_serving_modes_and_an_open_door_pass_the_sv2_port() {
+        let fee: crate::donation::bch::BchDonation = "1".parse().unwrap();
+        let listen = |server: &ServerSetup, door: bool, declaring: bool| {
+            let options = ServerOptions {
+                sv2_port: 3344,
+                sv2_door: door,
+                job_declaration: declaring.then_some(crate::config::SavedDeclaration::Full),
+                ..ServerOptions::default()
+            };
+            match asic_serve_command(server, &options) {
+                Some(crate::cli::StratumV2Command::Serve { listen, .. }) => listen,
+                other => panic!("not an ASIC server: {other:?}"),
+            }
+        };
+        let port = Some(std::net::SocketAddr::from(([0, 0, 0, 0], 3344)));
+        let join_pool = ServerSetup::JoinPool {
+            address: "pool.example:3336".into(),
+            key: "KEY".into(),
+        };
+        let join_p2pool = ServerSetup::JoinP2Pool {
+            address: "p2pool.example:3361".into(),
+            key: "KEY".into(),
+            identity: "bchtest:q…,p2p=tp2pool:…".into(),
+        };
+        let public = ServerSetup::Public {
+            fee,
+            mode: crate::donation::bch::FeeMode::Coinbase,
+            address: None,
+            tag: None,
+        };
+        let p2pool_pool = ServerSetup::P2PoolPool {
+            fee,
+            address: None,
+            tag: None,
+            standalone: false,
+        };
+        for serving in [&ServerSetup::Solo, &public, &p2pool_pool] {
+            assert_eq!(listen(serving, false, false), port, "{serving:?}");
+        }
+        for join in [&join_pool, &join_p2pool] {
+            assert_eq!(listen(join, false, false), None, "{join:?}");
+            assert_eq!(listen(join, true, false), port, "{join:?}");
+            assert_eq!(listen(join, false, true), port, "{join:?}");
+        }
+        assert_eq!(listen(&ServerSetup::OwnP2Pool, false, false), None);
+        assert_eq!(listen(&ServerSetup::OwnP2Pool, true, false), None);
     }
 
     // What: serving templates is an Advanced row of solo and ASIC-pool

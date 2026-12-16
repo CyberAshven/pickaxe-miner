@@ -1413,12 +1413,13 @@ impl SavedServer {
         }
         // A pool join's SV2 door: only its adapter (`--upstream`) takes
         // one, and without it no SV2 listener binds, so its ports need
-        // not differ.
+        // not differ. Under Job Declaration the server builds the jobs
+        // and binds its SV2 port, door or not.
         let adapter = self.mode == SavedMode::AsicJoin && !join.is_empty();
         if self.sv2_door && !adapter {
             return Err("only a pool join opens the SV2 door".into());
         }
-        let doorless = adapter && !self.sv2_door;
+        let doorless = adapter && !self.sv2_door && self.job_declaration.is_none();
         if !doorless && self.sv1_port.unwrap_or(3333) == self.sv2_port.unwrap_or(3336) {
             return Err("the SV1 and SV2 ports must differ".into());
         }
@@ -3127,10 +3128,11 @@ mod tests {
         assert!(text.contains("\"sv2_door\":true"), "{text}");
         let back: SavedConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(back.server, Some(door));
-        // Without the door no SV2 listener binds in a join, so its
-        // ports may match.
+        // Without the door and without Job Declaration no SV2 listener
+        // binds in a join, so its ports may match.
         with(SavedServer {
             sv1_port: Some(3336),
+            job_declaration: None,
             ..joining.clone()
         })
         .validate()
@@ -3231,6 +3233,14 @@ mod tests {
                     ..joining.clone()
                 },
                 "the open door on the SV1 port",
+            ),
+            (
+                // Job Declaration's server binds its SV2 port, door or not.
+                SavedServer {
+                    sv1_port: Some(3336),
+                    ..joining.clone()
+                },
+                "a Job Declaration join's SV1 port on its SV2 port",
             ),
             (
                 SavedServer {

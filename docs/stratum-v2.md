@@ -165,9 +165,11 @@ pickaxe_miner stratum-v2 serve --chipnet --config chipnet.json --sv1-listen 127.
 
 `check-node` is read-only and prints a redacted template summary. `serve`
 binds to `127.0.0.1:3336` unless `--listen IP:PORT` selects a LAN interface.
-With `--upstream` it binds nothing by default: one of `--listen` and
+With `--upstream` it binds no SV2 port by default: one of `--listen` and
 `--sv1-listen` is required there, and `--listen` opens the SV2 door
-([pool mode](#pool-mode-your-devices-at-a-remote-sv2-pool)).
+([pool mode](#pool-mode-your-devices-at-a-remote-sv2-pool)). With
+`--job-declaration` the server builds the jobs from your node, so it binds
+`127.0.0.1:3336` or `--listen` as in solo mining, and no door opens.
 The dashboard opens on a workers table, laid out like a pool's worker list: one
 row per device with its label, status, rate over 5 minutes and over
 1 hour, the device's own report, accepted and rejected shares, reject rate, last
