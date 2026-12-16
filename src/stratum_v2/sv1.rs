@@ -784,7 +784,7 @@ fn negotiate_merge(send: &mut Sender, receive: &mut Receiver) -> Result<bool, St
 /// address of its own) is never asked again without it: there its
 /// operator's address would own the device's shares.
 /// Look here if: devices are refused at a P2Pool node, or loop on refusals.
-fn p2pool_retry_identity(identity: &str, code: Option<&str>) -> Option<String> {
+pub(super) fn p2pool_retry_identity(identity: &str, code: Option<&str>) -> Option<String> {
     match code? {
         "share-address-required" if !identity.contains(',') => {
             // `<payout>[.<worker>]`: CashAddrs have no dot.

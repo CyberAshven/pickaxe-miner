@@ -182,7 +182,18 @@ fn serve(
         return Err(failure);
     };
     down_send.send(reply)?;
-    let mut relay = Relay::new(upstream.miners, upstream.donation.clone());
+    // What: the identity channels open under where this upstream names no
+    // per-miner logins (a remote pool): the `--upstream-user` or payout
+    // address the SV1 adapter opens its own channels with there.
+    // Why: a device's typed username is no account at the remote pool, so
+    // its channel would be refused there while the SV1 devices mine.
+    // Look here if: a --upstream run's SV2 channels are refused while its
+    // SV1 devices are accepted.
+    let mut relay = Relay::new(
+        upstream.miners,
+        upstream.identity.clone(),
+        upstream.donation.clone(),
+    );
     let mut ticked = Instant::now();
     let result = (|| {
         while !stop.load(Ordering::Relaxed) {
