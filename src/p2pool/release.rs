@@ -923,7 +923,7 @@ pub(crate) mod tests {
     const BUNDLE_URL: &str = "https://example.test/SHA256SUMS.txt.sigstore.json";
     const RELEASE_JSON_URL: &str = "https://example.test/release.json";
 
-    fn feed_release(digest: Option<[u8; 32]>, signed: bool) -> Release {
+    pub(crate) fn feed_release(digest: Option<[u8; 32]>, signed: bool) -> Release {
         let name = asset_name().unwrap_or("p2poolv2_node.tar.xz");
         Release {
             tag: "v0.0.2".into(),

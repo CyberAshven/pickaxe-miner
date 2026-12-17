@@ -268,16 +268,21 @@ pub fn authority_texts(secret: &[u8; 32]) -> Result<(String, String), String> {
 
 impl Plan {
     fn files(&self) -> (PathBuf, PathBuf, PathBuf) {
+        (
+            self.home.join(format!("{}.toml", self.network.as_str())),
+            self.store_path(),
+            self.home.join("logs"),
+        )
+    }
+
+    /// P2Pool's share-chain store for this network and share chain.
+    pub fn store_path(&self) -> PathBuf {
         let name = format!(
             "{}-{}",
             self.network.as_str(),
             self.settings.share_chain.as_str()
         );
-        (
-            self.home.join(format!("{}.toml", self.network.as_str())),
-            self.home.join(format!("store-{name}.db")),
-            self.home.join("logs"),
-        )
+        self.home.join(format!("store-{name}.db"))
     }
 
     /// Where devices of this computer's ASIC server reach P2Pool: SV2 with
