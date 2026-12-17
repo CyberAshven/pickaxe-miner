@@ -161,6 +161,18 @@ trying them. Nothing is checked on a timer while mining.
 no peers dialed, the P2P port on `127.0.0.1` only so discovery cannot link
 another server in, and no waiting for a share chain.
 
+**Tor-only:** when the node runs with `-onlynet=onion`, start Pickaxe with
+`PICKAXE_P2POOL_ONLYNET=onion` and P2Pool follows it, so it does not show
+your IP address. P2Pool then listens on `127.0.0.1` only (Tor forwards
+inbound onion streams to it) and its configuration gets `onlynet =
+["onion"]` and `tor_control`, which is `127.0.0.1:9051` unless
+`PICKAXE_TOR_CONTROL` names another address. When `PICKAXE_PROXY` is set
+(`socks5h://127.0.0.1:9050`), it is written as `tor_proxy`; without it,
+P2Pool dials through its own onion service once the control port answers.
+The control port password, if there is one, goes in `PICKAXE_TOR_PASSWORD`
+and reaches P2Pool as `P2POOL_NETWORK__TOR_PASSWORD`, never in the file.
+Any other value of `PICKAXE_P2POOL_ONLYNET` is refused.
+
 `pickaxe p2pool peers` lists the three lists with each entry's last check;
 `pickaxe p2pool status` shows their counts; the screen's Chain line says
 "alone (standalone)" or how many peers the start dials, and "no seeds yet"

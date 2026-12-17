@@ -52,6 +52,9 @@ pub struct Plan {
     /// dialed and the P2P port on this computer only, so no other server
     /// links in. False (linked, P2Pool v2) from `plan()`; set it after.
     pub standalone: bool,
+    /// Set when the node is Tor-only: P2Pool then reaches peers only over
+    /// Tor. `None` from `plan()`; `OwnNode::start` sets it.
+    pub tor: Option<TorOnly>,
     /// The peers this start dials, checked once (`dial_peers`).
     pub(super) dial: OnceLock<Vec<String>>,
 }
@@ -203,8 +206,49 @@ pub fn plan(
         node_p2p,
         operator: None,
         standalone: false,
+        tor: None,
         dial: OnceLock::new(),
     })
+}
+
+/// P2Pool reaching its peers only over Tor, for a node that runs
+/// `-onlynet=onion`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorOnly {
+    /// Tor's control port, `HOST:PORT`, where P2Pool makes its onion service.
+    pub control: String,
+    /// The control port's password, passed in the environment only.
+    pub password: Option<String>,
+    /// Tor's SOCKS5 address, `HOST:PORT`; without it P2Pool dials through its
+    /// own onion service once the control port answers.
+    pub proxy: Option<String>,
+}
+
+/// The Tor-only setting from the environment (`get` reads one variable):
+/// `PICKAXE_P2POOL_ONLYNET=onion` turns it on, `PICKAXE_TOR_CONTROL`
+/// (default `127.0.0.1:9051`), `PICKAXE_TOR_PASSWORD` and `PICKAXE_PROXY`
+/// complete it. Unset or empty `PICKAXE_P2POOL_ONLYNET` gives `None`.
+pub fn tor_only_from_env(get: impl Fn(&str) -> Option<String>) -> Result<Option<TorOnly>, String> {
+    let value = |key: &str| {
+        get(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let Some(onlynet) = value("PICKAXE_P2POOL_ONLYNET") else {
+        return Ok(None);
+    };
+    if !onlynet.eq_ignore_ascii_case("onion") {
+        return Err(format!(
+            "PICKAXE_P2POOL_ONLYNET={onlynet}: P2Pool supports only onion here"
+        ));
+    }
+    let proxy = crate::http::proxy_from(get(crate::http::PROXY_ENV).as_deref())?
+        .map(|proxy| proxy.address());
+    Ok(Some(TorOnly {
+        control: value("PICKAXE_TOR_CONTROL").unwrap_or_else(|| "127.0.0.1:9051".to_owned()),
+        password: value("PICKAXE_TOR_PASSWORD"),
+        proxy,
+    }))
 }
 
 /// The SV2 authority key pair in the reference implementation's text form,
@@ -267,7 +311,8 @@ impl Plan {
             .join(", ");
         // Standalone, the P2P port takes no other server: discovery could
         // otherwise link one in.
-        let listen = if self.standalone {
+        // Tor-only, Tor forwards the onion service's streams here.
+        let listen = if self.standalone || self.tor.is_some() {
             "127.0.0.1"
         } else {
             "0.0.0.0"
@@ -279,7 +324,7 @@ impl Plan {
 [network]
 listen_address = \"/ip4/{listen}/tcp/{P2P_PORT}\"
 dial_peers = [{peers}]
-max_pending_incoming = 10
+{tor}max_pending_incoming = 10
 max_pending_outgoing = 10
 max_established_incoming = 50
 max_established_outgoing = 50
@@ -328,6 +373,7 @@ hostname = \"127.0.0.1\"
 port = {API_PORT}
 ",
             tag = self.tag,
+            tor = self.tor_lines(),
             store = path(&store),
             bootstrap = toml_string(&self.bootstrap_address),
             donation_address = toml_string(donation_address(self.network)),
@@ -342,6 +388,22 @@ port = {API_PORT}
             log = path(&logs.join(format!("{}.log", self.network.as_str()))),
             stats = path(&logs.join(format!("stats-{}", self.network.as_str()))),
         ))
+    }
+
+    /// The `[network]` lines of a Tor-only plan, each ending in a newline;
+    /// empty otherwise. The control password is not here (`environment`).
+    fn tor_lines(&self) -> String {
+        let Some(tor) = &self.tor else {
+            return String::new();
+        };
+        let mut lines = format!(
+            "onlynet = [\"onion\"]\ntor_control = {}\n",
+            toml_string(&tor.control)
+        );
+        if let Some(proxy) = &tor.proxy {
+            lines.push_str(&format!("tor_proxy = {}\n", toml_string(proxy)));
+        }
+        lines
     }
 
     /// The `[stratum]` lines after the ZMQ address: the
@@ -387,6 +449,9 @@ port = {API_PORT}
         let (user, password) = self.login.clone().unwrap_or_default();
         env.push(("P2POOL_BITCOINRPC__USERNAME".into(), user));
         env.push(("P2POOL_BITCOINRPC__PASSWORD".into(), password));
+        if let Some(password) = self.tor.as_ref().and_then(|tor| tor.password.clone()) {
+            env.push(("P2POOL_NETWORK__TOR_PASSWORD".into(), password));
+        }
         Ok(env)
     }
 
@@ -965,6 +1030,7 @@ mod tests {
             node_p2p: None,
             operator: None,
             standalone: false,
+            tor: None,
             dial: OnceLock::new(),
         }
     }
@@ -1095,6 +1161,110 @@ mod tests {
             .set(dial.iter().map(|peer| (*peer).to_owned()).collect())
             .unwrap();
         plan
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        move |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    // What: PICKAXE_P2POOL_ONLYNET=onion makes a Tor-only plan from the
+    // control address, password and proxy; unset it gives none, and any
+    // other network is refused.
+    // Look here if: tor_only_from_env changes.
+    #[test]
+    fn tor_only_from_env_reads_onion_control_password_and_proxy() {
+        let all = env_of(&[
+            ("PICKAXE_P2POOL_ONLYNET", "onion"),
+            ("PICKAXE_TOR_CONTROL", "127.0.0.1:9151"),
+            ("PICKAXE_TOR_PASSWORD", "secret"),
+            ("PICKAXE_PROXY", "socks5h://127.0.0.1:9050"),
+        ]);
+        assert_eq!(
+            tor_only_from_env(all).unwrap(),
+            Some(TorOnly {
+                control: "127.0.0.1:9151".into(),
+                password: Some("secret".into()),
+                proxy: Some("127.0.0.1:9050".into()),
+            })
+        );
+        let bare = tor_only_from_env(env_of(&[("PICKAXE_P2POOL_ONLYNET", " Onion ")])).unwrap();
+        assert_eq!(
+            bare,
+            Some(TorOnly {
+                control: "127.0.0.1:9051".into(),
+                password: None,
+                proxy: None,
+            })
+        );
+        assert_eq!(tor_only_from_env(env_of(&[])).unwrap(), None);
+        assert_eq!(
+            tor_only_from_env(env_of(&[("PICKAXE_P2POOL_ONLYNET", "")])).unwrap(),
+            None
+        );
+        let error = tor_only_from_env(env_of(&[("PICKAXE_P2POOL_ONLYNET", "i2p")])).unwrap_err();
+        assert!(error.contains("only onion"), "{error}");
+        let error = tor_only_from_env(env_of(&[
+            ("PICKAXE_P2POOL_ONLYNET", "onion"),
+            ("PICKAXE_PROXY", "http://x:1"),
+        ]))
+        .unwrap_err();
+        assert!(error.contains("PICKAXE_PROXY"), "{error}");
+    }
+
+    // What: a Tor-only plan listens on this computer only, writes onlynet
+    // and the Tor control and proxy addresses, and passes the control
+    // password in the environment, never in the file.
+    // Look here if: the [network] table or environment() changes.
+    #[test]
+    fn a_tor_only_plan_writes_onlynet_and_tor_control_and_keeps_the_password_out_of_the_file() {
+        let home = PathBuf::from("/tmp/p2pool");
+        let mut plan = dialing(plan_for(&home, vec![], None), &[]);
+        plan.tor = Some(TorOnly {
+            control: "127.0.0.1:9151".into(),
+            password: Some("tor-control-pw".into()),
+            proxy: Some("127.0.0.1:9050".into()),
+        });
+        let toml = plan.config_toml().unwrap();
+        for line in [
+            "listen_address = \"/ip4/127.0.0.1/tcp/6860\"",
+            "onlynet = [\"onion\"]",
+            "tor_control = \"127.0.0.1:9151\"",
+            "tor_proxy = \"127.0.0.1:9050\"",
+        ] {
+            assert!(toml.contains(line), "{line}:\n{toml}");
+        }
+        assert!(!toml.contains("tor-control-pw"), "{toml}");
+        assert!(plan.environment().unwrap().contains(&(
+            "P2POOL_NETWORK__TOR_PASSWORD".to_owned(),
+            "tor-control-pw".to_owned()
+        )));
+        plan.tor.as_mut().unwrap().proxy = None;
+        assert!(!plan.config_toml().unwrap().contains("tor_proxy"));
+    }
+
+    #[test]
+    fn a_plan_without_tor_writes_no_onlynet() {
+        let home = PathBuf::from("/tmp/p2pool");
+        let plan = dialing(plan_for(&home, vec![], None), &[]);
+        let toml = plan.config_toml().unwrap();
+        for absent in ["onlynet", "tor_control", "tor_proxy"] {
+            assert!(!toml.contains(absent), "{absent}:\n{toml}");
+        }
+        assert!(toml.contains("/ip4/0.0.0.0/tcp/6860"), "{toml}");
+        assert!(plan
+            .environment()
+            .unwrap()
+            .iter()
+            .all(|(key, _)| key != "P2POOL_NETWORK__TOR_PASSWORD"));
     }
 
     #[test]

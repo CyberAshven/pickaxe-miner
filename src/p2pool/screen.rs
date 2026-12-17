@@ -862,6 +862,7 @@ mod tests {
             node_p2p: None,
             operator: None,
             standalone: false,
+            tor: None,
             dial: std::sync::OnceLock::new(),
         };
         let view = View {
