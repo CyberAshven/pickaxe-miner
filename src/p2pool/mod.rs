@@ -8,6 +8,7 @@
 /// (`crate::update`) share it, so it lives at the crate's top.
 pub use crate::http;
 #[cfg(feature = "stratum-v2")]
+pub mod feed;
 pub mod jd;
 pub mod launch;
 pub mod own;

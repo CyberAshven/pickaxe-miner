@@ -1053,6 +1053,7 @@ mod tests {
             sha256: String::new(),
             installed_at: 0,
             signed: false,
+            store_format: None,
             previous: None,
         };
         let mut cfg = RuntimeConfig {
