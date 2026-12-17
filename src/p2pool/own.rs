@@ -4,7 +4,7 @@
 //! light and your node's.
 use super::launch::{self, Light, Supervisor};
 use super::screen::{node_light, prepare, NodeWatch, Update};
-use super::{home, Settings};
+use super::{home, owner, Settings};
 use crate::config::RuntimeConfig;
 use std::path::Path;
 
@@ -34,6 +34,8 @@ pub struct OwnNode {
     pub update_note: Option<String>,
     /// P2Pool runs alone on its own share chain.
     pub standalone: bool,
+    /// Held while P2Pool runs; declared last so the child stops first.
+    _owner: owner::OwnerLock,
 }
 
 impl OwnNode {
@@ -54,6 +56,8 @@ impl OwnNode {
             .map(launch::validate_node_p2p)
             .transpose()?;
         let home = home(config_path);
+        let owner_lock =
+            owner::take(&home, owner::process_kind()).map_err(|error| error.message())?;
         let settings = Settings::load(&home)?;
         let (installed, update) = prepare(&home, &settings, false)?;
         let mut plan = launch::plan(cfg, &home, &installed, &settings)?;
@@ -86,6 +90,7 @@ impl OwnNode {
             },
             supervisor: Supervisor::start(plan.command()?, Some(launch::API_PORT)),
             node: NodeWatch::start(node, cfg.network),
+            _owner: owner_lock,
         })
     }
 

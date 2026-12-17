@@ -426,6 +426,8 @@ fn run(
     standalone: bool,
 ) -> Result<(), String> {
     let home = home(config_path);
+    let _owner = super::owner::take(&home, super::owner::OwnerKind::Terminal)
+        .map_err(|error| error.message())?;
     let mut settings = Settings::load(&home)?;
     let (mut installed, mut update) = prepare(&home, &settings, no_update)?;
     let node = cfg

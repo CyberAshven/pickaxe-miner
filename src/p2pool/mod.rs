@@ -12,6 +12,7 @@ pub mod feed;
 pub mod jd;
 pub mod launch;
 pub mod own;
+pub mod owner;
 pub mod peers;
 pub mod release;
 pub mod screen;
