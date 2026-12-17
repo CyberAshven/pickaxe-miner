@@ -13,8 +13,12 @@ pub trait Target: Send + Sync {
     fn api_answered(&self) -> bool;
     fn state(&self) -> State;
     /// Stops the current child gracefully, runs `between` (the store
-    /// move), then starts `installed`. When `between` or the new start
-    /// fails, the previous version is started again and the error returned.
+    /// move), then starts `installed`. When `between` or writing the new
+    /// configuration fails, the previous version is started again and the
+    /// error returned. A new binary that cannot run is not caught here: the
+    /// supervisor keeps retrying it, and the caller's health check
+    /// (`api_answered`) decides whether to roll back. After `Slot::stop` it
+    /// returns an error and runs nothing.
     fn replace(
         &self,
         installed: Installed,
@@ -34,6 +38,8 @@ pub struct Slot {
     /// One replace at a time; `state()` and the others stay answerable
     /// while it waits for the old child to stop.
     replacing: Mutex<()>,
+    /// Set by `stop`, read under `replacing`: a stopped slot stays closed.
+    stopped: Mutex<bool>,
 }
 
 impl Slot {
@@ -47,12 +53,15 @@ impl Slot {
             api_port,
             supervisor: Mutex::new(Some(supervisor)),
             replacing: Mutex::new(()),
+            stopped: Mutex::new(false),
         }))
     }
 
-    /// Stops the child gracefully and leaves the slot empty.
+    /// Stops the child gracefully and closes the slot for good: a later
+    /// `replace` fails and starts nothing.
     pub fn stop(&self) {
         let _replacing = lock(&self.replacing);
+        *lock(&self.stopped) = true;
         let supervisor = lock(&self.supervisor).take();
         if let Some(supervisor) = supervisor {
             supervisor.stop();
@@ -89,6 +98,9 @@ impl Target for Slot {
         between: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), String> {
         let _replacing = lock(&self.replacing);
+        if *lock(&self.stopped) {
+            return Err("P2Pool is stopping".into());
+        }
         let old = lock(&self.plan).clone();
         // Stopping joins the supervise thread, which ends the child with
         // SIGTERM and a kill after the grace.
@@ -161,10 +173,11 @@ mod tests {
         }
     }
 
-    fn command(dir: &Path, program: PathBuf) -> Command {
+    /// Runs the script through `/bin/sh` (see the ETXTBSY note above).
+    fn sh_command(dir: &Path, script: PathBuf) -> Command {
         Command {
-            program,
-            args: vec![],
+            program: "/bin/sh".into(),
+            args: vec![script.display().to_string()],
             env: vec![],
             dir: dir.to_owned(),
             learner: None,
@@ -214,7 +227,7 @@ mod tests {
     fn stop_sends_term_and_waits_for_the_child_to_exit() {
         let dir = test_dir("slot-term");
         let binary = well_behaved(&dir, "p2poolv2");
-        let supervisor = Supervisor::start(command(&dir, binary), None);
+        let supervisor = Supervisor::start(sh_command(&dir, binary), None);
         wait_for(&dir.join("p2poolv2.start"));
         let began = Instant::now();
         supervisor.stop();
@@ -238,7 +251,13 @@ mod tests {
                 started.display()
             ),
         );
-        let mut child = std::process::Command::new(&binary).spawn().unwrap();
+        // Run through sh: the written script is never exec'd directly, so
+        // a descriptor another test thread's fork holds cannot make the
+        // exec fail with "Text file busy".
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg(&binary)
+            .spawn()
+            .unwrap();
         wait_for(&started);
         let began = Instant::now();
         crate::p2pool::launch::terminate(&mut child, Duration::from_millis(300));
@@ -271,7 +290,7 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let supervisor = Supervisor::start(command(&dir, binary), Some(port));
+        let supervisor = Supervisor::start(sh_command(&dir, binary), Some(port));
         wait_for(&dir.join("p2poolv2.start"));
         std::thread::sleep(Duration::from_secs(1));
         assert!(!supervisor.api_answered());
@@ -310,6 +329,33 @@ mod tests {
     // What: when `between` fails, the old version starts again.
     // Why: the running version must not stay down after a failed move.
     // Look here if: the slot is empty or reports the new version.
+    // What: after stop, replace fails and runs neither `between` nor a start.
+    // Why: shutdown must not move the store or start P2Pool again.
+    // Look here if: `between` ran or the new marker file exists.
+    #[test]
+    fn replace_after_stop_fails_and_starts_nothing() {
+        let dir = test_dir("slot-after-stop");
+        let old = well_behaved(&dir, "old");
+        let new = well_behaved(&dir, "new");
+        let slot = Slot::start(plan(&dir, old.clone()), installed("v1", old), 1).unwrap();
+        wait_for(&dir.join("old.start"));
+        slot.stop();
+        let mut called = false;
+        let error = slot
+            .replace(installed("v2", new), &mut || {
+                called = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error, "P2Pool is stopping");
+        assert!(!called);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!dir.join("new.start").exists());
+        assert_eq!(slot.state(), State::Stopped);
+        assert_eq!(slot.installed().tag, "v1");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_failed_between_starts_the_previous_version_again() {
         let dir = test_dir("slot-between-fails");
