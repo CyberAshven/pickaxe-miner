@@ -63,7 +63,7 @@ impl OwnNode {
         let mut plan = launch::plan(cfg, &home, &installed, &settings)?;
         plan.operator = options.operator.clone();
         plan.standalone = options.standalone;
-        plan.tor = launch::tor_only_from_env(|key| std::env::var(key).ok())?;
+        plan.with_tor_from_env()?;
         if node_p2p.is_some() {
             plan.node_p2p = node_p2p;
         }

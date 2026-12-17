@@ -306,6 +306,14 @@ impl Plan {
         })
     }
 
+    /// Sets `tor` from the environment (`tor_only_from_env`). Every entry
+    /// that starts P2Pool calls it right after `plan()`, before anything
+    /// reads `dial_peers`, `config_toml` or `command`.
+    pub fn with_tor_from_env(&mut self) -> Result<(), String> {
+        self.tor = tor_only_from_env(|key| std::env::var(key).ok())?;
+        Ok(())
+    }
+
     /// P2Pool's config.toml. Secrets stay out of it: the SV2 secret key and
     /// the node's login go in the environment (`environment`). Linked, its
     /// peers are `dial_peers`, checked at the first call.

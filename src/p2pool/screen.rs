@@ -441,6 +441,7 @@ fn run(
     loop {
         let mut plan = launch::plan(cfg, &home, &installed, &settings)?;
         plan.standalone = standalone;
+        plan.with_tor_from_env()?;
         let supervisor = Supervisor::start(plan.command()?, Some(launch::API_PORT));
         let view = View {
             network: cfg.network,
