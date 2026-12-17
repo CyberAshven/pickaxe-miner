@@ -16,6 +16,7 @@ pub mod owner;
 pub mod peers;
 pub mod release;
 pub mod screen;
+pub mod slot;
 pub mod view;
 
 use serde::{Deserialize, Serialize};

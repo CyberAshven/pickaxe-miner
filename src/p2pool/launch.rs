@@ -23,6 +23,8 @@ pub const API_PORT: u16 = 46860;
 const RESTART_DELAYS: [u64; 4] = [5, 10, 30, 60];
 /// Running this long resets the pause.
 const STABLE: Duration = Duration::from_secs(60);
+/// How long P2Pool gets to stop after SIGTERM before it is killed.
+pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// Log lines kept for the screen.
 const LOG_LINES: usize = 200;
 
@@ -721,6 +723,8 @@ struct Shared {
     seen: Seen,
     running_since: Option<Instant>,
     restarts: u32,
+    /// `/health` answered since the last spawn.
+    api_answered: bool,
 }
 
 /// Runs P2Pool, starts it again when it exits, and keeps its state.
@@ -741,6 +745,7 @@ impl Supervisor {
             seen: Seen::default(),
             running_since: None,
             restarts: 0,
+            api_answered: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let restart = Arc::new(AtomicBool::new(false));
@@ -774,6 +779,11 @@ impl Supervisor {
 
     pub fn restarts(&self) -> u32 {
         self.lock().restarts
+    }
+
+    /// True once P2Pool's `/health` answered since the last spawn.
+    pub fn api_answered(&self) -> bool {
+        self.lock().api_answered
     }
 
     /// The newest `count` lines P2Pool printed, oldest first.
@@ -897,6 +907,57 @@ fn pickaxe_job(make: impl FnOnce() -> usize) -> usize {
     *JOB.get_or_init(make)
 }
 
+/// Stops `child`: SIGTERM, then a kill when it is still running after
+/// `grace`. A child that has already exited returns at once. On Windows it
+/// is killed (the job object ends it with Pickaxe anyway).
+pub fn terminate(child: &mut std::process::Child, grace: Duration) {
+    #[cfg(unix)]
+    {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        // SAFETY: `kill` takes a pid and a signal number and touches no
+        // memory; the pid is our own live child (not yet waited for).
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let until = Instant::now() + grace;
+        while Instant::now() < until {
+            match child.try_wait() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                _ => return,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = grace;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// On Linux, asks the kernel to send the child SIGTERM when the thread
+/// that forked it ends. That thread is the supervise thread, which lives as
+/// long as the child, so the signal arrives when Pickaxe's process ends
+/// (also when it is killed by force). Other systems do nothing here.
+#[cfg(target_os = "linux")]
+fn die_with_pickaxe(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs between fork and exec and only calls
+    // `prctl`, an async-signal-safe syscall; it allocates nothing and takes
+    // no lock.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn die_with_pickaxe(_: &mut std::process::Command) {}
+
 fn supervise(
     command: &Command,
     api_port: Option<u16>,
@@ -908,16 +969,22 @@ fn supervise(
     let mut learned = super::peers::Learned::default();
     while !stop.load(Ordering::SeqCst) {
         restart.store(false, Ordering::SeqCst);
-        lock(shared).seen = Seen::default();
+        {
+            let mut shared = lock(shared);
+            shared.seen = Seen::default();
+            shared.api_answered = false;
+        }
         set(shared, State::Starting);
-        let spawned = crate::child_process::command(&command.program)
+        let mut spawn = crate::child_process::command(&command.program);
+        spawn
             .args(&command.args)
             .envs(command.env.iter().map(|(key, value)| (key, value)))
             .current_dir(&command.dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn();
+            .stderr(std::process::Stdio::piped());
+        die_with_pickaxe(&mut spawn);
+        let spawned = spawn.spawn();
         let mut child = match spawned {
             Ok(child) => {
                 tie_to_pickaxe(&child);
@@ -945,7 +1012,11 @@ fn supervise(
             .collect();
         let mut probed: Option<Instant> = None;
         let exit = loop {
-            if stop.load(Ordering::SeqCst) || restart.load(Ordering::SeqCst) {
+            if stop.load(Ordering::SeqCst) {
+                terminate(&mut child, STOP_GRACE);
+                break None;
+            }
+            if restart.load(Ordering::SeqCst) {
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -958,6 +1029,9 @@ fn supervise(
             if probed.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) {
                 probed = Some(Instant::now());
                 let (answer, outbound) = api_port.map(probe).unwrap_or_default();
+                if answer.api {
+                    lock(shared).api_answered = true;
+                }
                 if let Some(learner) = &command.learner {
                     learner.learn(&outbound, &mut learned);
                 }
