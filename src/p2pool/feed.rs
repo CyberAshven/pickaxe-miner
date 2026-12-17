@@ -78,15 +78,14 @@ pub fn rate_limit_wait(
         return None;
     }
     let number = |text: Option<&str>| text.and_then(|text| text.trim().parse::<u64>().ok());
-    let seconds = if let Some(wait) = number(retry_after) {
-        wait
-    } else if number(remaining) == Some(0) {
-        number(reset)?.saturating_sub(now)
-    } else if status == 429 {
-        0
-    } else {
+    let mut seconds = number(retry_after);
+    if seconds.is_none() && number(remaining) == Some(0) {
+        seconds = number(reset).map(|reset| reset.saturating_sub(now));
+    }
+    if status == 403 && seconds.is_none() {
         return None;
-    };
+    }
+    let seconds = seconds.unwrap_or(0);
     Some(Duration::from_secs(seconds).clamp(MIN_WAIT, MAX_WAIT))
 }
 
@@ -163,6 +162,15 @@ pub(crate) mod tests {
         assert_eq!(
             rate_limit_wait(429, Some("999999"), None, None, 0),
             Some(secs(21600))
+        );
+        assert_eq!(rate_limit_wait(429, None, None, None, 0), Some(secs(60)));
+        assert_eq!(
+            rate_limit_wait(429, None, Some("0"), Some("garbled"), 400),
+            Some(secs(60))
+        );
+        assert_eq!(
+            rate_limit_wait(403, None, Some("0"), Some("garbled"), 400),
+            None
         );
         assert_eq!(rate_limit_wait(200, Some("120"), None, None, 0), None);
     }

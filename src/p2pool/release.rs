@@ -7,7 +7,7 @@
 //! match the signed checksum. The signed set can carry `release.json`
 //! (store format, minimum Pickaxe). Every download goes through a `Feed`.
 use super::feed::{Feed, FeedError, GitHub};
-use crate::update::trust::Trust;
+use crate::update::trust::{Trust, Unsigned};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -316,7 +316,7 @@ pub fn install(home: &Path, release: &Release) -> Result<Installed, String> {
 /// archive's entry in it, and `release.json`. A signature that is present
 /// but does not verify is an error, so such a release never installs.
 pub fn verify_with(release: &Release, feed: &dyn Feed) -> Result<Verified, String> {
-    use crate::update::trust::{self, Trust, Unsigned};
+    use crate::update::trust;
     let published = feed.get(&release.sha256_url, "*/*", 64 << 10)?;
     let expected = parse_sha256(&String::from_utf8_lossy(&published), &release.asset)?;
     if release.digest.is_some_and(|digest| digest != expected) {
@@ -363,11 +363,25 @@ pub fn verify_with(release: &Release, feed: &dyn Feed) -> Result<Verified, Strin
         trust::P2POOL_TRUSTED_KEYS,
         trust::P2POOL_SIGSTORE.as_ref(),
     );
+    judge(release, &sums, trust, expected, feed)
+}
+
+/// What `trust` (the verdict on the checksum file `sums`) means for
+/// `release`, whose published SHA-256 is `expected`: signed, its entry in
+/// the signed sums must be `expected`; no key to check with counts as
+/// unsigned; any other verdict is an error.
+fn judge(
+    release: &Release,
+    sums: &[u8],
+    trust: Trust,
+    expected: [u8; 32],
+    feed: &dyn Feed,
+) -> Result<Verified, String> {
     match trust {
         Trust::Signed { .. } | Trust::SignedSigstore { .. } => {
-            let text = std::str::from_utf8(&sums)
+            let text = std::str::from_utf8(sums)
                 .map_err(|_| "SHA256SUMS is not text; nothing was installed".to_owned())?;
-            let entry = trust::sums_entry(text, &release.asset)
+            let entry = crate::update::trust::sums_entry(text, &release.asset)
                 .map_err(|error| format!("{error}; nothing was installed"))?;
             if entry != expected {
                 return Err(format!(
@@ -904,7 +918,6 @@ pub(crate) mod tests {
 
     use super::super::feed::tests::FakeFeed;
     use super::super::feed::FeedError;
-    use crate::update::trust::{Trust, Unsigned};
 
     const SUMS_URL: &str = "https://example.test/SHA256SUMS.txt";
     const BUNDLE_URL: &str = "https://example.test/SHA256SUMS.txt.sigstore.json";
@@ -959,6 +972,84 @@ pub(crate) mod tests {
             .with(BUNDLE_URL, "this is not a bundle");
         let error = verify_with(&release, &feed).unwrap_err();
         assert!(error.contains("nothing was installed"), "{error}");
+    }
+
+    #[test]
+    fn the_signed_verdict_must_match_the_published_sha256_and_the_signed_entry() {
+        let release = feed_release(None, true);
+        let sums = |hash: &str| format!("{hash}  {}\n", release.asset);
+        let signed = || Trust::SignedSigstore {
+            identity: "workflow".into(),
+        };
+        let judged = |trust: Trust, sums: String| {
+            judge(
+                &release,
+                sums.as_bytes(),
+                trust,
+                [0xab; 32],
+                &FakeFeed::new(),
+            )
+        };
+        let verified = judged(signed(), sums(&"ab".repeat(32))).unwrap();
+        assert_eq!(verified.sha256, [0xab; 32]);
+        assert_eq!(verified.trust, signed());
+        assert_eq!(verified.info, None);
+        // One byte off in the signed entry.
+        let error = judged(signed(), sums(&format!("{}ac", "ab".repeat(31)))).unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+        // The archive is not in the signed sums.
+        let error = judged(signed(), format!("{}  other.zip\n", "ab".repeat(32))).unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+        // Sums that are not text.
+        let error = judge(
+            &release,
+            &[0xff, 0xfe],
+            signed(),
+            [0xab; 32],
+            &FakeFeed::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+        // A bad signature installs nothing; no key to check with is unsigned.
+        let error = judged(
+            Trust::Unsigned(Unsigned::BadSignature),
+            sums(&"ab".repeat(32)),
+        )
+        .unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+        let verified = judged(Trust::Unsigned(Unsigned::NoKey), sums(&"00".repeat(32))).unwrap();
+        assert_eq!(verified.trust, Trust::Unsigned(Unsigned::NoKey));
+        assert_eq!(verified.info, None);
+    }
+
+    #[test]
+    fn the_signed_verdict_reads_release_json_through_the_feed() {
+        let release = feed_release(None, true);
+        let json = r#"{"tag":"v0.0.2","store_format":14}"#;
+        let sums = format!(
+            "{}  {}\n{}  release.json\n",
+            "ab".repeat(32),
+            release.asset,
+            hex::encode(sha256(json.as_bytes()))
+        );
+        let feed = FakeFeed::new().with(RELEASE_JSON_URL, json);
+        let trust = Trust::SignedSigstore {
+            identity: "workflow".into(),
+        };
+        let verified = judge(&release, sums.as_bytes(), trust, [0xab; 32], &feed).unwrap();
+        assert_eq!(verified.info.unwrap().store_format, 14);
+    }
+
+    #[test]
+    fn sums_without_a_signature_beside_them_are_unsigned_and_never_fetched() {
+        let mut release = feed_release(None, true);
+        release.signed_sums.as_mut().unwrap().bundle_url = None;
+        assert!(!release.may_be_signed());
+        let feed = FakeFeed::new().with(&release.sha256_url, "ab".repeat(32));
+        let verified = verify_with(&release, &feed).unwrap();
+        assert_eq!(verified.trust, Trust::Unsigned(Unsigned::NoKey));
+        assert_eq!(verified.sha256, [0xab; 32]);
+        assert_eq!(feed.requests(), vec![release.sha256_url.clone()]);
     }
 
     #[test]
