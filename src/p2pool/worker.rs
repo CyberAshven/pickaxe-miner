@@ -1,25 +1,30 @@
 //! The worker that updates a running P2Pool: a thread that runs the
 //! decisions of `autoupdate` against the P2Pool in its slot. Every ten
-//! minutes it looks for a newer release. A signed one is downloaded and
-//! unpacked beside the running version, then swapped in, and rolled back
-//! when its API does not answer within the health window. `OwnNode` (the
-//! window, `stratum-v2 serve` and the service) and `pickaxe p2pool run`
-//! start P2Pool through `start_live`, so each of them runs one.
-use super::autoupdate::{self, Action, Offer, Swap, UpdateState};
+//! minutes, while the running P2Pool answers its API, it looks for a newer
+//! release. A signed one is downloaded and unpacked beside the running
+//! version, then swapped in, and rolled back when its API does not answer
+//! within the health window. `OwnNode` (the window, `stratum-v2 serve` and
+//! the service) and `pickaxe p2pool run` start P2Pool through `start_live`,
+//! so each of them runs one.
+use super::autoupdate::{self, Action, Build, Offer, Swap, UpdateState};
 use super::feed::{Feed, FeedError, GitHub};
 use super::launch::Plan;
 use super::release::{self, Check, Installed, Release, Verified};
 use super::slot::{Slot, Target};
 use super::Settings;
 use crate::update::release::Version;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often a swapped-in build is asked whether its API answered.
 const HEALTH_POLL: Duration = Duration::from_secs(5);
+/// How long dropping a worker waits for its thread to end before leaving
+/// it to end by itself.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// What the screens and the status show about live updates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,46 +61,58 @@ fn unix_now() -> u64 {
 }
 
 /// One step of the worker at `now` (Unix seconds): a health poll while a
-/// swap is open, otherwise a check for a newer release when auto-update is
-/// on. It runs what `autoupdate` decides, saves the state, writes the
-/// report, and returns the state with the wait before the next step: 5 s
-/// while a swap is open, otherwise `CHECK_EVERY`, or longer when GitHub
-/// asks to wait. It is always `Some`: the worker's thread ends only when
-/// the worker is dropped.
+/// swap is open, otherwise, while the running P2Pool answers its API, a
+/// check for a newer release when auto-update is on. It runs what
+/// `autoupdate` decides, saves the state, writes the report, and returns
+/// the state with the wait before the next step: 5 s while a swap is open,
+/// otherwise `CHECK_EVERY`, or longer when GitHub asks to wait. The wait is
+/// `None` only from a worker stopped during the step, which `tick` never is.
 pub fn tick(ctx: &Context, state: UpdateState, now: u64) -> (UpdateState, Option<Duration>) {
-    tick_every(ctx, state, now, autoupdate::CHECK_EVERY)
+    let running = AtomicBool::new(false);
+    tick_every(ctx, state, now, autoupdate::CHECK_EVERY, &running)
 }
 
-/// `tick` with the worker's own interval.
+/// `tick` with the worker's own interval and its `stop` flag. A worker
+/// stopped before an install begins, or before its swap, keeps nothing of
+/// the step: installed.json names the running build, the state file is not
+/// written, and the `None` wait ends the thread.
 fn tick_every(
     ctx: &Context,
     state: UpdateState,
     now: u64,
     every: Duration,
+    stop: &AtomicBool,
 ) -> (UpdateState, Option<Duration>) {
     // Settings that cannot be read count as auto-update off: nothing
     // installs on a guess.
     let auto_update = Settings::load(&ctx.home).is_ok_and(|settings| settings.auto_update);
     let swap = state.swap.clone();
-    // The aside store is not deleted while a swap is open: a rollback may
-    // still need it.
-    let (state, mut actions) = match swap {
-        Some(_) => (state, Vec::new()),
-        None => autoupdate::housekeeping(&state, now),
-    };
-    let (mut state, more) = match &swap {
-        Some(_) => autoupdate::health(&state, ctx.target.api_answered(), now),
-        None if auto_update => {
-            let offer = offer(ctx);
-            autoupdate::decide(&state, &ctx.target.installed(), offer, true, now)
+    let (mut state, actions) = match &swap {
+        Some(_) => {
+            let (next, actions) = autoupdate::health(&state, ctx.target.api_answered(), now);
+            if next.swap.is_none() && actions.is_empty() {
+                // Settled: the new build answered.
+                lock(&ctx.report).rolled_back = false;
+            }
+            (next, actions)
         }
-        None => (state, Vec::new()),
+        // A new build can only be judged against one that serves: while
+        // the running P2Pool has not answered its API (its node syncs, or
+        // it is down), nothing is checked, installed or deleted.
+        None if !ctx.target.api_answered() => (state, Vec::new()),
+        // With no swap open, the store set aside can go once due; during a
+        // swap a rollback may still need it.
+        None => {
+            let (state, mut actions) = autoupdate::housekeeping(&state, now);
+            let (state, more) = if auto_update {
+                autoupdate::decide(&state, &ctx.target.installed(), offer(ctx), true, now)
+            } else {
+                (state, Vec::new())
+            };
+            actions.extend(more);
+            (state, actions)
+        }
     };
-    if swap.is_some() && state.swap.is_none() && more.is_empty() {
-        // Settled: the new build answered.
-        lock(&ctx.report).rolled_back = false;
-    }
-    actions.extend(more);
     let mut wait = every;
     for action in actions {
         match action {
@@ -103,7 +120,12 @@ fn tick_every(
                 release,
                 verified,
                 set_aside,
-            } => install(ctx, &mut state, &release, &verified, set_aside),
+            } => {
+                if !install(ctx, &mut state, &release, &verified, set_aside, stop) {
+                    state.swap = None;
+                    return (state, None);
+                }
+            }
             Action::Rollback { restore_store } => {
                 if let Some(swap) = &swap {
                     roll_back(ctx, &mut state, swap, restore_store);
@@ -149,24 +171,36 @@ fn offer(ctx: &Context) -> Offer {
 /// Downloads and installs the release `decide` chose beside the running
 /// one, then swaps it in. A failed download changes nothing that runs:
 /// the swap `decide` opened is closed again, and the next check retries.
+/// False when `stop` was set before the download began or before the swap:
+/// nothing of the install is kept then but its unused version folder.
 fn install(
     ctx: &Context,
     state: &mut UpdateState,
     release: &Release,
     verified: &Verified,
     set_aside: bool,
-) {
+    stop: &AtomicBool,
+) -> bool {
     let Some(swap) = state.swap.clone() else {
-        return;
+        return true;
     };
+    if stop.load(Ordering::SeqCst) {
+        return false;
+    }
     let new = match release::install_verified(&ctx.home, release, verified, ctx.feed.as_ref()) {
         Ok(new) => new,
         Err(error) => {
             state.swap = None;
             state.last_update = Some(format!("P2Pool {} did not download: {error}", release.tag));
-            return;
+            return true;
         }
     };
+    if stop.load(Ordering::SeqCst) {
+        // Stopped during the download: installed.json names the running
+        // build again.
+        let _ = release::rollback(&ctx.home);
+        return false;
+    }
     lock(&ctx.report).updating = true;
     let mut moved = false;
     let swapped = ctx.target.replace(new, &mut || {
@@ -193,6 +227,7 @@ fn install(
             lock(&ctx.report).rolled_back = true;
         }
     }
+    true
 }
 
 /// After the slot could not start `swap`'s new build: puts the store back
@@ -255,25 +290,38 @@ fn delete_aside(ctx: &Context, state: &mut UpdateState) {
     }
 }
 
-/// The thread that runs `tick`. Dropping it stops the thread at once
-/// between ticks (a tick under way finishes first) and waits for it.
+/// The thread that runs `tick`. Dropping it stops the thread and waits at
+/// most 2 s for it to end, then leaves it to end by itself, so a download
+/// never holds up a stop (the service has 15 s to stop, and P2Pool itself
+/// may take 10 s of them). A stopped thread starts no new install and no
+/// swap. A download already under way still finishes or times out in it
+/// (each step through the feed waits at most 30 s); its version folder is
+/// then left unused, and installed.json and the state file stay as they
+/// were.
 pub struct Worker {
-    stop: Option<Sender<()>>,
+    stop: Arc<AtomicBool>,
+    wake: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
-    /// Starts the thread. It resumes a swap left open by giving it a fresh
-    /// health window and judges it at once; otherwise its first check comes
-    /// after `every`, since P2Pool was checked as it started.
+    /// Starts the thread. A swap left open is judged at once with a fresh
+    /// health window (or dropped, when an install by hand or at start
+    /// replaced its build); otherwise the first check comes after `every`,
+    /// since P2Pool was checked as it started.
     pub fn start(ctx: Context, every: Duration) -> Self {
-        let (stop, stopped) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("pickaxe-p2pool-update".into())
-            .spawn(move || run(&ctx, every, &stopped))
-            .ok();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (wake, woken) = mpsc::channel();
+        let thread = {
+            let stop = stop.clone();
+            std::thread::Builder::new()
+                .name("pickaxe-p2pool-update".into())
+                .spawn(move || run(&ctx, every, &stop, &woken))
+                .ok()
+        };
         Self {
-            stop: Some(stop),
+            stop,
+            wake: Some(wake),
             thread,
         }
     }
@@ -281,26 +329,54 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
         // Closing the channel wakes the thread from its wait.
-        drop(self.stop.take());
-        if let Some(thread) = self.thread.take() {
+        drop(self.wake.take());
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let until = Instant::now() + STOP_WAIT;
+        while !thread.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if thread.is_finished() {
             let _ = thread.join();
         }
     }
 }
 
-fn run(ctx: &Context, every: Duration, stopped: &Receiver<()>) {
-    let mut state = autoupdate::resume(UpdateState::load(&ctx.home), unix_now());
+fn run(ctx: &Context, every: Duration, stop: &AtomicBool, woken: &Receiver<()>) {
+    let mut state = resumed(&ctx.home, unix_now());
     let mut wait = if state.swap.is_some() {
         Duration::ZERO
     } else {
         every
     };
-    while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(wait) {
-        let (next, after) = tick_every(ctx, state, unix_now(), every);
+    while let Err(RecvTimeoutError::Timeout) = woken.recv_timeout(wait) {
+        let (next, after) = tick_every(ctx, state, unix_now(), every, stop);
+        let Some(after) = after else {
+            return;
+        };
         state = next;
-        wait = after.unwrap_or(every);
+        wait = after;
     }
+}
+
+/// The saved state as a worker starts. A swap left open gets a fresh
+/// health window, unless installed.json no longer names its new build: an
+/// install by hand or at start replaced it, so that swap is dropped and the
+/// file saved, with nothing marked failed.
+fn resumed(home: &Path, now: u64) -> UpdateState {
+    let mut state = autoupdate::resume(UpdateState::load(home), now);
+    let superseded = match (&state.swap, release::installed(home)) {
+        (Some(swap), Ok(Some(installed))) => !Build::of_installed(&installed).same(&swap.to),
+        _ => false,
+    };
+    if superseded {
+        state.swap = None;
+        let _ = state.save(home);
+    }
+    state
 }
 
 /// Where a worker reads releases, how it checks them, and how often.
@@ -384,7 +460,8 @@ pub(crate) mod tests {
     use std::time::Instant;
 
     /// A running P2Pool that records each `replace` and runs its `between`
-    /// as the slot does, with a settable answer and state.
+    /// as the slot does, with a settable answer (it answers at first) and
+    /// state.
     pub(crate) struct FakeTarget {
         installed: Mutex<Installed>,
         pub(crate) answered: AtomicBool,
@@ -402,7 +479,7 @@ pub(crate) mod tests {
         pub(crate) fn new(home: &Path, installed: Installed) -> Self {
             Self {
                 installed: Mutex::new(installed),
-                answered: AtomicBool::new(false),
+                answered: AtomicBool::new(true),
                 state: Mutex::new(State::Starting),
                 home: home.to_owned(),
                 replaced: Mutex::new(Vec::new()),
@@ -481,7 +558,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn context(home: &Path, target: Arc<FakeTarget>, feed: Arc<FakeFeed>) -> Context {
+    fn context(home: &Path, target: Arc<FakeTarget>, feed: Arc<dyn Feed>) -> Context {
         Context {
             home: home.to_owned(),
             store: home.join("store-chipnet-mini.db"),
@@ -623,6 +700,8 @@ pub(crate) mod tests {
         std::fs::write(store.join("shares"), b"old chain").unwrap();
         let t = 1000;
         let (state, _) = tick(&s.ctx, UpdateState::default(), t);
+        // The new build does not answer.
+        s.target.answered.store(false, Ordering::SeqCst);
         // The running build's store format is unknown: the store went aside
         // and the new build starts an empty one.
         assert_eq!(state.swap.as_ref().map(|swap| swap.aside), Some(true));
@@ -768,16 +847,14 @@ pub(crate) mod tests {
     #[test]
     fn a_swap_left_open_is_judged_as_soon_as_the_worker_starts() {
         let s = setup("worker-resume", |feed| feed);
+        // The swap's new build is the one installed.json names.
         UpdateState {
             swap: Some(Swap {
                 from: Build {
-                    tag: "v0.0.1".into(),
+                    tag: "v0.0.0".into(),
                     sha256: "aa".repeat(32),
                 },
-                to: Build {
-                    tag: "v0.0.2".into(),
-                    sha256: "bb".repeat(32),
-                },
+                to: Build::of_installed(&s.running),
                 started_at: 5,
                 aside: false,
             }),
@@ -790,7 +867,7 @@ pub(crate) mod tests {
         let report = ctx.report.clone();
         let worker = Worker::start(ctx, CHECK_EVERY);
         wait_until("the swap settled", || {
-            report.lock().unwrap().last_update.as_deref() == Some("Updated P2Pool v0.0.1 to v0.0.2")
+            report.lock().unwrap().last_update.as_deref() == Some("Updated P2Pool v0.0.0 to v0.0.1")
         });
         drop(worker);
         assert!(!report.lock().unwrap().updating);
@@ -807,6 +884,7 @@ pub(crate) mod tests {
     fn a_rollback_that_cannot_run_says_why() {
         let s = setup("worker-rollback-fails", |feed| feed);
         let (state, _) = tick(&s.ctx, UpdateState::default(), 1000);
+        s.target.answered.store(false, Ordering::SeqCst);
         std::fs::remove_file(&s.running.binary).unwrap();
         let (state, wait) = tick(&s.ctx, state, 1120);
         assert_eq!(s.target.replaced().len(), 1);
@@ -908,6 +986,156 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&s.home).unwrap();
     }
 
+    // What: the running P2Pool has not answered its API (its BCH node
+    // syncs, or it is down).
+    // Why: a new build can only be judged against one that serves, so no
+    // check is made and nothing installs until it answers.
+    // Look here if: the feed saw a request while nothing answered.
+    #[test]
+    fn nothing_is_checked_while_the_running_p2pool_does_not_answer() {
+        let s = setup("worker-not-serving", |feed| feed);
+        s.target.answered.store(false, Ordering::SeqCst);
+        let (state, wait) = tick(&s.ctx, UpdateState::default(), 1000);
+        assert!(s.feed.requests().is_empty());
+        assert!(s.target.replaced().is_empty());
+        assert_eq!(state, UpdateState::default());
+        assert_eq!(wait, Some(CHECK_EVERY));
+        s.target.answered.store(true, Ordering::SeqCst);
+        let (_, wait) = tick(&s.ctx, state, 1600);
+        assert!(s.feed.requests().contains(&release::RELEASES.to_string()));
+        assert_eq!(s.target.replaced().len(), 1);
+        assert_eq!(wait, Some(Duration::from_secs(5)));
+        std::fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    // What: a swap saved open whose new build installed.json no longer
+    // names, and one whose new build it does name.
+    // Why: an install by hand or at start replaced the first; judging it
+    // would roll back or mark the wrong build.
+    // Look here if: the replaced swap is judged, or a build marked failed.
+    #[test]
+    fn a_swap_replaced_by_another_install_is_dropped_when_the_worker_starts() {
+        let s = setup("worker-superseded", |feed| feed);
+        let open = |to: Build| UpdateState {
+            swap: Some(Swap {
+                from: Build {
+                    tag: "v0.0.0".into(),
+                    sha256: "aa".repeat(32),
+                },
+                to,
+                started_at: 5,
+                aside: true,
+            }),
+            ..UpdateState::default()
+        };
+        let replaced = open(Build {
+            tag: "v0.0.2".into(),
+            sha256: "bb".repeat(32),
+        });
+        replaced.save(&s.home).unwrap();
+        let state = resumed(&s.home, 5000);
+        assert_eq!(state, UpdateState::default());
+        assert_eq!(UpdateState::load(&s.home), UpdateState::default());
+        // The same tag rebuilt is another build too.
+        let rebuilt = open(Build {
+            tag: "v0.0.1".into(),
+            sha256: "bb".repeat(32),
+        });
+        rebuilt.save(&s.home).unwrap();
+        assert_eq!(resumed(&s.home, 5000).swap, None);
+        // Its very build (the SHA-256 in either case) stays, with a fresh
+        // window.
+        let mut build = Build::of_installed(&s.running);
+        build.sha256 = build.sha256.to_ascii_uppercase();
+        open(build.clone()).save(&s.home).unwrap();
+        let state = resumed(&s.home, 5000);
+        let swap = state.swap.unwrap();
+        assert_eq!((swap.to, swap.started_at), (build, 5000));
+        std::fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    /// A feed that runs `hook` before it serves `url`.
+    struct HookFeed {
+        inner: Arc<FakeFeed>,
+        url: String,
+        hook: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl Feed for HookFeed {
+        fn get(&self, url: &str, accept: &str, limit: usize) -> Result<Vec<u8>, FeedError> {
+            if url == self.url {
+                (self.hook)();
+            }
+            self.inner.get(url, accept, limit)
+        }
+    }
+
+    // What: the worker is stopped before an install begins, and during
+    // the download.
+    // Why: a stopped worker starts no install and no swap, and leaves
+    // installed.json and the state file as they were.
+    // Look here if: the archive was fetched, replace was called, or
+    // installed.json names v0.0.2.
+    #[test]
+    fn a_stopped_worker_starts_no_install_and_no_swap() {
+        let s = setup("worker-stopped", |feed| feed);
+        let before = std::fs::read(s.home.join("installed.json")).unwrap();
+        let stopped = AtomicBool::new(true);
+        let (_, wait) = tick_every(&s.ctx, UpdateState::default(), 1000, CHECK_EVERY, &stopped);
+        assert_eq!(wait, None);
+        assert!(s.feed.requests().contains(&release::RELEASES.to_string()));
+        assert!(!s.feed.requests().contains(&url(asset())));
+        // Stopped while the archive downloads.
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let feed = Arc::new(HookFeed {
+            inner: s.feed.clone(),
+            url: url(asset()),
+            hook: Box::new(move || flag.store(true, Ordering::SeqCst)),
+        });
+        let ctx = context(&s.home, s.target.clone(), feed);
+        let (_, wait) = tick_every(&ctx, UpdateState::default(), 1000, CHECK_EVERY, &stop);
+        assert_eq!(wait, None);
+        assert!(s.feed.requests().contains(&url(asset())));
+        assert!(s.target.replaced().is_empty());
+        assert_eq!(release::installed(&s.home).unwrap().unwrap().tag, "v0.0.1");
+        assert_eq!(s.target.installed(), s.running);
+        assert!(!s.home.join("update-state.json").exists());
+        assert_eq!(report(&ctx), Report::default());
+        assert_ne!(std::fs::read(s.home.join("installed.json")).unwrap(), b"");
+        assert_eq!(
+            release::installed(&s.home).unwrap().unwrap().binary,
+            serde_json::from_slice::<Installed>(&before).unwrap().binary
+        );
+        std::fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    // What: the worker is dropped while its check hangs in the feed.
+    // Why: the service has 15 s to stop and P2Pool itself may take 10 s;
+    // the worker must not hold the stop for a download.
+    // Look here if: the drop takes the feed's whole delay.
+    #[test]
+    fn dropping_the_worker_does_not_wait_for_a_hanging_check() {
+        let s = setup("worker-hang", |feed| feed);
+        let feed = Arc::new(HookFeed {
+            inner: s.feed.clone(),
+            url: release::RELEASES.into(),
+            hook: Box::new(|| std::thread::sleep(Duration::from_secs(4))),
+        });
+        let worker = Worker::start(
+            context(&s.home, s.target.clone(), feed),
+            Duration::from_millis(10),
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        let began = Instant::now();
+        drop(worker);
+        let took = began.elapsed();
+        assert!(took >= Duration::from_secs(1), "{took:?}");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        // The detached check finds the worker stopped and writes nothing.
+        std::fs::remove_dir_all(&s.home).unwrap();
+    }
+
     // What: GitHub's rate limit sets the next check.
     // Why: Tor exits hit the limit often; the worker must wait as asked,
     // and never check more often than every ten minutes.
@@ -968,11 +1196,13 @@ pub(crate) mod tests {
             tor: None,
             dial: std::sync::OnceLock::new(),
         };
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // The API answers, for each version: the worker checks only while
+        // the running P2Pool serves.
+        let port = crate::http::tests::serve(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+                .to_vec();
+            60
+        ]);
         let updates = Updates {
             feed: feed.clone(),
             verify: signed,

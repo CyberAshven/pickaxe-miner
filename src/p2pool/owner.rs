@@ -63,7 +63,12 @@ pub struct OwnerLock {
 impl Drop for OwnerLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.json);
-        self.file.take();
+        // Unlocked explicitly: closing alone does not release the lock
+        // while a child forked meanwhile by another thread still holds
+        // the open file until it execs.
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -110,7 +115,12 @@ pub fn busy(home: &Path) -> Option<Option<Holder>> {
     let file = open(home).ok()?;
     match file.try_lock() {
         Err(std::fs::TryLockError::WouldBlock) => Some(holder(home)),
-        _ => None,
+        // Taken only to look: released at once, as the owner lock is.
+        Ok(()) => {
+            let _ = file.unlock();
+            None
+        }
+        Err(_) => None,
     }
 }
 
@@ -166,6 +176,22 @@ mod tests {
         assert!(!home.join("owner.json").exists());
         let again = take(&home, OwnerKind::Window).unwrap();
         drop(again);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    // What: a second handle on the lock's open file stays open when the
+    // lock drops, as in a child another thread forked until it execs.
+    // Why: closing alone leaves the flock held; the lock must unlock.
+    // Look here if: busy() says another Pickaxe runs after the drop.
+    #[test]
+    fn a_handle_held_elsewhere_does_not_keep_the_dropped_lock() {
+        let home = test_dir("owner-copy");
+        let lock = take(&home, OwnerKind::Terminal).unwrap();
+        let held = lock.file.as_ref().unwrap().try_clone().unwrap();
+        drop(lock);
+        assert_eq!(busy(&home), None);
+        drop(take(&home, OwnerKind::Window).unwrap());
+        drop(held);
         std::fs::remove_dir_all(&home).unwrap();
     }
 

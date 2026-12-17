@@ -43,7 +43,8 @@ impl Build {
         }
     }
 
-    fn same(&self, other: &Build) -> bool {
+    /// The same build: the same tag and SHA-256, in any case.
+    pub fn same(&self, other: &Build) -> bool {
         self.tag == other.tag && self.sha256.eq_ignore_ascii_case(&other.sha256)
     }
 }

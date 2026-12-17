@@ -94,7 +94,10 @@ update worker beside P2Pool; `pickaxe p2pool run --no-update` runs none.
   GitHub's rate limit asks for a longer wait (common on Tor exits), the next
   check waits that long. Each check reads `p2pool/settings.json` first: with
   auto-update off, or a settings file that does not read, no request is made
-  and nothing installs. Turned back on, it checks at the next round.
+  and nothing installs. Turned back on, it checks at the next round. No
+  check is made while the running P2Pool does not answer its API (its BCH
+  node syncs, or P2Pool is down), since a new version can only be judged
+  against one that serves.
 - **Download:** only a signed release installs by itself (see "Signed
   releases"). It is downloaded and unpacked into its own version folder
   beside the running one, which keeps serving meanwhile. When the download
@@ -127,11 +130,17 @@ update worker beside P2Pool; `pickaxe p2pool run --no-update` runs none.
   now instead.
 - **State:** `p2pool/update-state.json` keeps the swap under way, the build
   that failed and the last sentence. A Pickaxe stopped during a swap judges
-  it again when it starts, with a fresh 120 seconds.
+  it again when it starts, with a fresh 120 seconds, unless another install
+  (by hand, or at start) replaced that version meanwhile; that swap is then
+  dropped.
+- **Stopping:** stopping Pickaxe waits at most 2 seconds for the update
+  worker. A stopped worker starts no download and no swap; a download
+  already under way is left to finish or time out, and changes nothing.
 
 The screen shows the last sentence on its "Update" line, `--no-tui` prints
 it as an "Update:" line each time it changes, and the ASIC dashboard shows
-it beside P2Pool's light.
+it beside P2Pool's light once it differs from the one saved at start (until
+then, what the check at start found).
 
 ## Running
 

@@ -2,6 +2,7 @@
 //! server starts it (installing or updating P2Pool as its settings say),
 //! mines at it as at any SV2 pool under your share address, and shows its
 //! light and your node's.
+use super::autoupdate::UpdateState;
 use super::launch::{self, Light};
 use super::screen::{node_light, prepare, NodeWatch, Update};
 use super::slot::Target;
@@ -102,6 +103,8 @@ pub struct OwnNode {
     pub identity: String,
     /// A newer release left waiting at start, or why updates are unknown.
     pub update_note: Option<String>,
+    /// The saved sentence about the last update when this node started.
+    started_with: Option<String>,
     /// P2Pool runs alone on its own share chain.
     pub standalone: bool,
     /// Held while P2Pool runs; declared last so the child stops first.
@@ -145,6 +148,8 @@ impl OwnNode {
             .map(|node| (*node).to_owned())
             .ok_or("your own P2Pool node needs your BCH node")?;
         let url = plan.device_url()?;
+        // Read before the worker starts and may write it.
+        let started_with = UpdateState::load(&home).last_update;
         // The worker reads `auto_update` at each check, so it runs with
         // auto-update off too and starts updating once it is turned on.
         let live = worker::start_live(
@@ -159,6 +164,7 @@ impl OwnNode {
             url,
             identity: format!("{payout},p2p={share}"),
             standalone: options.standalone,
+            started_with,
             update_note: match update {
                 Update::Available(release) => Some(format!(
                     "P2Pool {} is available: `pickaxe p2pool update`",
@@ -187,16 +193,15 @@ impl OwnNode {
     }
 
     /// The lights the server's dashboard shows: P2Pool's, then the node's.
-    /// P2Pool's note is the worker's sentence about the last update once
-    /// it has one, else what the check at start found. P2Pool stops when
-    /// this is dropped.
+    /// P2Pool's note is `light_note`. P2Pool stops when this is dropped.
     pub fn lights(&self) -> Vec<(&'static str, Light, String)> {
         let state = self.live.slot.state();
         let tag = self.tag();
-        let note = lock(&self.live.report)
-            .last_update
-            .clone()
-            .or_else(|| self.update_note.clone());
+        let note = light_note(
+            &lock(&self.live.report),
+            self.started_with.as_deref(),
+            self.update_note.as_deref(),
+        );
         let (node, text) = node_light(self.node.check().as_ref());
         vec![
             (
@@ -210,6 +215,23 @@ impl OwnNode {
             ("Node", node, text),
         ]
     }
+}
+
+/// The note beside P2Pool's light: the worker's sentence about the last
+/// update once it differs from the one saved when this node started, else
+/// what the check at start found. So an earlier run's sentence, which the
+/// saved state keeps across restarts, never hides a newer release on offer.
+fn light_note(
+    report: &Report,
+    started_with: Option<&str>,
+    update_note: Option<&str>,
+) -> Option<String> {
+    report
+        .last_update
+        .as_deref()
+        .filter(|sentence| Some(*sentence) != started_with)
+        .or(update_note)
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -228,6 +250,38 @@ mod tests {
             store_format: Some(14),
             previous: None,
         }
+    }
+
+    // What: the light's note with an earlier run's sentence, a new one,
+    // and none.
+    // Why: an old "Updated" sentence must not hide a release on offer.
+    // Look here if: the start note is hidden by the saved sentence.
+    #[test]
+    fn the_light_shows_a_new_update_sentence_else_the_note_from_start() {
+        let old = "Updated P2Pool v0.0.1 to v0.0.2";
+        let offer = "P2Pool v0.0.3 is available: `pickaxe p2pool update`";
+        let report = |sentence: Option<&str>| Report {
+            last_update: sentence.map(str::to_owned),
+            ..Report::default()
+        };
+        assert_eq!(
+            light_note(&report(Some(old)), Some(old), Some(offer)).as_deref(),
+            Some(offer)
+        );
+        assert_eq!(light_note(&report(Some(old)), Some(old), None), None);
+        let new = "v0.0.3 did not start; back on v0.0.2";
+        assert_eq!(
+            light_note(&report(Some(new)), Some(old), Some(offer)).as_deref(),
+            Some(new)
+        );
+        assert_eq!(
+            light_note(&report(None), None, Some(offer)).as_deref(),
+            Some(offer)
+        );
+        assert_eq!(
+            light_note(&report(Some(new)), None, None).as_deref(),
+            Some(new)
+        );
     }
 
     // What: `current()` reads the registered P2Pool live and forgets it
