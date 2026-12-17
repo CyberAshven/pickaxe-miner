@@ -292,7 +292,17 @@ impl Plan {
             return &[];
         }
         self.dial.get_or_init(|| {
-            super::peers::dial_list(self.network, &self.settings.peers, false, &self.home)
+            // Tor-only, Pickaxe connects to no peer: nothing is checked.
+            if self.tor.is_some() {
+                super::peers::dial_list_unchecked(
+                    self.network,
+                    &self.settings.peers,
+                    false,
+                    &self.home,
+                )
+            } else {
+                super::peers::dial_list(self.network, &self.settings.peers, false, &self.home)
+            }
         })
     }
 
@@ -1249,6 +1259,38 @@ mod tests {
         )));
         plan.tor.as_mut().unwrap().proxy = None;
         assert!(!plan.config_toml().unwrap().contains("tor_proxy"));
+    }
+
+    // What: a Tor-only plan makes no connection to any peer: the user's
+    // peer is listed in dial_peers but its port gets no connection, and the
+    // known-peers file is not written.
+    // Look here if: Plan::dial_peers or peers::dial_list_unchecked change.
+    #[test]
+    fn a_tor_only_plan_lists_its_peers_without_connecting_to_them() {
+        let home = super::super::test_dir("tor-no-check");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = format!(
+            "/ip4/127.0.0.1/tcp/{}",
+            listener.local_addr().unwrap().port()
+        );
+        let mut plan = plan_for(&home, vec![peer.clone()], None);
+        plan.tor = Some(TorOnly {
+            control: "127.0.0.1:9051".into(),
+            password: None,
+            proxy: None,
+        });
+        let toml = plan.config_toml().unwrap();
+        assert!(
+            toml.contains(&format!("dial_peers = [\"{peer}\"")),
+            "{toml}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(!super::super::peers::file(plan.network, &home).exists());
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

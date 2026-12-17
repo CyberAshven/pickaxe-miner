@@ -171,7 +171,9 @@ inbound onion streams to it) and its configuration gets `onlynet =
 P2Pool dials through its own onion service once the control port answers.
 The control port password, if there is one, goes in `PICKAXE_TOR_PASSWORD`
 and reaches P2Pool as `P2POOL_NETWORK__TOR_PASSWORD`, never in the file.
-Any other value of `PICKAXE_P2POOL_ONLYNET` is refused.
+Pickaxe makes no connection to any peer then, so the start check described
+below is skipped and the list is your peers, the seeds and the known servers
+as they are. Any other value of `PICKAXE_P2POOL_ONLYNET` is refused.
 
 `pickaxe p2pool peers` lists the three lists with each entry's last check;
 `pickaxe p2pool status` shows their counts; the screen's Chain line says

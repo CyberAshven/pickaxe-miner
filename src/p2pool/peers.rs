@@ -366,7 +366,39 @@ pub fn dial_list(
     )
 }
 
-fn dial_from(seeds: &[&str], user_peers: &[String], file: &Path, timeout: Duration) -> Vec<String> {
+/// The dial list of a Tor-only P2Pool: no connection is made from here, so
+/// nothing is checked and the known-peers file is not written. Your peers
+/// first, then the seeds and the saved learned peers, distinct, up to
+/// [`MAX_DIAL`] in all.
+pub fn dial_list_unchecked(
+    network: MiningNetwork,
+    user_peers: &[String],
+    standalone: bool,
+    home: &Path,
+) -> Vec<String> {
+    if standalone {
+        return Vec::new();
+    }
+    let (yours, _, _, candidates) = candidates(seeds(network), user_peers, &file(network, home));
+    let mut dial = yours;
+    let room = MAX_DIAL.saturating_sub(dial.len());
+    let rest: Vec<String> = candidates
+        .into_iter()
+        .filter(|address| !dial.contains(address))
+        .take(room)
+        .collect();
+    dial.extend(rest);
+    dial
+}
+
+/// Your peers, the configured list (yours, then seeds), the saved peers
+/// tidied against it, and every candidate to dial (configured, then the
+/// learned ones), each distinct.
+fn candidates(
+    seeds: &[&str],
+    user_peers: &[String],
+    file: &Path,
+) -> (Vec<String>, Vec<String>, Vec<Known>, Vec<String>) {
     let yours = distinct(user_peers.iter().map(String::as_str));
     let configured = distinct(
         yours
@@ -374,10 +406,8 @@ fn dial_from(seeds: &[&str], user_peers: &[String], file: &Path, timeout: Durati
             .map(String::as_str)
             .chain(seeds.iter().copied()),
     );
-    let now = unix_now();
-    let before = load(file);
-    let mut kept = before.clone();
-    tidy(&mut kept, &configured, now);
+    let mut kept = load(file);
+    tidy(&mut kept, &configured, unix_now());
     let candidates = distinct(
         configured
             .iter()
@@ -388,6 +418,13 @@ fn dial_from(seeds: &[&str], user_peers: &[String], file: &Path, timeout: Durati
             )
             .map(String::as_str),
     );
+    (yours, configured, kept, candidates)
+}
+
+fn dial_from(seeds: &[&str], user_peers: &[String], file: &Path, timeout: Duration) -> Vec<String> {
+    let now = unix_now();
+    let before = load(file);
+    let (yours, configured, mut kept, candidates) = candidates(seeds, user_peers, file);
     let answers = crawl(&candidates, timeout);
     for (address, answer) in candidates.iter().zip(&answers) {
         let Some(answer) = answer else {
