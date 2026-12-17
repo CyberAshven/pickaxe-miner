@@ -102,6 +102,10 @@ kept. Nothing else polls.
 `--no-update-check` turns checks, installs and the swap off for one run.
 `pickaxe update set --check off` turns checks off for good.
 
+## Started by a node
+
+When the P2Pool service runs on its own for a node, it checks for a newer Pickaxe every 10 minutes instead of every 6 hours. It verifies a new Pickaxe the same way the window does, and installs it only when that check passes. After the install it exits with code 75, so the node restarts it onto the new version at once.
+
 ## Through a proxy
 
 With `PICKAXE_PROXY=socks5h://HOST:PORT` (or `socks5://HOST:PORT`) set,

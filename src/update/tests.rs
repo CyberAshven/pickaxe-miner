@@ -597,3 +597,36 @@ fn signature_files_caches_bundle_refetches_missing_bundle_and_enforces_limit() {
 
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn first_wait_follows_the_schedule() {
+    let now = 1_000_000;
+    let ten = SERVICE_CHECK_EVERY;
+    let six_hours = CHECK_EVERY;
+    assert_eq!(ten, Duration::from_secs(600));
+    assert_eq!(first_wait(now - 300, now, ten), Duration::from_secs(300));
+    assert_eq!(first_wait(now - 900, now, ten), Duration::ZERO);
+    assert_eq!(first_wait(now - 899, now, ten), Duration::ZERO);
+    assert_eq!(
+        first_wait(now - 300, now, six_hours),
+        Duration::from_secs(21_300)
+    );
+    assert_eq!(first_wait(0, now, ten), Duration::ZERO);
+    // A clock that went backwards reads as age zero.
+    assert_eq!(first_wait(now + 5, now, ten), ten);
+}
+
+#[test]
+fn ready_and_check_now_follow_the_state() {
+    let home = test_dir("ready-check-now");
+    let updater = Updater::for_test(&home, Source::github());
+    assert!(!updater.is_ready());
+    updater.check_now();
+    updater.set(State::Ready {
+        version: Version(1, 2, 3),
+        signed: true,
+        waiting: None,
+    });
+    assert!(updater.is_ready());
+    std::fs::remove_dir_all(home).unwrap();
+}
