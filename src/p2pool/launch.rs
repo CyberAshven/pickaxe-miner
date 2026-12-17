@@ -62,6 +62,20 @@ pub const MAX_CUT_BPS: u16 = 1_000;
 /// P2Pool's own donation when the operator sets none: 1% (P2Pool's
 /// default). It is not the Pickaxe donation.
 pub const DEFAULT_DONATION_BPS: u16 = 100;
+/// P2Pool's donation address on a network, written to its configuration
+/// at every start.
+///
+/// What: the project address, the same one the Pickaxe donation pays.
+/// Why: P2Pool has no built-in donation address any more: without
+/// `donation_address` it donates nothing and refuses a miner's
+/// `donation=` above 0, so its 1% default needs this line.
+/// Look here if: P2Pool's donation or a miner's `donation=` goes nowhere,
+/// or P2Pool refuses `donation_address` (a P2Pool from before it became a
+/// node setting accepts only its old built-in address).
+fn donation_address(network: MiningNetwork) -> &'static str {
+    crate::donation::bch::address(network)
+}
+
 /// The ZMQ address P2Pool's configuration needs even when it hears of
 /// blocks from the node's P2P port: nothing publishes there, so it never
 /// fires (P2Pool's sample says to leave it as it is then).
@@ -289,6 +303,8 @@ port = {SV1_PORT}
 start_difficulty = 10000
 minimum_difficulty = 100
 bootstrap_address = {bootstrap}
+# P2Pool's donation goes here: optional, donation = 0 opts out.
+donation_address = {donation_address}
 zmqpubhashblock = {zmq}
 {stratum_extra}network = \"signet\"
 version_mask = \"1fffffe0\"
@@ -314,6 +330,7 @@ port = {API_PORT}
             tag = self.tag,
             store = path(&store),
             bootstrap = toml_string(&self.bootstrap_address),
+            donation_address = toml_string(donation_address(self.network)),
             zmq = toml_string(&self.zmq),
             stratum_extra = self.stratum_extra(),
             network = self.network.as_str(),
@@ -963,9 +980,15 @@ mod tests {
         let home = PathBuf::from("/tmp/p2pool");
         let mut plan = dialing(plan_for(&home, vec![], None), &[]);
         let plain = plan.config_toml().unwrap();
-        for absent in ["donation", "fee", "pool_signature", "node_p2p_address"] {
+        for absent in ["\ndonation =", "fee", "pool_signature", "node_p2p_address"] {
             assert!(!plain.contains(absent), "{absent}:\n{plain}");
         }
+        // The donation address is written with or without an operator, so
+        // P2Pool's own default donation has somewhere to go.
+        assert!(plain.contains(&format!(
+            "\ndonation_address = \"{}\"\n",
+            crate::donation::bch::CHIPNET_ADDRESS
+        )));
         plan.operator = Some(Operator {
             fee: Some((250, "bchtest:pqfeeaddress".into())),
             signature: Some("/MyPool/".into()),

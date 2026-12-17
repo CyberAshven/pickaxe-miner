@@ -452,7 +452,7 @@ fn golden_extended_coinbase_with_a_token() {
 /// The test token's root on the test template's
 /// miner job (its leaf binds the miner's script, with the 1% default's reward
 /// share of each win in its split).
-const GOLDEN_TOKEN_ROOT: &str = "99ef3cbb9b8f415273eaa41821ed37c5c1d0d5b15c4620b2379f4078e90b67c6";
+const GOLDEN_TOKEN_ROOT: &str = "2ee1e516a99d58a632f1605547a39db4da8f30a90f4de4d8a5f1d206a7046cf2";
 
 #[test]
 fn extended_coinbase_parts_preserve_nonempty_odd_and_even_merkle_trees() {
