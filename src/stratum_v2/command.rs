@@ -530,6 +530,11 @@ fn serve(
             pool.serving = preferred.clone();
         }
     }
+    // Back to the first --upstream: only where nothing else is preferred,
+    // so Job Declaration and your own P2Pool keep their own return.
+    if own_p2pool.is_none() && preferred.is_none() {
+        prefer_first_upstream(&mut pools);
+    }
     // What: where the SV2 listener binds: an explicit --listen in any mode,
     // else the 127.0.0.1:3336 default in node and pool modes only.
     // Why: with --upstream an explicit --listen opens the SV2 door, but the
@@ -872,6 +877,7 @@ fn serve(
         }
         _ => None,
     };
+    let _primary_watch = super::sv1::watch_primary(&upstreams, stop.clone());
     let firmware = sv1_listener.map(|listener| {
         let stop = stop.clone();
         let stats = stats.clone();
@@ -1678,10 +1684,27 @@ fn pool_upstreams(
                 fixed_version: false,
                 miners: None,
                 serving: None,
+                primary: None,
                 start_difficulty,
             })
         })
         .collect()
+}
+
+/// The first of two or more --upstream pools is the one devices at the later
+/// ones come back to (`sv1::watch_primary`); one pool prefers none.
+fn prefer_first_upstream(pools: &mut [super::sv1::Upstream]) {
+    let [first, rest @ ..] = pools else {
+        return;
+    };
+    if rest.is_empty() {
+        return;
+    }
+    let primary = Arc::new(super::sv1::Preferred::default());
+    first.primary = Some(primary.clone());
+    for pool in rest {
+        pool.prefer = Some(primary.clone());
+    }
 }
 
 /// A pool's SV2 authority key from its published base58 form.
@@ -1720,6 +1743,7 @@ fn fallback_upstreams(
                 fixed_version: false,
                 miners: None,
                 serving: None,
+                primary: None,
                 // Solo mining's fallbacks are pools of last resort while
                 // the node is away: they keep the pool's own first
                 // difficulty, as they did before the start difficulty
@@ -4104,6 +4128,7 @@ mod tests {
             fixed_version: false,
             miners: None,
             serving: None,
+            primary: None,
             start_difficulty: None,
         };
         let share = pool("bchtest:qpayout,p2p=bchtest:qshare");
@@ -5238,6 +5263,20 @@ mod tests {
         assert!(pools
             .iter()
             .all(|pool| pool.start_difficulty == Some(200_000)));
+        // The first of two is the one devices come back to; one pool
+        // prefers none.
+        let mut both = pools.clone();
+        prefer_first_upstream(&mut both);
+        let primary = both[0].primary.clone().expect("the first is preferred");
+        assert!(both[0].prefer.is_none());
+        assert!(both[1].primary.is_none());
+        assert!(both[1]
+            .prefer
+            .as_ref()
+            .is_some_and(|prefer| Arc::ptr_eq(prefer, &primary)));
+        let mut alone = pools[..1].to_vec();
+        prefer_first_upstream(&mut alone);
+        assert!(alone[0].primary.is_none() && alone[0].prefer.is_none());
         assert!(pool_upstreams(
             &config,
             &["a.example:3336".into(), "b.example:3336".into()],
