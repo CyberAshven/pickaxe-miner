@@ -319,6 +319,7 @@ pickaxe stratum-v2 serve --config pool.json --network chipnet \
 | `--pool-fee`, `--pool-fee-address` (with `--public`) | `fee` (basis points), `fee_address` | at most 10%; paid in the coinbase, so `--pool-fee-mode work` or `both` is refused |
 | `--pool-tag` | `pool_signature`, the operator line of the P2Pool coinbase tag | never refused: P2Pool drops spaces and slashes at its ends, cuts it to what the node line leaves (at least 24 characters, 36 beside `BCHN 29.2.1`), and writes `Unknown` for none or for a name with other than letters, digits, spaces, `.`, `_` and `-` |
 | `--p2pool-donation PERCENT` | `donation` (basis points) | 0 to 10 in 0.5 steps; default 1, P2Pool's own |
+| (always written) | `donation_address`, where P2Pool's donation goes | the project address of the network (`bitcoincash:qq7zv4hntp8rfx55eryvtwu2znhn8j33c5arwcggwq` on mainnet); `--p2pool-donation 0` opts out |
 | `--p2pool-standalone` | its own share chain, P2P on this computer, no peers | without it, linked (P2Pool v2), as `p2pool run --standalone` (see "Finding other P2Pool servers") |
 | `--node-p2p HOST:PORT` | `node_p2p_address` | see Knuth below |
 

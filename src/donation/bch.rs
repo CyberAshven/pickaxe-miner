@@ -18,9 +18,9 @@ pub const DEFAULT_BPS: u16 = 100;
 pub const MINIMUM_BPS: u16 = DEFAULT_BPS;
 
 /// Where the BCH ASIC donation goes on mainnet.
-pub const MAINNET_ADDRESS: &str = "bitcoincash:qze95tc2dqrnltvxfa5yhunwx5952f34fvw4g6365k";
+pub const MAINNET_ADDRESS: &str = "bitcoincash:qq7zv4hntp8rfx55eryvtwu2znhn8j33c5arwcggwq";
 /// Where the BCH ASIC donation goes on Chipnet.
-pub const CHIPNET_ADDRESS: &str = "bchtest:qrzq5f9ltv70u4su7d40agd4nlnp8qlgqcma6x2tvp";
+pub const CHIPNET_ADDRESS: &str = "bchtest:qq7zv4hntp8rfx55eryvtwu2znhn8j33c5e32l2lfu";
 
 /// The BCH donation address of a network. Only the network chooses it; the
 /// shared payout guard checks it like any other payout.
