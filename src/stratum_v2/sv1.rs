@@ -24,7 +24,7 @@ use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, RwLock,
     },
     thread,
@@ -149,6 +149,17 @@ pub struct Preferred {
     /// Since when it has served no work, if it is down.
     down_since: Mutex<Option<Instant>>,
     return_after: Duration,
+    /// Sessions at a fallback pool now (`Preferred::away`).
+    away: AtomicUsize,
+}
+
+/// One session at a fallback pool, counted while it lives.
+pub struct Away<'a>(&'a Preferred);
+
+impl Drop for Away<'_> {
+    fn drop(&mut self) {
+        self.0.away.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Default for Preferred {
@@ -165,7 +176,19 @@ impl Preferred {
             healthy_since: Mutex::new(None),
             down_since: Mutex::new(None),
             return_after,
+            away: AtomicUsize::new(0),
         }
+    }
+
+    /// Counts a session at a fallback pool until the guard is dropped.
+    pub fn away(&self) -> Away<'_> {
+        self.away.fetch_add(1, Ordering::Relaxed);
+        Away(self)
+    }
+
+    /// Whether some session is at a fallback pool now.
+    fn anyone_away(&self) -> bool {
+        self.away.load(Ordering::Relaxed) > 0
     }
 
     /// Marks whether the source can serve devices now.
@@ -241,6 +264,10 @@ pub struct Upstream {
     /// own P2Pool node): devices leave it, and skip it, once it has served
     /// no work for the grace (`Preferred::down`).
     pub serving: Option<Arc<Preferred>>,
+    /// This upstream is the first --upstream and the later ones are its
+    /// fallbacks: a failed open here marks it down, and `watch_primary`
+    /// marks whether it answers while a device is at a fallback.
+    pub primary: Option<Arc<Preferred>>,
     /// The difficulty translated devices start at, when one is
     /// configured (`--start-difficulty`): the rate each channel declares
     /// derives from it, and the granted target is clamped to it once, at
@@ -346,6 +373,7 @@ impl Upstream {
             fixed_version: false,
             miners: None,
             serving: None,
+            primary: None,
             start_difficulty: None,
         }
     }
@@ -356,6 +384,14 @@ impl Upstream {
         self.serving
             .as_ref()
             .is_some_and(|serving| serving.down(now))
+    }
+
+    /// A failed open at the first --upstream: it is down until
+    /// `watch_primary` has reached it for the return time again.
+    pub fn mark_failed(&self) {
+        if let Some(primary) = &self.primary {
+            primary.set(false, Instant::now());
+        }
     }
 
     /// This server's own listener running a public pool.
@@ -445,6 +481,48 @@ pub fn run(
     result
 }
 
+// Back to the first --upstream
+// What: with two or more --upstream pools, the first is the one devices
+// prefer. A device that took a later pool (the first failed to open, which
+// marks it down) has its session there end once the first has answered a
+// Noise handshake, pinned to its key, for 30 s without a break; the
+// firmware reconnects and takes the first pool again. The first pool is
+// only tried while some device is at a later one, every third of the
+// return time (10 s in use).
+// Why: --upstream was failover order at connect time only, so a device
+// stayed at the backup pool after a restart of the first one until it
+// reconnected by itself, which could be days.
+// Look here if: devices stay at a backup --upstream while the first
+// answers, bounce between them every 30 s (the first answers the
+// handshake but refuses the setup or the channel), or the first pool logs
+// a handshake every 10 s while no device is at a backup.
+/// Marks whether the first of `upstreams` answers while a device is at a
+/// later one; `None` when it is no `primary` (`Upstream::primary`).
+pub fn watch_primary(
+    upstreams: &[Upstream],
+    stop: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    let first = upstreams.first()?;
+    let primary = first.primary.clone()?;
+    let (address, authority) = (first.address.clone(), first.authority);
+    Some(thread::spawn(move || {
+        let every = primary.return_after / 3;
+        let step = every.min(Duration::from_millis(100));
+        while !stop.load(Ordering::Relaxed) {
+            if primary.anyone_away() {
+                let answered = connect(&address)
+                    .and_then(|socket| Session::initiate(socket, authority))
+                    .is_ok();
+                primary.set(answered, Instant::now());
+            }
+            let slept = Instant::now();
+            while slept.elapsed() < every && !stop.load(Ordering::Relaxed) {
+                thread::sleep(step);
+            }
+        }
+    }))
+}
+
 /// Connects to the first reachable address `address` resolves to.
 fn connect(address: &str) -> Result<TcpStream, String> {
     let addresses = address
@@ -487,7 +565,10 @@ fn serve(
                 chosen = Some((upstream, opened));
                 break;
             }
-            Err(error) => failure = error,
+            Err(error) => {
+                upstream.mark_failed();
+                failure = error;
+            }
         }
     }
     let Some((upstream, opened)) = chosen else {
@@ -519,6 +600,7 @@ fn serve(
         }
         id
     };
+    let _away = upstream.prefer.as_ref().map(|prefer| prefer.away());
     let result = serve_session(stream, opened, upstream, stop, stats, id);
     if let Ok(mut stats) = stats.lock() {
         if upstream.remote {

@@ -424,8 +424,14 @@ takes the same line and fills the key. An SV1 pool address
 SV1 for the devices on this side.
 Each device takes the first pool that completes the handshake, the setup and
 the channel, so a pool that is down, or one whose certificate fails, is
-skipped; a device that reconnects starts again from the first pool. All pools
-share the identity. If every pool fails, the device's row shows the last
+skipped; a device that reconnects starts again from the first pool. A device
+at a later pool comes back by itself: while any device is at one, Pickaxe
+tries a Noise handshake with the first pool, pinned to its key, every 10
+seconds, and once the first has answered for 30 seconds without a break the
+session at the later pool ends and the firmware reconnects to the first. A
+first pool that answers the handshake but refuses the setup or the channel
+sends devices back to the later pool, so they move about every 30 seconds
+until it is fixed. All pools share the identity. If every pool fails, the device's row shows the last
 pool's reason.
 
 No node runs, and with `--upstream` one of `--sv1-listen` and `--listen` is
