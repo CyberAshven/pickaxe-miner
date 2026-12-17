@@ -165,6 +165,11 @@ pickaxe_miner stratum-v2 serve --chipnet --config chipnet.json --sv1-listen 127.
 
 `check-node` is read-only and prints a redacted template summary. `serve`
 binds to `127.0.0.1:3336` unless `--listen IP:PORT` selects a LAN interface.
+With `--upstream` it binds no SV2 port by default: one of `--listen` and
+`--sv1-listen` is required there, and `--listen` opens the SV2 door
+([pool mode](#pool-mode-your-devices-at-a-remote-sv2-pool)). With
+`--job-declaration` the server builds the jobs from your node, so it binds
+`127.0.0.1:3336` or `--listen` as in solo mining, and no door opens.
 The dashboard opens on a workers table, laid out like a pool's worker list: one
 row per device with its label, status, rate over 5 minutes and over
 1 hour, the device's own report, accepted and rejected shares, reject rate, last
@@ -398,7 +403,7 @@ Nano 3 has been tested; Antminer and native Bitaxe SV2 validation remain
 pending. Each listener currently caps connections at 64; this is not a claim
 of 1,000-device capacity.
 
-### Pool mode: SV1 devices at a remote SV2 pool
+### Pool mode: your devices at a remote SV2 pool
 
 Solo mining on your own node stays the default. To mine at a Stratum V2 pool
 instead, such as another Pickaxe server or a BCH SV2 pool, give the pool's
@@ -406,6 +411,7 @@ address and authority key:
 
 ```text
 pickaxe_miner stratum-v2 serve --config mainnet.json --sv1-listen 0.0.0.0:3333 \
+  [--listen 0.0.0.0:3344] \
   --upstream POOL-HOST:PORT --upstream-key POOL-AUTHORITY-KEY [--upstream-user IDENTITY] \
   [--upstream BACKUP-HOST:PORT --upstream-key BACKUP-AUTHORITY-KEY ...]
 ```
@@ -422,13 +428,23 @@ skipped; a device that reconnects starts again from the first pool. All pools
 share the identity. If every pool fails, the device's row shows the last
 pool's reason.
 
-No node runs and no SV2 listener opens; SV1 devices point at
-`stratum+tcp://LAN-IP:3333` as usual. Each device gets its own encrypted SV2
-connection to the pool, pinned to the pool's key, and an extended channel opened
-with `--upstream-user`: an account or worker name, or for a solo pool your
-payout address with an optional `.worker` suffix. Without `--upstream-user` it
-is the configured payout address. The identity is never printed or saved in
-the status file. The channel declares the hashrate a start difficulty means
+No node runs, and with `--upstream` one of `--sv1-listen` and `--listen` is
+required (both may be given). SV1 devices point at
+`stratum+tcp://LAN-IP:3333` as usual. `--listen` opens the SV2 door:
+SV2-native devices such as a Bitaxe point at `stratum2+tcp://LAN-IP:PORT` and
+mine at the pool through this server, which speaks SV2 to the device here and
+to the pool there. Connection info shows the door's address carrying the
+authority key the device pins, the same key a device pins when this server
+serves its own work. This mode binds no default port, so a node and its
+P2Pool on this computer keep `127.0.0.1:3336`.
+Each device gets its own encrypted SV2 connection to the pool, pinned to the
+pool's key, and an extended channel opened with `--upstream-user`: an account
+or worker name, or for a solo pool your payout address with an optional
+`.worker` suffix. Without `--upstream-user` it is the configured payout
+address, and a device's typed username is never used at the pool, whether the
+device arrives at `--sv1-listen` or at the door. The identity is never
+printed or saved in the status file. The channel declares the hashrate a
+start difficulty means
 (`--start-difficulty`, in whole hashes a second, rounded up so the pool's own
 rounding lands on at least that difficulty), or 1 TH/s without one, and pools set
 their first difficulty from that. With a start difficulty the granted target is
@@ -472,7 +488,9 @@ shows why. So does a pool that opens the second channel but refuses its
 shares, or never answers them within two minutes: after eight such donation
 shares in a row, since only accepted donation shares repay the
 donation's work. Native SV2 devices such as Bitaxe can connect to SV2 pools
-themselves.
+themselves, or to this server's door (`--listen`), where each of their
+channels and the donation's own channel are opened at the pool as the SV1
+devices' are.
 
 #### `--own-p2pool` (with `--sv1-listen`, instead of `--upstream`)
 mines at your own BCH P2Pool node: the server installs, updates and starts
@@ -865,11 +883,14 @@ In the setup, ASIC mining and Join a pool keep their server options under
 **Advanced** on the settings page (Enter on its header opens it): the
 donation, the start difficulty, the SV1 and SV2 ports, for solo mining the
 fallback pools (see [Fallback pools and coming back](#fallback-pools-and-coming-back)),
-and for Join a pool the backup pools (each `stratum2+tcp://HOST:PORT/KEY`,
+and for Join a pool the **SV2 door** (`< >` open and close it, Enter edits its
+port: open, SV2 devices connect here and are taken to the pool; closed, only
+the SV1 devices at the SV1 port do), the backup pools (each
+`stratum2+tcp://HOST:PORT/KEY`,
 used in order when the pool fails), the username at the pool (your payout
 address by default) and **Your templates** (Job Declaration: off, full
 template or coinbase only; see [job-declaration.md](job-declaration.md)). A
-saved profile keeps them. ASIC mining can also mine an ASIC-exclusive token
+saved profile keeps them, door and all. ASIC mining can also mine an ASIC-exclusive token
 instead of BCH, once one is registered (see [asic-tokens.md](asic-tokens.md#in-the-setup)).
 
 `--donation 2` selects 2%; the dashboard's Advanced settings (`a`, then `d`

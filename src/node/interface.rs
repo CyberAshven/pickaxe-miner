@@ -73,6 +73,9 @@ impl Method {
     }
 }
 
+/// Heights Knuth's typed `getblockhash` walk covers back from the tip.
+pub const KNUTH_MAX_WALK: u64 = 16;
+
 const BY_HASH_KNUTH: &str =
     "the network's fork block by its hash; other heights walk back from the tip, at most 16 blocks";
 const MEMPOOL_ONLY_KNUTH: &str =
@@ -131,7 +134,9 @@ pub const METHODS: &[Method] = &[
     },
     Method {
         name: "getrawmempool",
-        bchd_grpc: Some("`GetMempool` with its transactions, linked by Pickaxe"),
+        bchd_grpc: Some(
+            "`GetMempool` with its transactions, linked by Pickaxe (bchd v0.22.2 omits arrival times)",
+        ),
         knuth_grpc: None,
         knuth_capnp: None,
     },

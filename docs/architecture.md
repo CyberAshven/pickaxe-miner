@@ -40,8 +40,9 @@ day each fact was checked.
   service, calmer vardiff, a setup that starts with GPU mining, ASIC mining or
   Run a pool, device reports and confirmed controls for every make through
   asic-rs (with Pickaxe's own CGMiner and Bitaxe code as the extension), and:
-  - pool mode, where SV1 devices mine at a remote Stratum V2 pool through the
-    adapter with no node, and the donation is mining work on a second channel;
+  - pool mode, where devices mine at a remote Stratum V2 pool with no node —
+    SV1 firmware through the adapter and SV2-native firmware through the
+    optional SV2 door — and the donation is mining work on a second channel;
   - a public ASIC pool that pays each miner at their own address in the
     coinbase, with an operator fee from the coinbase, the mining work or both,
     to a q or p (multisig) address;
