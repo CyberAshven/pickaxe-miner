@@ -62,16 +62,33 @@ pub struct Release {
     /// The SHA-256 GitHub itself records for the archive (its `digest`),
     /// a second source besides the published `.sha256` file.
     pub digest: Option<[u8; 32]>,
-    /// The release's `SHA256SUMS` and its minisign signature, when it
-    /// publishes both (boxed: rarely there, and `Release` rides in enums).
-    pub signed_sums: Option<Box<(String, String)>>,
+    /// The release's checksum file with the signature files found beside it
+    /// (boxed: rarely there, and `Release` rides in enums).
+    pub signed_sums: Option<Box<SignedSums>>,
+}
+
+/// A release's checksum file and what signs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedSums {
+    pub sums_url: String,
+    /// The minisign signature of the checksum file, when published.
+    pub minisig_url: Option<String>,
+    /// The keyless Sigstore bundle of the checksum file, when published.
+    pub bundle_url: Option<String>,
+    /// `release.json` (store format, minimum Pickaxe), when published.
+    pub release_json_url: Option<String>,
 }
 
 impl Release {
-    /// Whether this release can count as signed: it publishes a signed
-    /// checksum file and Pickaxe has a key for P2Pool's releases.
+    /// Whether this release can count as signed: it publishes a checksum
+    /// file with a minisign signature and Pickaxe has a P2Pool key, or with
+    /// a Sigstore bundle and Pickaxe has P2Pool's workflow policy.
     pub fn may_be_signed(&self) -> bool {
-        self.signed_sums.is_some() && !crate::update::trust::P2POOL_TRUSTED_KEYS.is_empty()
+        use crate::update::trust::{P2POOL_SIGSTORE, P2POOL_TRUSTED_KEYS};
+        self.signed_sums.as_deref().is_some_and(|signed| {
+            (signed.minisig_url.is_some() && !P2POOL_TRUSTED_KEYS.is_empty())
+                || (signed.bundle_url.is_some() && P2POOL_SIGSTORE.is_some())
+        })
     }
 
     /// Its tag and, when GitHub gives the archive's digest, the build: a
@@ -121,10 +138,18 @@ pub fn newest(releases: &serde_json::Value, asset: &str) -> Option<Release> {
         .filter(|release| !release["draft"].as_bool().unwrap_or(false))
         .filter_map(|release| {
             let signed_sums = crate::update::trust::SUMS_NAMES.iter().find_map(|name| {
-                Some(Box::new((
-                    download(release, name)?,
-                    download(release, &crate::update::trust::signature_name(name))?,
-                )))
+                let sums_url = download(release, name)?;
+                let minisig_url = download(release, &crate::update::trust::signature_name(name));
+                let bundle_url = download(release, &crate::update::trust::bundle_name(name));
+                if minisig_url.is_none() && bundle_url.is_none() {
+                    return None;
+                }
+                Some(Box::new(SignedSums {
+                    sums_url,
+                    minisig_url,
+                    bundle_url,
+                    release_json_url: download(release, "release.json"),
+                }))
             });
             Some(Release {
                 tag: release["tag_name"].as_str()?.to_owned(),
@@ -263,7 +288,11 @@ pub fn install(home: &Path, release: &Release) -> Result<Installed, String> {
         ));
     }
     let signed = match release.signed_sums.as_deref() {
-        Some((sums_url, signature_url)) if release.may_be_signed() => {
+        Some(SignedSums {
+            sums_url,
+            minisig_url: Some(signature_url),
+            ..
+        }) if release.may_be_signed() => {
             let sums = http::get(sums_url, "*/*", 64 << 10, TIMEOUT)?.ok("SHA256SUMS")?;
             let signature =
                 http::get(signature_url, "*/*", 4 << 10, TIMEOUT)?.ok("SHA256SUMS.minisig")?;
@@ -601,10 +630,12 @@ pub(crate) mod tests {
         let release = newest(&list, zip).unwrap();
         assert_eq!(
             release.signed_sums.as_deref(),
-            Some(&(
-                "https://example.test/SHA256SUMS".into(),
-                "https://example.test/SHA256SUMS.minisig".into()
-            ))
+            Some(&SignedSums {
+                sums_url: "https://example.test/SHA256SUMS".into(),
+                minisig_url: Some("https://example.test/SHA256SUMS.minisig".into()),
+                bundle_url: None,
+                release_json_url: None,
+            })
         );
         // No P2Pool key in this build: the checksum-only behaviour stays.
         assert!(!release.may_be_signed());
@@ -618,6 +649,39 @@ pub(crate) mod tests {
         assert!(signed_checksum(SIGNED, SIGNATURE, zip, &[KEY])
             .unwrap_err()
             .contains("names no"));
+    }
+
+    #[test]
+    fn newest_finds_the_sigstore_bundle_and_release_json_beside_sha256sums() {
+        let zip = "p2poolv2_node-x86_64-pc-windows-msvc.zip";
+        let list = json!([{ "tag_name": "v0.0.3", "published_at": "2026-12-01T00:00:00Z",
+            "assets": [asset(zip), asset(&format!("{zip}.sha256")),
+                       asset("SHA256SUMS.txt"), asset("SHA256SUMS.txt.sigstore.json"),
+                       asset("release.json")] }]);
+        let release = newest(&list, zip).unwrap();
+        let signed = release.signed_sums.as_deref().unwrap();
+        assert_eq!(signed.sums_url, "https://example.test/SHA256SUMS.txt");
+        assert_eq!(
+            signed.bundle_url,
+            Some("https://example.test/SHA256SUMS.txt.sigstore.json".into())
+        );
+        assert_eq!(signed.minisig_url, None);
+        assert_eq!(
+            signed.release_json_url,
+            Some("https://example.test/release.json".into())
+        );
+        assert!(release.may_be_signed());
+    }
+
+    #[test]
+    fn a_sums_file_with_no_signature_beside_it_is_not_signed() {
+        let zip = "p2poolv2_node-x86_64-pc-windows-msvc.zip";
+        let list = json!([{ "tag_name": "v0.0.3", "published_at": "2026-12-01T00:00:00Z",
+            "assets": [asset(zip), asset(&format!("{zip}.sha256")),
+                       asset("SHA256SUMS.txt"), asset("release.json")] }]);
+        let release = newest(&list, zip).unwrap();
+        assert_eq!(release.signed_sums, None);
+        assert!(!release.may_be_signed());
     }
 
     #[test]
