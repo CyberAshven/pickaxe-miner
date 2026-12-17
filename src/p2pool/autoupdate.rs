@@ -163,7 +163,9 @@ pub fn needs_aside(installed: &Installed, info: Option<&ReleaseInfo>) -> bool {
 }
 
 /// What to do with `offer`. A signed one installs, unless this very build
-/// failed before; nothing else installs by itself.
+/// failed before; nothing else installs by itself. With `auto_update` off,
+/// or while a swap is open (the worker runs `health`, not this, until the
+/// swap is judged), nothing changes and nothing is done, whatever the offer.
 pub fn decide(
     state: &UpdateState,
     installed: &Installed,
@@ -172,7 +174,7 @@ pub fn decide(
     now: u64,
 ) -> (UpdateState, Vec<Action>) {
     let mut next = state.clone();
-    if !auto_update {
+    if !auto_update || state.swap.is_some() {
         return (next, Vec::new());
     }
     match offer {
@@ -287,7 +289,8 @@ fn remove_any(path: &Path) -> Result<(), String> {
 }
 
 /// Moves the store aside, replacing an older aside store. No store is
-/// nothing to set aside.
+/// nothing to set aside. The old aside store is removed first, so when the
+/// rename then fails the store stays where it was and no aside store is left.
 pub fn store_aside(store: &Path) -> Result<(), String> {
     if std::fs::symlink_metadata(store).is_err() {
         return Ok(());
@@ -299,7 +302,9 @@ pub fn store_aside(store: &Path) -> Result<(), String> {
 }
 
 /// Puts the aside store back in place of the store. With no aside store it
-/// fails and leaves the store alone.
+/// fails and leaves the store alone. The store is removed before the rename,
+/// so when the rename fails there is no store, and the aside store is still
+/// there to restore by hand.
 pub fn store_restore(store: &Path) -> Result<(), String> {
     let aside = aside_path(store);
     if std::fs::symlink_metadata(&aside).is_err() {
@@ -465,6 +470,22 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn an_open_swap_starts_and_changes_nothing() {
+        let state = swapping(true);
+        let current = installed("v0.0.2", B, Some(14));
+        let unsigned = Offer::Unsigned(feed_release(Some([0xcc; 32]), false));
+        let needs = Offer::NeedsPickaxe {
+            release: feed_release(Some([0xcc; 32]), true),
+            min: "9.9.9".into(),
+        };
+        for offer in [signed(0xcc, Some(13)), unsigned, needs] {
+            let (next, actions) = decide(&state, &current, offer, true, 5000);
+            assert_eq!(next, state);
+            assert!(actions.is_empty());
+        }
     }
 
     #[test]
