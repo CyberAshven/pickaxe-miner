@@ -73,6 +73,40 @@ impl Slot {
         *lock(&self.supervisor) = Some(Supervisor::start(command, Some(self.api_port)));
         Ok(())
     }
+
+    /// The plan of the version that runs now, its peers already chosen.
+    pub fn plan(&self) -> Plan {
+        lock(&self.plan).clone()
+    }
+
+    /// How long the running version has been running (green), if it is.
+    pub fn running_for(&self) -> Option<std::time::Duration> {
+        lock(&self.supervisor)
+            .as_ref()
+            .and_then(Supervisor::running_for)
+    }
+
+    /// The restarts of the version that runs now (a swap starts at 0).
+    pub fn restarts(&self) -> u32 {
+        lock(&self.supervisor)
+            .as_ref()
+            .map_or(0, Supervisor::restarts)
+    }
+
+    /// The newest `count` lines the running version printed, oldest first.
+    pub fn log(&self, count: usize) -> Vec<String> {
+        lock(&self.supervisor)
+            .as_ref()
+            .map(|supervisor| supervisor.log(count))
+            .unwrap_or_default()
+    }
+
+    /// Stops P2Pool and starts the same version again now.
+    pub fn restart(&self) {
+        if let Some(supervisor) = lock(&self.supervisor).as_ref() {
+            supervisor.restart();
+        }
+    }
 }
 
 impl Target for Slot {

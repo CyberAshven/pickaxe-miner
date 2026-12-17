@@ -3,8 +3,10 @@
 //! green when it runs and miners can connect, the BCH node green when it
 //! answers on its chain and is synced.
 use super::feed::{Feed, GitHub};
-use super::launch::{self, Light, State, Supervisor};
+use super::launch::{self, Light, State};
 use super::release::{self, Check, Installed, Release};
+use super::slot::Target;
+use super::worker::{self, Live};
 use super::{home, peers, Settings, ShareChain};
 use crate::cli::P2poolCommand;
 use crate::config::{MiningNetwork, RuntimeConfig};
@@ -417,7 +419,9 @@ enum Exit {
 }
 
 /// Runs P2Pool until `q` or Ctrl+C, installing an update first as the
-/// policy says, and again when `u` asks for one.
+/// policy says, and again when `u` asks for one. Unless `no_update`, the
+/// update worker runs beside it and, with auto-update on, swaps in a newer
+/// signed release while it runs, as `OwnNode` does.
 fn run(
     cfg: &RuntimeConfig,
     config_path: &Path,
@@ -442,19 +446,22 @@ fn run(
         let mut plan = launch::plan(cfg, &home, &installed, &settings)?;
         plan.standalone = standalone;
         plan.with_tor_from_env()?;
-        let supervisor = Supervisor::start(plan.command()?, Some(launch::API_PORT));
+        let device_url = plan.device_url()?;
+        let updates = (!no_update).then(worker::Updates::github);
+        let live = worker::start_live(plan, installed, launch::API_PORT, updates)?;
+        let plan = live.slot.plan();
         let view = View {
             network: cfg.network,
             plan: &plan,
-            device_url: plan.device_url()?,
+            device_url,
             started: Instant::now(),
         };
         let exit = if plain {
-            report(&stop, &supervisor, &node_watch, &view, &update)
+            report(&stop, &live, &node_watch, &view, &update)
         } else {
             screen(
                 &stop,
-                &supervisor,
+                &live,
                 &node_watch,
                 &view,
                 &mut update,
@@ -462,7 +469,10 @@ fn run(
                 &home,
             )
         };
-        supervisor.stop();
+        // The version that runs now, after any update the worker made.
+        installed = live.slot.installed();
+        // The worker stops first, then P2Pool.
+        drop(live);
         match exit? {
             Exit::Quit => return Ok(()),
             Exit::Update(release) => {
@@ -495,10 +505,11 @@ struct View<'a> {
     started: Instant,
 }
 
-/// Without a screen: each change of either light as a line.
+/// Without a screen: each change of either light as a line, and each new
+/// sentence about a live update.
 fn report(
     stop: &AtomicBool,
-    supervisor: &Supervisor,
+    live: &Live,
     node_watch: &NodeWatch,
     view: &View<'_>,
     update: &Update,
@@ -522,8 +533,9 @@ fn report(
         Update::UpToDate => {}
     }
     let (mut last_p2pool, mut last_node) = (String::new(), String::new());
+    let mut last_update = None;
     while !stop.load(Ordering::Relaxed) {
-        let p2pool = format!("P2Pool: {}", supervisor.state().headline());
+        let p2pool = format!("P2Pool: {}", live.slot.state().headline());
         if p2pool != last_p2pool {
             println!("{p2pool}");
             last_p2pool = p2pool;
@@ -533,15 +545,31 @@ fn report(
             println!("{node}");
             last_node = node;
         }
+        let note = live_update(live);
+        if note != last_update {
+            if let Some(text) = &note {
+                println!("Update: {text}");
+            }
+            last_update = note;
+        }
         std::thread::sleep(Duration::from_millis(500));
     }
     Ok(Exit::Quit)
 }
 
+/// The worker's sentence about the last live update, if it made one.
+fn live_update(live: &Live) -> Option<String> {
+    live.report
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_update
+        .clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn screen(
     stop: &AtomicBool,
-    supervisor: &Supervisor,
+    live: &Live,
     node_watch: &NodeWatch,
     view: &View<'_>,
     update: &mut Update,
@@ -575,15 +603,18 @@ fn screen(
                 .draw(|frame| open.draw(frame))
                 .map_err(|e| e.to_string())?;
         } else {
+            let slot = &live.slot;
             let shown = Shown {
                 view,
-                state: supervisor.state(),
-                running_for: supervisor.running_for(),
-                restarts: supervisor.restarts(),
+                tag: slot.installed().tag,
+                state: slot.state(),
+                running_for: slot.running_for(),
+                restarts: slot.restarts(),
                 node: node_watch.check(),
                 update: &*update,
                 auto_update: settings.auto_update,
-                log: supervisor.log(40),
+                last_update: live_update(live),
+                log: slot.log(40),
                 status: &status,
             };
             terminal
@@ -622,7 +653,7 @@ fn screen(
                 Ok(open) => screens = Some(open),
                 Err(error) => status = error,
             },
-            KeyCode::Char('r') => supervisor.restart(),
+            KeyCode::Char('r') => live.slot.restart(),
             KeyCode::Char('u') => match update {
                 Update::Available(release) | Update::Unsigned(release) => {
                     return Ok(Exit::Update(release.clone()))
@@ -651,12 +682,16 @@ fn screen(
 /// One frame's content.
 struct Shown<'a> {
     view: &'a View<'a>,
+    /// The version that runs now (a live update changes it).
+    tag: String,
     state: State,
     running_for: Option<Duration>,
     restarts: u32,
     node: Option<NodeCheck>,
     update: &'a Update,
     auto_update: bool,
+    /// The worker's sentence about the last live update.
+    last_update: Option<String>,
     log: Vec<String>,
     status: &'a str,
 }
@@ -724,7 +759,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &Shown<'_>) {
         ]),
         Line::from(format!(
             "Version  {} · auto-update {} · {update}",
-            plan.tag,
+            state.tag,
             on_off(state.auto_update)
         )),
         Line::from(format!(
@@ -740,6 +775,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &Shown<'_>) {
             if state.restarts == 1 { "" } else { "s" }
         )),
     ];
+    if let Some(note) = &state.last_update {
+        // Under the version line it is about.
+        lines.insert(3, Line::from(format!("Update   {note}")));
+    }
     if !state.status.is_empty() {
         lines.push(Line::from(Span::styled(
             state.status.to_owned(),
@@ -779,7 +818,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &Shown<'_>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::node::NodeInfo;
     use crate::p2pool::feed::tests::FakeFeed;
@@ -787,7 +826,7 @@ mod tests {
 
     /// A feed whose newest release `tag` has no signature files, and the
     /// archive it serves.
-    fn unsigned_feed(tag: &str, archive: &[u8]) -> FakeFeed {
+    pub(crate) fn unsigned_feed(tag: &str, archive: &[u8]) -> FakeFeed {
         let name = release::asset_name().unwrap_or("p2poolv2_node.tar.xz");
         let url = |file: &str| format!("https://example.test/{file}");
         let list = serde_json::json!([{
@@ -908,6 +947,7 @@ mod tests {
         };
         let running = text(&Shown {
             view: &view,
+            tag: plan.tag.clone(),
             state: State::Running {
                 tip: Some(1234),
                 peers: Some(0),
@@ -917,6 +957,7 @@ mod tests {
             node: Some(node),
             update: &update,
             auto_update: false,
+            last_update: None,
             log: vec!["INFO Stratum V2 listening on 127.0.0.1:3361".into()],
             status: "",
         });
@@ -935,6 +976,7 @@ mod tests {
         }
         let down = text(&Shown {
             view: &view,
+            tag: "v0.0.2".into(),
             state: State::Restarting {
                 reason: "the BCH node is not ready: no answer".into(),
                 in_secs: 9,
@@ -944,6 +986,7 @@ mod tests {
             node: Some(NodeCheck::NoAnswer("connection refused".into())),
             update: &Update::UpToDate,
             auto_update: true,
+            last_update: Some("v0.0.2 did not start; back on v0.0.1".into()),
             log: vec![],
             status: "",
         });
@@ -951,7 +994,9 @@ mod tests {
             "P2Pool   ● stopped (the BCH node is not ready: no answer); starting again in 9s"
         ));
         assert!(down.contains("Node     ● no answer (connection refused)"));
-        assert!(down.contains("auto-update on · up to date"));
+        assert!(down.contains("Version  v0.0.2 · auto-update on · up to date"));
+        assert!(down.contains("Update   v0.0.2 did not start; back on v0.0.1"));
+        assert!(!running.contains("Update   "));
         assert_eq!(node_light(None).0, Light::Grey);
         assert_eq!(duration_text(Duration::from_secs(3_725)), "1h 02m");
         // Linked with peers to dial, and alone.

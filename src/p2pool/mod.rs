@@ -19,6 +19,7 @@ pub mod release;
 pub mod screen;
 pub mod slot;
 pub mod view;
+pub mod worker;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

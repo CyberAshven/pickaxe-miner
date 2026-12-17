@@ -1,5 +1,5 @@
 //! The decisions of a live P2Pool update, as pure functions over a small
-//! saved state. The worker (a later task) runs them against the P2Pool
+//! saved state. The worker (`worker.rs`) runs them against the P2Pool
 //! child: it asks `decide` what to do with a release it found, `health`
 //! whether the new build came up, and `housekeeping` when to drop the
 //! share-chain store it set aside. Only `load`, `save` and the three store
@@ -58,6 +58,14 @@ pub struct Swap {
     pub started_at: u64,
     /// The old share-chain store was set aside for it.
     pub aside: bool,
+}
+
+impl Swap {
+    /// What the status says when the new build did not start and the old
+    /// one runs again.
+    pub fn did_not_start(&self) -> String {
+        format!("{} did not start; back on {}", self.to.tag, self.from.tag)
+    }
 }
 
 /// What the worker keeps between runs, in `update-state.json`.
@@ -238,10 +246,7 @@ pub fn health(state: &UpdateState, answered: bool, now: u64) -> (UpdateState, Ve
     if now.saturating_sub(swap.started_at) >= HEALTH_WINDOW.as_secs() {
         next.swap = None;
         next.failed = Some(swap.to.clone());
-        next.last_update = Some(format!(
-            "{} did not start; back on {}",
-            swap.to.tag, swap.from.tag
-        ));
+        next.last_update = Some(swap.did_not_start());
         let action = Action::Rollback {
             restore_store: swap.aside,
         };

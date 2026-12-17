@@ -53,10 +53,11 @@ its tag and the first 8 hex digits of its SHA-256 (`v0.0.1-alpha build
 
 **Automatic updates are on by default**, as Claude updates itself: `pickaxe
 p2pool run` installs a newer signed release before starting P2Pool, and keeps
-the installed one if the update fails. With them off (`pickaxe p2pool set
---auto-update off`, or `a` on the screen), the screen says a newer release is
-available and `u` (or `pickaxe p2pool update`) installs it; P2Pool restarts
-on it.
+the installed one if the update fails. While P2Pool runs, newer signed
+releases are swapped in too (see "Live updates"). With them off (`pickaxe
+p2pool set --auto-update off`, or `a` on the screen), the screen says a newer
+release is available and `u` (or `pickaxe p2pool update`) installs it; P2Pool
+restarts on it.
 
 ### Signed releases
 
@@ -81,6 +82,56 @@ unsigned; it installs only when you run `pickaxe p2pool update`"). The manual
 paths, `pickaxe p2pool update`, `u` on the screen and the window's Update
 P2Pool button, still install an unsigned release, after saying it is
 unsigned.
+
+### Live updates
+
+A running P2Pool updates in the background. `pickaxe p2pool run`, the
+window, `stratum-v2 serve --own-p2pool` and the node's service each run an
+update worker beside P2Pool; `pickaxe p2pool run --no-update` runs none.
+
+- **Schedule:** P2Pool is checked as it starts, then every 10 minutes while
+  it runs, through Pickaxe's own HTTP client and its proxy setting. When
+  GitHub's rate limit asks for a longer wait (common on Tor exits), the next
+  check waits that long. Each check reads `p2pool/settings.json` first: with
+  auto-update off, or a settings file that does not read, no request is made
+  and nothing installs. Turned back on, it checks at the next round.
+- **Download:** only a signed release installs by itself (see "Signed
+  releases"). It is downloaded and unpacked into its own version folder
+  beside the running one, which keeps serving meanwhile. When the download
+  fails (the network drops, the disk fills, the proxy is down), the running
+  P2Pool and `installed.json` stay as they were, the status says "P2Pool TAG
+  did not download: REASON", and the next check tries again.
+- **Swap:** Pickaxe stops the running P2Pool with SIGTERM (and a kill after
+  10 seconds), starts the new binary with the same configuration and watches
+  its API.
+- **Health:** the new version is healthy once its API answers `/health`
+  within 120 seconds of the swap. Healthy means the process runs and its API
+  answers; its share chain may still be syncing. The status then says
+  "Updated P2Pool OLD to NEW".
+- **Rollback:** when the API does not answer within 120 seconds, or Pickaxe
+  cannot start the new version at all (its configuration or the store move
+  failed), Pickaxe goes back to the version before it and says "NEW did not
+  start; back on OLD". That build, its tag and SHA-256, is not tried again;
+  a rebuild on the same tag is, and so is a newer tag.
+- **Share-chain store:** when the new release's signed `release.json` names
+  another store format than the installed version's (a share-chain rule
+  change), or either one is unknown, the store
+  (`p2pool/store-<network>-<chain>.db`) is set aside as `<store>.previous`
+  before the new version starts, and the new version syncs a fresh one from
+  its peers. A standalone node has no peers, so it starts a new share chain,
+  as after a manual update. A rollback puts the old store back. Once the new
+  version has run healthy for a day, the store set aside is deleted. With
+  the same store format on both sides, the store stays in place.
+- **Pickaxe first:** a release whose `release.json` asks for a newer Pickaxe
+  (`min_pickaxe`) does not install; Pickaxe's own updater is asked to check
+  now instead.
+- **State:** `p2pool/update-state.json` keeps the swap under way, the build
+  that failed and the last sentence. A Pickaxe stopped during a swap judges
+  it again when it starts, with a fresh 120 seconds.
+
+The screen shows the last sentence on its "Update" line, `--no-tui` prints
+it as an "Update:" line each time it changes, and the ASIC dashboard shows
+it beside P2Pool's light.
 
 ## Running
 
@@ -393,8 +444,6 @@ pickaxe stratum-v2 serve --config pool.json --network chipnet \
 - The desktop window (`pickaxe gui`) does not show P2Pool's screens yet.
 - `v0.0.1-alpha` predates P2Pool's `/miner` API and its template-refresh
   fix; a new release brings them to everyone running it.
-- A newer release that will not start is not rolled back by itself; the
-  screen shows it restarting, and `pickaxe p2pool rollback` returns.
 - `--node-zmq` takes a host on this computer or the home network, Tailscale
   addresses (100.64.0.0/10) included, but not Tailscale names (`*.ts.net`);
   give such a node's Tailscale address.

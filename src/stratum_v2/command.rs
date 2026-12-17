@@ -625,9 +625,9 @@ fn serve(
     let pool_address = (!pools.is_empty()).then(|| match &own_p2pool {
         Some(own) if pool_mode => format!(
             "your P2Pool ({}; each miner under their own address)",
-            own.tag
+            own.tag()
         ),
-        Some(own) => format!("your P2Pool node ({})", own.tag),
+        Some(own) => format!("your P2Pool node ({})", own.tag()),
         None => pools
             .iter()
             .map(|pool| pool.address.as_str())
