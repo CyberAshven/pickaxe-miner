@@ -2,6 +2,7 @@
 //! P2Pool, with a screen of lights as Gupaxx shows its processes: P2Pool
 //! green when it runs and miners can connect, the BCH node green when it
 //! answers on its chain and is synced.
+use super::feed::{Feed, GitHub};
 use super::launch::{self, Light, State, Supervisor};
 use super::release::{self, Check, Installed, Release};
 use super::{home, peers, Settings, ShareChain};
@@ -76,6 +77,7 @@ pub fn command(
                 Ok(())
             }
             Check::Available { release, .. } => {
+                println!("P2Pool {}: {}.", release.tag, release.signature_text());
                 let installed = release::install(&home, &release)?;
                 println!(
                     "Installed P2Pool {} (SHA-256 {} as published).",
@@ -255,21 +257,60 @@ fn linked_text(plan: &launch::Plan) -> String {
 pub(crate) enum Update {
     UpToDate,
     Available(Release),
+    /// A newer release that is not signed: it never installs by itself,
+    /// only when the user asks (`u`, `pickaxe p2pool update`).
+    Unsigned(Release),
     /// The release list could not be read.
     Unknown(String),
     Failed(String),
 }
 
+impl Update {
+    /// The line for a release that waits for the user's say.
+    pub(crate) fn unsigned_text(release: &Release) -> String {
+        format!(
+            "P2Pool {} is unsigned; it installs only when you run `pickaxe p2pool update`",
+            release.tag
+        )
+    }
+}
+
+/// Installs `release` by itself, only if it verifies as signed: `None`
+/// when it is not (nothing is downloaded then), an error when its
+/// signature does not verify or the install fails.
+fn install_if_signed(
+    home: &Path,
+    release: &Release,
+    feed: &dyn Feed,
+) -> Result<Option<Installed>, String> {
+    let verified = release::verify_with(release, feed)?;
+    if !verified.trust.is_signed() {
+        return Ok(None);
+    }
+    release::install_verified(home, release, &verified, feed).map(Some)
+}
+
 /// The installed P2Pool after applying the update policy: install when
-/// none is installed; with auto-update on, install a newer release (and
-/// keep the current one if that fails); with it off, offer it.
+/// none is installed; with auto-update on, install a newer signed release
+/// (and keep the current one if that fails); with it off, or when the
+/// release is unsigned, offer it.
 pub(crate) fn prepare(
     home: &Path,
     settings: &Settings,
     no_update: bool,
 ) -> Result<(Installed, Update), String> {
+    prepare_with(home, settings, no_update, &GitHub)
+}
+
+/// `prepare` through `feed`.
+pub(crate) fn prepare_with(
+    home: &Path,
+    settings: &Settings,
+    no_update: bool,
+    feed: &dyn Feed,
+) -> Result<(Installed, Update), String> {
     let current = release::installed(home)?.filter(|installed| installed.binary.is_file());
-    let checked = release::check(home);
+    let checked = release::check_with(home, feed);
     match (current, checked) {
         (None, Ok(Check::Available { release, .. })) => {
             println!(
@@ -277,13 +318,21 @@ pub(crate) fn prepare(
                 release.tag,
                 release::REPOSITORY
             );
-            Ok((release::install(home, &release)?, Update::UpToDate))
+            match install_if_signed(home, &release, feed)? {
+                Some(installed) => Ok((installed, Update::UpToDate)),
+                None => Err(format!(
+                    "P2Pool {} is unsigned and does not install by itself; \
+                     run `pickaxe p2pool update` to install it",
+                    release.tag
+                )),
+            }
         }
         (None, Ok(Check::UpToDate(_))) => {
             Err("P2Pool's binary is missing; run `pickaxe p2pool update`".into())
         }
         (None, Err(error)) => Err(format!(
-            "P2Pool is not installed and its releases cannot be read: {error}"
+            "P2Pool is not installed and its releases cannot be read: {}",
+            String::from(error)
         )),
         (Some(current), Ok(Check::Available { release, .. }))
             if settings.auto_update && !no_update =>
@@ -293,8 +342,9 @@ pub(crate) fn prepare(
                 current.label(),
                 release.label()
             );
-            match release::install(home, &release) {
-                Ok(installed) => Ok((installed, Update::UpToDate)),
+            match install_if_signed(home, &release, feed) {
+                Ok(Some(installed)) => Ok((installed, Update::UpToDate)),
+                Ok(None) => Ok((current, Update::Unsigned(release))),
                 Err(error) => Ok((current, Update::Failed(format!("{}: {error}", release.tag)))),
             }
         }
@@ -302,7 +352,7 @@ pub(crate) fn prepare(
             Ok((current, Update::Available(release)))
         }
         (Some(current), Ok(Check::UpToDate(_))) => Ok((current, Update::UpToDate)),
-        (Some(current), Err(error)) => Ok((current, Update::Unknown(error))),
+        (Some(current), Err(error)) => Ok((current, Update::Unknown(String::from(error)))),
     }
 }
 
@@ -359,7 +409,11 @@ pub(crate) fn node_light(check: Option<&NodeCheck>) -> (Light, String) {
 /// How a run of the screen ended.
 enum Exit {
     Quit,
+    /// The user asked for this release: it installs signed or not.
     Update(Release),
+    /// Auto-update was turned on with this release waiting: it installs
+    /// only if it is signed.
+    AutoUpdate(Release),
 }
 
 /// Runs P2Pool until `q` or Ctrl+C, installing an update first as the
@@ -408,11 +462,22 @@ fn run(
         supervisor.stop();
         match exit? {
             Exit::Quit => return Ok(()),
-            Exit::Update(release) => match release::install(&home, &release) {
-                Ok(next) => {
+            Exit::Update(release) => {
+                println!("P2Pool {}: {}.", release.tag, release.signature_text());
+                match release::install(&home, &release) {
+                    Ok(next) => {
+                        installed = next;
+                        update = Update::UpToDate;
+                    }
+                    Err(error) => update = Update::Failed(format!("{}: {error}", release.tag)),
+                }
+            }
+            Exit::AutoUpdate(release) => match install_if_signed(&home, &release, &GitHub) {
+                Ok(Some(next)) => {
                     installed = next;
                     update = Update::UpToDate;
                 }
+                Ok(None) => update = Update::Unsigned(release),
                 Err(error) => update = Update::Failed(format!("{}: {error}", release.tag)),
             },
         }
@@ -448,6 +513,7 @@ fn report(
             "P2Pool {} is available: `pickaxe p2pool update`, or auto-update on.",
             release.label()
         ),
+        Update::Unsigned(release) => println!("{}", Update::unsigned_text(release)),
         Update::Failed(error) => println!("P2Pool update failed: {error}"),
         Update::Unknown(error) => println!("P2Pool updates unknown: {error}"),
         Update::UpToDate => {}
@@ -555,7 +621,9 @@ fn screen(
             },
             KeyCode::Char('r') => supervisor.restart(),
             KeyCode::Char('u') => match update {
-                Update::Available(release) => return Ok(Exit::Update(release.clone())),
+                Update::Available(release) | Update::Unsigned(release) => {
+                    return Ok(Exit::Update(release.clone()))
+                }
                 _ => status = "No newer P2Pool release to install.".into(),
             },
             KeyCode::Char('a') => {
@@ -564,7 +632,7 @@ fn screen(
                     Ok(()) if settings.auto_update => {
                         if let Update::Available(release) = update {
                             // Auto-update on: install what is waiting now.
-                            return Ok(Exit::Update(release.clone()));
+                            return Ok(Exit::AutoUpdate(release.clone()));
                         }
                     }
                     Ok(()) => {}
@@ -633,6 +701,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &Shown<'_>) {
                 " · press u to install"
             }
         ),
+        Update::Unsigned(release) => {
+            format!("{} is unsigned · press u to install it", release.label())
+        }
         Update::Unknown(error) => format!("updates unknown ({error})"),
         Update::Failed(error) => format!("update failed ({error})"),
     };
@@ -708,6 +779,70 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &Shown<'_>) {
 mod tests {
     use super::*;
     use crate::node::NodeInfo;
+    use crate::p2pool::feed::tests::FakeFeed;
+    use crate::p2pool::release::tests::archive;
+
+    /// A feed whose newest release `tag` has no signature files, and the
+    /// archive it serves.
+    fn unsigned_feed(tag: &str, archive: &[u8]) -> FakeFeed {
+        let name = release::asset_name().unwrap_or("p2poolv2_node.tar.xz");
+        let url = |file: &str| format!("https://example.test/{file}");
+        let list = serde_json::json!([{
+            "tag_name": tag, "published_at": "2026-12-01T00:00:00Z",
+            "assets": [
+                { "name": name, "browser_download_url": url(name) },
+                { "name": format!("{name}.sha256"),
+                  "browser_download_url": url(&format!("{name}.sha256")) }
+            ]
+        }]);
+        FakeFeed::new()
+            .with(release::RELEASES, list.to_string())
+            .with(
+                &url(&format!("{name}.sha256")),
+                format!("{}  {name}\n", hex::encode(release::sha256(archive))),
+            )
+            .with(&url(name), archive.to_vec())
+    }
+
+    #[test]
+    fn prepare_leaves_an_unsigned_newer_release_on_offer_with_auto_update_on() {
+        let home = crate::p2pool::test_dir("prepare-unsigned");
+        let name = release::asset_name().unwrap_or("p2poolv2_node.tar.xz");
+        let old = archive(&[(release::BINARY, b"node one")]);
+        let current =
+            release::install_archive(&home, "v0.0.1", name, &old, release::sha256(&old)).unwrap();
+        let new = archive(&[(release::BINARY, b"node two")]);
+        let feed = unsigned_feed("v0.0.2", &new);
+        let settings = Settings {
+            auto_update: true,
+            ..Settings::default()
+        };
+        let (installed, update) = prepare_with(&home, &settings, false, &feed).unwrap();
+        assert_eq!(installed, current);
+        match update {
+            Update::Unsigned(release) => assert_eq!(release.tag, "v0.0.2"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(release::installed(&home).unwrap().unwrap(), current);
+        // The archive was never downloaded.
+        assert!(!feed
+            .requests()
+            .iter()
+            .any(|url| url == &format!("https://example.test/{name}")));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn prepare_refuses_to_install_an_unsigned_first_p2pool_by_itself() {
+        let home = crate::p2pool::test_dir("prepare-first");
+        let new = archive(&[(release::BINARY, b"node two")]);
+        let feed = unsigned_feed("v0.0.2", &new);
+        let error = prepare_with(&home, &Settings::default(), false, &feed).unwrap_err();
+        assert!(error.contains("unsigned"), "{error}");
+        assert!(error.contains("`pickaxe p2pool update`"), "{error}");
+        assert_eq!(release::installed(&home).unwrap(), None);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn the_screen_shows_both_lights_the_version_and_where_devices_connect() {

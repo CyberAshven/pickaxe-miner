@@ -79,6 +79,7 @@ impl OwnNode {
                     "P2Pool {} is available: `pickaxe p2pool update`",
                     release.tag
                 )),
+                Update::Unsigned(release) => Some(Update::unsigned_text(&release)),
                 Update::Failed(error) => Some(format!("P2Pool update failed: {error}")),
                 Update::Unknown(error) => Some(format!("P2Pool updates unknown: {error}")),
                 Update::UpToDate => None,

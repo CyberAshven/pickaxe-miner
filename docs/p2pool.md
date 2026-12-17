@@ -52,18 +52,35 @@ its tag and the first 8 hex digits of its SHA-256 (`v0.0.1-alpha build
 1a2b3c4d`).
 
 **Automatic updates are on by default**, as Claude updates itself: `pickaxe
-p2pool run` installs a newer release before starting P2Pool, and keeps the
-installed one if the update fails. With them off (`pickaxe p2pool set
+p2pool run` installs a newer signed release before starting P2Pool, and keeps
+the installed one if the update fails. With them off (`pickaxe p2pool set
 --auto-update off`, or `a` on the screen), the screen says a newer release is
 available and `u` (or `pickaxe p2pool update`) installs it; P2Pool restarts
 on it.
 
-What the check proves: the file is the one published beside its checksum in
-that repository, over HTTPS. It does not prove who built it: the checksum is
-not signed, and `v0.0.1-alpha`'s Windows archive was built locally rather
-than by P2Pool's release workflow. Building every platform in that workflow
-and publishing one signed or attested checksum file is the next step on
-P2Pool's side (release tooling only).
+### Signed releases
+
+Only a signed release installs by itself: a first install, an update at
+start, and turning auto-update on with a release waiting. A release is signed
+when it carries `SHA256SUMS.txt` and its Sigstore bundle
+(`SHA256SUMS.txt.sigstore.json`), the bundle verifies against P2Pool's
+release workflow (`.github/workflows/release-sign.yml` of
+CyberAshven/BitcoinCash-p2poolv2, run on `refs/heads/main` through GitHub
+Actions), and the archive's SHA-256 is the entry in the signed sums. A signed
+set may also carry `release.json` (store format, minimum Pickaxe), read from
+the same signed sums. A signature that is present but does not verify stops
+the install.
+
+Unsigned means the release has no such signature files. The check then
+proves only that the file is the one published beside its checksum in that
+repository, over HTTPS. It does not prove who built it, and `v0.0.1-alpha`'s
+Windows archive was built locally rather than by P2Pool's release workflow.
+An unsigned release never installs by itself: a first install fails and says
+to run `pickaxe p2pool update`, and a newer one stays on offer ("P2Pool TAG is
+unsigned; it installs only when you run `pickaxe p2pool update`"). The manual
+paths, `pickaxe p2pool update`, `u` on the screen and the window's Update
+P2Pool button, still install an unsigned release, after saying it is
+unsigned.
 
 ## Running
 

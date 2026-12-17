@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 pub const REPOSITORY: &str = "CyberAshven/BitcoinCash-p2poolv2";
 /// Every release, newest first: `releases/latest` skips pre-releases, and
 /// P2Pool has published only pre-releases so far.
-const RELEASES: &str =
+pub(crate) const RELEASES: &str =
     "https://api.github.com/repos/CyberAshven/BitcoinCash-p2poolv2/releases?per_page=30";
 /// The largest archive Pickaxe downloads.
 const ARCHIVE_LIMIT: usize = 256 << 20;
