@@ -4,6 +4,9 @@
 //! Fulcrum servers and https nodes; no HTTP library is added for this.
 //! Pickaxe's own updates (`crate::update`) fetch through `fetch`, which also
 //! sends an ETag, limits where redirects may go and reports progress.
+//! With `PICKAXE_PROXY` set (as a node that runs behind Tor or another SOCKS5
+//! proxy starts Pickaxe), every request to a host other than this computer
+//! goes through that proxy (`Proxy`).
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{
@@ -15,6 +18,192 @@ use std::time::{Duration, Instant};
 
 /// Redirects followed before giving up.
 const MAX_REDIRECTS: usize = 6;
+
+// Requests through a SOCKS5 proxy
+// What: `PICKAXE_PROXY` names a SOCKS5 proxy, `socks5h://HOST:PORT` (the
+// proxy resolves names, as Tor needs) or `socks5://HOST:PORT` (this computer
+// resolves them). Every request this module makes to a host other than
+// this computer then goes through it: update checks and downloads, P2Pool
+// releases, a P2Pool node API elsewhere. Requests to this computer stay
+// direct. Node, Fulcrum, pool and P2Pool peer connections do not use it. A value that is not
+// one of these stops the request; it never falls back to a direct
+// connection.
+// Why: a node behind Tor started Pickaxe, and Pickaxe reached GitHub
+// directly, showing the miner's address.
+// Look here if: a download fails with "proxy", or a request skips the proxy.
+/// The environment variable that names the proxy.
+pub const PROXY_ENV: &str = "PICKAXE_PROXY";
+
+/// A SOCKS5 proxy (RFC 1928) without authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proxy {
+    host: String,
+    port: u16,
+    /// `socks5h`: the proxy resolves host names, so no lookup leaves here.
+    remote_names: bool,
+}
+
+/// The proxy `value` names; `None` when it is unset or empty.
+pub fn proxy_from(value: Option<&str>) -> Result<Option<Proxy>, String> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let bad = || format!("{PROXY_ENV}={value}: use socks5h://HOST:PORT or socks5://HOST:PORT");
+    let (remote_names, rest) = if let Some(rest) = value.strip_prefix("socks5h://") {
+        (true, rest)
+    } else if let Some(rest) = value.strip_prefix("socks5://") {
+        (false, rest)
+    } else {
+        return Err(bad());
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, port) = if let Some(bracketed) = rest.strip_prefix('[') {
+        let (host, port) = bracketed.split_once("]:").ok_or_else(bad)?;
+        host.parse::<std::net::Ipv6Addr>().map_err(|_| bad())?;
+        (host, port)
+    } else {
+        let (host, port) = rest.rsplit_once(':').ok_or_else(bad)?;
+        if host.is_empty() || host.contains(['/', '@', ':', '[', ']']) {
+            return Err(bad());
+        }
+        (host, port)
+    };
+    let port: u16 = port.parse().map_err(|_| bad())?;
+    if port == 0 {
+        return Err(bad());
+    }
+    Ok(Some(Proxy {
+        host: host.to_owned(),
+        port,
+        remote_names,
+    }))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's proxy in place of the environment's (tests run in parallel,
+    /// so they never set the environment).
+    static TEST_PROXY: std::cell::RefCell<Option<Option<Proxy>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The proxy `PICKAXE_PROXY` names, if any.
+fn proxy() -> Result<Option<Proxy>, String> {
+    #[cfg(test)]
+    if let Some(proxy) = TEST_PROXY.with(|test| test.borrow().clone()) {
+        return Ok(proxy);
+    }
+    proxy_from(std::env::var(PROXY_ENV).ok().as_deref())
+}
+
+/// Whether `host` is this computer, which is reached without the proxy.
+fn on_this_computer(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The longest host name a SOCKS5 request carries (its length is one byte).
+const SOCKS_NAME_MAX: usize = 255;
+
+/// Asks the proxy on `stream` to connect to `host:port` (RFC 1928, no
+/// authentication). `host` is a name only when the proxy resolves names.
+fn socks5_connect(stream: &mut (impl Read + Write), host: &str, port: u16) -> Result<(), String> {
+    let fail = |what: &str| format!("SOCKS5 proxy: {what}");
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .map_err(|error| fail(&error.to_string()))?;
+    let mut choice = [0u8; 2];
+    stream
+        .read_exact(&mut choice)
+        .map_err(|error| fail(&error.to_string()))?;
+    if choice != [0x05, 0x00] {
+        return Err(fail("it wants a login, which Pickaxe does not send"));
+    }
+    let mut request = vec![0x05, 0x01, 0x00];
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            request.push(0x01);
+            request.extend(ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            request.push(0x04);
+            request.extend(ip.octets());
+        }
+        Err(_) => {
+            if host.is_empty() || host.len() > SOCKS_NAME_MAX {
+                return Err(fail(&format!("the host name {host} is not 1 to 255 bytes")));
+            }
+            request.push(0x03);
+            request.push(host.len() as u8);
+            request.extend(host.as_bytes());
+        }
+    }
+    request.extend(port.to_be_bytes());
+    stream
+        .write_all(&request)
+        .map_err(|error| fail(&error.to_string()))?;
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .map_err(|error| fail(&error.to_string()))?;
+    if head[0] != 0x05 {
+        return Err(fail("not a SOCKS5 answer"));
+    }
+    if head[1] != 0x00 {
+        return Err(fail(&format!("refused {host}:{port} (code {})", head[1])));
+    }
+    // The address the proxy bound, then its port; neither is needed.
+    let skip = match head[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut length = [0u8; 1];
+            stream
+                .read_exact(&mut length)
+                .map_err(|error| fail(&error.to_string()))?;
+            usize::from(length[0]) + 2
+        }
+        _ => return Err(fail("an unknown address type in its answer")),
+    };
+    let mut bound = vec![0u8; skip];
+    stream
+        .read_exact(&mut bound)
+        .map_err(|error| fail(&error.to_string()))
+}
+
+/// A connection to `host:port`, through `proxy` unless `host` is this
+/// computer.
+fn open(host: &str, port: u16, budget: Budget, proxy: Option<&Proxy>) -> Result<TcpStream, String> {
+    let connect = |host: &str, port: u16| {
+        addresses(host, port, budget)?
+            .into_iter()
+            .find_map(|address| TcpStream::connect_timeout(&address, budget.step()?).ok())
+            .ok_or_else(|| format!("nothing answers at {host}:{port}"))
+    };
+    let Some(proxy) = proxy.filter(|_| !on_this_computer(host)) else {
+        return connect(host, port);
+    };
+    // With socks5://, this computer resolves the name and hands over an
+    // address; with socks5h://, the name goes to the proxy.
+    let target = if proxy.remote_names || host.parse::<IpAddr>().is_ok() {
+        host.to_owned()
+    } else {
+        addresses(host, port, budget)?
+            .first()
+            .map(|address| address.ip().to_string())
+            .ok_or_else(|| format!("{host}: no address"))?
+    };
+    let stream = connect(&proxy.host, proxy.port)
+        .map_err(|error| format!("SOCKS5 proxy {}:{}: {error}", proxy.host, proxy.port))?;
+    if let Budget::Each(timeout) = budget {
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+    }
+    let mut bounded = Bounded { stream, budget };
+    socks5_connect(&mut bounded, &target, port)?;
+    Ok(bounded.stream)
+}
+
 /// Room for the status line and headers above the body limit.
 const HEADER_ROOM: usize = 64 << 10;
 
@@ -368,10 +557,7 @@ fn request_once(
     progress: Option<&dyn Fn(usize)>,
 ) -> Result<Response, String> {
     let target = parse_url(url)?;
-    let stream = addresses(&target.host, target.port, budget)?
-        .into_iter()
-        .find_map(|address| TcpStream::connect_timeout(&address, budget.step()?).ok())
-        .ok_or_else(|| format!("nothing answers at {}:{}", target.host, target.port))?;
+    let stream = open(&target.host, target.port, budget, proxy()?.as_ref())?;
     if let Budget::Each(timeout) = budget {
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
@@ -605,6 +791,248 @@ pub(crate) mod tests {
             .unwrap_err()
             .contains("larger than 5"));
         assert!(parse_response(b"SSH-2.0\r\n\r\n", 5).is_err());
+    }
+
+    #[test]
+    fn a_proxy_setting_is_socks5_or_socks5h_with_a_port() {
+        let proxy = |host: &str, port, remote_names| {
+            Ok(Some(Proxy {
+                host: host.into(),
+                port,
+                remote_names,
+            }))
+        };
+        assert_eq!(proxy_from(None), Ok(None));
+        assert_eq!(proxy_from(Some("  ")), Ok(None));
+        assert_eq!(
+            proxy_from(Some("socks5h://127.0.0.1:9050")),
+            proxy("127.0.0.1", 9050, true)
+        );
+        assert_eq!(
+            proxy_from(Some("socks5://tor.lan:9150/")),
+            proxy("tor.lan", 9150, false)
+        );
+        assert_eq!(
+            proxy_from(Some("socks5h://[::1]:9050")),
+            proxy("::1", 9050, true)
+        );
+        assert_eq!(
+            proxy_from(Some("socks5h://[fe80:0:0:0:0:0:0:1]:1")),
+            proxy("fe80:0:0:0:0:0:0:1", 1, true)
+        );
+        assert_eq!(
+            proxy_from(Some("socks5h://h:65535")),
+            proxy("h", 65535, true)
+        );
+        for bad in [
+            "127.0.0.1:9050",
+            "http://127.0.0.1:9050",
+            "socks4://127.0.0.1:9050",
+            "socks5h://127.0.0.1",
+            "socks5h://:9050",
+            "socks5h://127.0.0.1:0",
+            "socks5h://127.0.0.1:65536",
+            "socks5h://user@127.0.0.1:9050",
+            "socks5h://::1:9050",
+            "socks5h://[not-ip]:9050",
+        ] {
+            assert!(proxy_from(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// Reads from `answer` and keeps what is written.
+    struct Scripted {
+        answer: io::Cursor<Vec<u8>>,
+        sent: Vec<u8>,
+    }
+
+    impl Read for Scripted {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.answer.read(buffer)
+        }
+    }
+
+    impl Write for Scripted {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.sent.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scripted(answer: &[u8]) -> Scripted {
+        Scripted {
+            answer: io::Cursor::new(answer.to_vec()),
+            sent: Vec::new(),
+        }
+    }
+
+    /// Accepted, and the proxy bound an IPv4 address.
+    const GRANTED: [u8; 12] = [5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn a_socks5_host_name_carries_255_bytes_and_not_256() {
+        let name = "a".repeat(SOCKS_NAME_MAX);
+        let mut stream = scripted(&GRANTED);
+        socks5_connect(&mut stream, &name, 443).unwrap();
+        assert_eq!(&stream.sent[..3], [5, 1, 0]);
+        assert_eq!(&stream.sent[3..8], [5, 1, 0, 3, 255]);
+        assert_eq!(stream.sent.len(), 3 + 5 + 255 + 2);
+        assert_eq!(&stream.sent[stream.sent.len() - 2..], 443u16.to_be_bytes());
+        let mut stream = scripted(&GRANTED);
+        let error = socks5_connect(&mut stream, &format!("{name}a"), 443).unwrap_err();
+        assert!(error.contains("1 to 255 bytes"), "{error}");
+        // Only the greeting went out; the over-long name never did.
+        assert_eq!(stream.sent, [5, 1, 0]);
+        // Addresses go as addresses.
+        let mut stream = scripted(&GRANTED);
+        socks5_connect(&mut stream, "192.0.2.7", 80).unwrap();
+        assert_eq!(&stream.sent[3..], [5, 1, 0, 1, 192, 0, 2, 7, 0, 80]);
+        let mut stream = scripted(&GRANTED);
+        socks5_connect(&mut stream, "2001:db8::1", 80).unwrap();
+        assert_eq!(&stream.sent[3..7], [5, 1, 0, 4]);
+        assert_eq!(stream.sent.len(), 3 + 4 + 16 + 2);
+    }
+
+    #[test]
+    fn a_socks5_proxy_that_wants_a_login_or_refuses_stops_the_request() {
+        let error = socks5_connect(&mut scripted(&[5, 0xff]), "github.com", 443).unwrap_err();
+        assert!(error.contains("login"), "{error}");
+        let error =
+            socks5_connect(&mut scripted(&[5, 0, 5, 5, 0, 1]), "github.com", 443).unwrap_err();
+        assert!(error.contains("refused github.com:443 (code 5)"), "{error}");
+        let error =
+            socks5_connect(&mut scripted(&[5, 0, 4, 0, 0, 1]), "github.com", 443).unwrap_err();
+        assert!(error.contains("not a SOCKS5 answer"), "{error}");
+        // A proxy that closes early is an error, not a hang.
+        assert!(socks5_connect(&mut scripted(&[5, 0, 5, 0]), "github.com", 443).is_err());
+        // The bound address may be a name: its length byte is honoured.
+        let mut answer = vec![5, 0, 5, 0, 0, 3, 4];
+        answer.extend(b"tor1");
+        answer.extend([0, 0]);
+        socks5_connect(&mut scripted(&answer), "github.com", 443).unwrap();
+    }
+
+    /// A SOCKS5 proxy on 127.0.0.1 that sends every connection to
+    /// `127.0.0.1:upstream` and reports the host and port each asked for.
+    fn socks_proxy(upstream: u16) -> (u16, mpsc::Receiver<(String, u16)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(mut client) = client else { return };
+                let mut greeting = [0u8; 3];
+                client.read_exact(&mut greeting).unwrap();
+                client.write_all(&[5, 0]).unwrap();
+                let mut head = [0u8; 4];
+                client.read_exact(&mut head).unwrap();
+                let host = match head[3] {
+                    1 => {
+                        let mut ip = [0u8; 4];
+                        client.read_exact(&mut ip).unwrap();
+                        std::net::Ipv4Addr::from(ip).to_string()
+                    }
+                    3 => {
+                        let mut length = [0u8; 1];
+                        client.read_exact(&mut length).unwrap();
+                        let mut name = vec![0u8; usize::from(length[0])];
+                        client.read_exact(&mut name).unwrap();
+                        String::from_utf8(name).unwrap()
+                    }
+                    other => panic!("address type {other}"),
+                };
+                let mut asked = [0u8; 2];
+                client.read_exact(&mut asked).unwrap();
+                send.send((host, u16::from_be_bytes(asked))).unwrap();
+                let server = TcpStream::connect(("127.0.0.1", upstream)).unwrap();
+                client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+                let (mut up_read, mut up_write) = (server.try_clone().unwrap(), server);
+                let (mut down_read, mut down_write) = (client.try_clone().unwrap(), client);
+                std::thread::spawn(move || {
+                    let _ = io::copy(&mut down_read, &mut up_write);
+                    let _ = up_write.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = io::copy(&mut up_read, &mut down_write);
+                // The server closed: close the client too (its clone above
+                // still holds the socket open).
+                let _ = down_write.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        (port, receive)
+    }
+
+    fn with_proxy<T>(proxy: Option<Proxy>, run: impl FnOnce() -> T) -> T {
+        TEST_PROXY.with(|test| *test.borrow_mut() = Some(proxy));
+        let out = run();
+        TEST_PROXY.with(|test| *test.borrow_mut() = None);
+        out
+    }
+
+    #[test]
+    fn requests_go_through_the_socks5_proxy_and_this_computer_stays_direct() {
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata".to_vec();
+        let upstream = serve(vec![answer.clone(), answer.clone()]);
+        let (socks, asked) = socks_proxy(upstream);
+        let through = |remote_names| Proxy {
+            host: "127.0.0.1".into(),
+            port: socks,
+            remote_names,
+        };
+        // socks5h: the name goes to the proxy, never to a lookup here.
+        let response = with_proxy(Some(through(true)), || {
+            get(
+                "http://releases.pickaxe.invalid:8080/asset",
+                "*/*",
+                100,
+                Duration::from_secs(5),
+            )
+        })
+        .unwrap();
+        assert_eq!(response.body, b"data");
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("releases.pickaxe.invalid".to_owned(), 8080)
+        );
+        // An address goes through as an address.
+        let response = with_proxy(Some(through(false)), || {
+            get("http://192.0.2.9/asset", "*/*", 100, Duration::from_secs(5))
+        })
+        .unwrap();
+        assert_eq!(response.body, b"data");
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("192.0.2.9".to_owned(), 80)
+        );
+        // This computer is reached directly, proxy or not.
+        let direct = serve(vec![answer]);
+        let response = with_proxy(Some(through(true)), || {
+            get(
+                &format!("http://127.0.0.1:{direct}/api"),
+                "*/*",
+                100,
+                Duration::from_secs(5),
+            )
+        })
+        .unwrap();
+        assert_eq!(response.body, b"data");
+        assert!(asked.recv_timeout(Duration::from_millis(300)).is_err());
+        // A proxy that does not answer stops the request: no direct try.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = closed.local_addr().unwrap().port();
+        drop(closed);
+        let error = with_proxy(
+            Some(Proxy {
+                host: "127.0.0.1".into(),
+                port: dead,
+                remote_names: true,
+            }),
+            || get("http://192.0.2.9/asset", "*/*", 100, Duration::from_secs(2)),
+        )
+        .unwrap_err();
+        assert!(error.contains("SOCKS5 proxy 127.0.0.1"), "{error}");
     }
 
     #[test]

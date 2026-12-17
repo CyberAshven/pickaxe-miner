@@ -102,6 +102,21 @@ kept. Nothing else polls.
 `--no-update-check` turns checks, installs and the swap off for one run.
 `pickaxe update set --check off` turns checks off for good.
 
+## Through a proxy
+
+With `PICKAXE_PROXY=socks5h://HOST:PORT` (or `socks5://HOST:PORT`) set,
+the web requests Pickaxe makes to another computer go through that SOCKS5
+proxy: update checks and downloads, P2Pool releases, and the API of a P2Pool
+node on another computer. With `socks5h` the
+proxy looks up the names, as Tor needs, so no name lookup leaves this
+computer; with `socks5` this computer looks them up. Requests to this
+computer, such as a local node API, stay direct. A value that is not one of
+these, or a proxy that does not answer, stops the request: Pickaxe never
+falls back to a direct connection. A node that runs behind a proxy, such as
+BCHN Dirty with `-proxy`, passes it when its MINE button starts Pickaxe.
+The proxy takes no login. Connections to nodes, Fulcrum servers, pools and
+P2Pool peers do not use it.
+
 ## Installing and applying
 
 An update is downloaded and checked, then unpacked into

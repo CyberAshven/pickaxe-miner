@@ -196,7 +196,11 @@ pickaxe-gui gui --start --network mainnet|chipnet \
   --source node [--address PAYOUT]
 ```
 
-with `PICKAXE_NODE_RPC_COOKIE` naming the node's cookie. Every mode then
+with `PICKAXE_NODE_RPC_COOKIE` naming the cookie of the node, or with
+`PICKAXE_NODE_RPC_USER` and `PICKAXE_NODE_RPC_PASSWORD` when the node takes
+`-rpcuser` and `-rpcpassword` and writes no cookie. A node that reaches the
+internet through a SOCKS5 proxy also sets `PICKAXE_PROXY`, so update checks
+and downloads go through it too ([updates](updates.md#through-a-proxy)). Every mode then
 mines on that node: ASIC Solo and P2Pool v2 take its templates and block
 notices, and GPU tokens follow the baton through it instead of Fulcrum. Native
 SV2 miners on the home network point at port 3336; SV1 ASICs point at the
