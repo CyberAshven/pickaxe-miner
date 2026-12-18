@@ -9,23 +9,29 @@ use super::{
     codec::serialize_outputs,
     declared::{ctor_ordered, CoinbaseShape, DeclaredJob, Solution},
     policy::PayoutRule,
-    token::{PoolRates, Redeemed, TokenBook},
+    token::{PoolRates, PxToken, Redeemed, TokenBook},
     AcceptJd, Refusal, ALLOCATIONS_PER_MINUTE, DECLARATIONS_PER_MINUTE, DECLARED_BLOCKS,
-    DECLARED_BYTES_FLOOR, DECLARED_KEPT, FULL_CHECK_EVERY, MAX_DECLARED_TXS, MIN_TX_SIZE,
-    MISSING_PER_ROUND, PENDING_EXPIRY, VALIDATIONS_IN_FLIGHT, VALIDATION_WAIT,
+    DECLARED_BYTES_FLOOR, DECLARED_KEPT, FULL_CHECK_EVERY, PENDING_EXPIRY, VALIDATIONS_IN_FLIGHT,
+    VALIDATION_WAIT,
 };
 use crate::{
     config::MiningNetwork,
     donation::bch::BchDonation,
     stratum_v2::{
         channel::VERSION_ROLLING_MASK,
+        chunks::{self, Pages, Sequences, PENDING_DECLARATIONS},
         extensions::{
-            negotiation_answer, DeclareMiningJobTransactions, ExtensionMessage, PayoutOutputsStale,
+            negotiation_answer, printable_ascii, requirement_refusal, setup_strings, ungranted,
+            AllocateMiningJobTokenCoinbaseOutputs, DeclareMiningJobCoinbaseSuffix,
+            DeclareMiningJobTransactions, ExtensionMessage, PayoutOutputsChunk, PayoutOutputsStale,
             ProvideMissingTransactionsPositions, RequestExtensions, RequestPayoutOutputs,
-            RequestPayoutOutputsError, RequestPayoutOutputsSuccess,
-            DECLARE_MINING_JOB_TRANSACTIONS, EXACT_OUTPUTS, LARGE_TEMPLATES, NEGOTIATION,
-            PAYOUT_OUTPUTS, REQUEST_EXTENSIONS, REQUEST_PAYOUT_OUTPUTS, SEQ_MAX,
-            STALE_PAYOUT_OUTPUTS,
+            RequestPayoutOutputsError, RequestPayoutOutputsSuccess, TemplateLimits,
+            VerifyPayoutOutputs, VerifyPayoutOutputsError, VerifyPayoutOutputsSuccess,
+            CORE_FIELD_MAX, DECLARE_MINING_JOB_COINBASE_SUFFIX, DECLARE_MINING_JOB_TRANSACTIONS,
+            EXACT_OUTPUTS, INVALID_MINING_JOB_TOKEN, INVALID_REQUEST, LARGE_TEMPLATES,
+            MAX_COINBASE_SCRIPT_HEAD, NEGOTIATION, PAYOUT_OUTPUTS, PAYOUT_OUTPUTS_TOO_LARGE,
+            REQUEST_EXTENSIONS, REQUEST_PAYOUT_OUTPUTS, SEQ_MAX, STALE_PAYOUT_OUTPUTS,
+            UNKNOWN_ANCHOR, VERIFY_PAYOUT_OUTPUTS, VERIFY_RATE_LIMITED,
         },
         payout::PublicPool,
         provider::NodeRpc,
@@ -50,11 +56,10 @@ use stratum_core::{
     },
     job_declaration_sv2::{
         AllocateMiningJobToken, AllocateMiningJobTokenSuccess, DeclareMiningJob,
-        DeclareMiningJobError, DeclareMiningJobSuccess, ProvideMissingTransactions,
-        ProvideMissingTransactionsSuccess, PushSolution, MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN,
+        DeclareMiningJobError, DeclareMiningJobSuccess, ProvideMissingTransactionsSuccess,
+        PushSolution, MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN,
         MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN_SUCCESS, MESSAGE_TYPE_DECLARE_MINING_JOB,
         MESSAGE_TYPE_DECLARE_MINING_JOB_ERROR, MESSAGE_TYPE_DECLARE_MINING_JOB_SUCCESS,
-        MESSAGE_TYPE_PROVIDE_MISSING_TRANSACTIONS,
         MESSAGE_TYPE_PROVIDE_MISSING_TRANSACTIONS_SUCCESS, MESSAGE_TYPE_PUSH_SOLUTION,
     },
 };
@@ -452,13 +457,15 @@ struct Pending {
     provided: bool,
 }
 
-/// DeclareMiningJob.Transactions pages (0x4C54) of the declaration being
-/// paged: its request id and the ids so far, or `None` once they passed
-/// `declared_limit`.
-struct Paging {
-    request: u32,
-    txids: Option<Vec<Hash>>,
-}
+/// Tokens a Job Declaration connection may hold payout outputs for at once
+/// (CHIP "Requested Payout Outputs", "Limits and Error Codes" rule 1).
+const OPEN_PAYOUT_TOKENS: usize = 8;
+/// VerifyPayoutOutputs a connection may send per second (rule 2).
+const VERIFIES_PER_SECOND: usize = 4;
+/// How far below the pool's current template a VerifyPayoutOutputs anchor
+/// (its parent) may lie: the pool serves its current parent and the one it
+/// replaced, a tip race (rule 3).
+const MAX_VERIFY_ANCHOR_DEPTH: u32 = 1;
 
 /// One client's Job Declaration session.
 pub struct DeclaratorSession {
@@ -478,10 +485,17 @@ pub struct DeclaratorSession {
     payout_outputs: bool,
     terms: Option<(u16, u16)>,
     stale_before: u64,
-    /// BCH large templates (0x4C54) were granted, and the declaration being
-    /// paged.
+    /// BCH large templates (0x4C54) were granted; the declarations' pages
+    /// (0x01) and coinbase suffix chunks (0x05) received so far; the bounds
+    /// of the pool's latest template.
     large_templates: bool,
-    paging: Option<Paging>,
+    pages: Pages,
+    suffixes: Sequences<u32>,
+    bounds: Option<TemplateLimits>,
+    /// Tokens this connection was told payout outputs for, and when its
+    /// latest VerifyPayoutOutputs were answered.
+    payout_tokens: VecDeque<Vec<u8>>,
+    verifies: VecDeque<Instant>,
 }
 
 impl DeclaratorSession {
@@ -499,7 +513,11 @@ impl DeclaratorSession {
             terms: None,
             stale_before: 0,
             large_templates: false,
-            paging: None,
+            pages: Pages::default(),
+            suffixes: Sequences::new(Some(PENDING_DECLARATIONS)),
+            bounds: None,
+            payout_tokens: VecDeque::new(),
+            verifies: VecDeque::new(),
         }
     }
 
@@ -519,6 +537,9 @@ impl DeclaratorSession {
         context: &Context<'_>,
         now: Instant,
     ) -> Result<JdResponses, String> {
+        if let Some(current) = context.current {
+            self.bounds = Some(current.limits(0));
+        }
         let header = frame.header();
         if header.ext_type_without_channel_msg() != 0 {
             return self.extension(frame, declarator, context, now);
@@ -531,9 +552,16 @@ impl DeclaratorSession {
             common::MESSAGE_TYPE_SETUP_CONNECTION if !self.set_up => {
                 let setup: SetupConnection = binary_sv2::from_bytes(frame.payload())
                     .map_err(|_| "malformed setup message")?;
-                // Bit 0 (DECLARE_TX_DATA) asks for
-                // Full-Template, bit 0 clear for Coinbase-only; a mode the
-                // pool does not accept is refused as SRI refuses it.
+                setup_strings(&setup)?;
+                // What: bit 0 (DECLARE_TX_DATA) asks for Full-Template, bit
+                // 0 clear for Coinbase-Only. A mode the pool does not accept
+                // is refused with unsupported-feature-flags and flags 1
+                // (DECLARE_TX_DATA), and the connection closes.
+                // Why: CHIP "Coinbase-Only Job Declaration", "Refusal and
+                // Fallback" rule 1 (CO-01): a refused Coinbase-Only client
+                // then retries Full-Template on a new connection.
+                // Look here if: a client refused one mode does not retry
+                // the other.
                 let full = setup.flags & 1 != 0;
                 let error = if setup.protocol != Protocol::JobDeclarationProtocol {
                     Some((0, "unsupported-protocol"))
@@ -542,11 +570,7 @@ impl DeclaratorSession {
                 } else if setup.flags & !1 != 0 {
                     Some((setup.flags & !1, "unsupported-feature-flags"))
                 } else if !declarator.accept.allows(full) {
-                    Some(if full {
-                        (1, "unsupported-feature-flags")
-                    } else {
-                        (1, "missing-declare-tx-data-flag")
-                    })
+                    Some((1, "unsupported-feature-flags"))
                 } else {
                     None
                 };
@@ -576,6 +600,22 @@ impl DeclaratorSession {
             MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN if self.set_up => {
                 let request: AllocateMiningJobToken = binary_sv2::from_bytes(frame.payload())
                     .map_err(|_| "malformed token request")?;
+                // What: a Full-Template client that did not negotiate 0x4C54
+                // gets RequestExtensions.Error requiring it (request id 0)
+                // instead of a token, and the connection closes; the refusal
+                // is final for the connection.
+                // Why: CHIP "Serving Bitcoin Cash" rule 2 (NEG-03).
+                // Look here if: a Full-Template client gets no tokens.
+                if self.full_template && !self.large_templates {
+                    responses
+                        .frames
+                        .push(requirement_refusal(0, &[], |_| false, LARGE_TEMPLATES)?);
+                    responses.close = true;
+                    return Ok(responses);
+                }
+                if !printable_ascii(request.user_identifier.as_ref()) {
+                    return Err("token request identity is not printable ASCII".into());
+                }
                 // A minute's window of answers; one over it waits for the
                 // oldest to leave the window.
                 while self
@@ -633,6 +673,31 @@ impl DeclaratorSession {
                     .allocate(self.owner, payout, rates, self.full_template, now)?;
                 let token = token.encode();
                 let outputs = serialize_outputs(&outputs);
+                // What: outputs over 65,535 bytes go as
+                // AllocateMiningJobToken.CoinbaseOutputs chunks (0x4C54
+                // 0x0A) ahead of the Success, which carries the rest; a
+                // client without 0x4C54 cannot take them, and the core
+                // message has no error, so its connection closes.
+                // Why: CHIP "0x0A AllocateMiningJobToken.CoinbaseOutputs".
+                // Look here if: a token's outputs do not reach a client.
+                if !self.carries(&outputs) {
+                    return Err(
+                        "the pool's outputs need 0x4C54, which this client did not negotiate"
+                            .into(),
+                    );
+                }
+                let outputs = chunked(
+                    &outputs,
+                    AllocateMiningJobTokenCoinbaseOutputs::HEAD,
+                    |chunk| {
+                        AllocateMiningJobTokenCoinbaseOutputs {
+                            request_id: request.request_id,
+                            chunk,
+                        }
+                        .frame()
+                    },
+                    &mut responses,
+                )?;
                 responses.frames.push(encoded(
                     AllocateMiningJobTokenSuccess {
                         request_id: request.request_id,
@@ -640,10 +705,7 @@ impl DeclaratorSession {
                             .as_slice()
                             .try_into()
                             .map_err(|_| "token too long")?,
-                        coinbase_outputs: outputs
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| "outputs too long")?,
+                        coinbase_outputs: outputs.try_into().map_err(|_| "outputs too long")?,
                     },
                     MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN_SUCCESS,
                     false,
@@ -654,8 +716,9 @@ impl DeclaratorSession {
                 let request: DeclareMiningJob =
                     binary_sv2::from_bytes(frame.payload()).map_err(|_| "malformed declaration")?;
                 let id = request.request_id;
+                let rebuilt = self.rebuilt(&request)?;
                 if let Err(refusal) =
-                    self.declare(&request, declarator, context, now, &mut responses)
+                    self.declare(&request, rebuilt, declarator, context, now, &mut responses)
                 {
                     refuse(id, refusal, &mut responses)?;
                 }
@@ -679,6 +742,11 @@ impl DeclaratorSession {
                     }
                 }
             }
+            // A Coinbase-Only connection's PushSolution matches no
+            // declaration: it is ignored without a reply and the connection
+            // stays (CHIP "Validation, Broadcast and Merge-Mining" rule 3,
+            // CO-05).
+            MESSAGE_TYPE_PUSH_SOLUTION if self.set_up && !self.full_template => (),
             MESSAGE_TYPE_PUSH_SOLUTION if self.set_up && self.full_template => {
                 let push: PushSolution =
                     binary_sv2::from_bytes(frame.payload()).map_err(|_| "malformed solution")?;
@@ -725,17 +793,21 @@ impl DeclaratorSession {
 
     // What: the extension frames of a Job Declaration session.
     // RequestExtensions after setup grants Requested Payout Outputs (0x5052)
-    // and, on a Full-Template session, BCH large templates (0x4C54), and is
-    // answered with Error when it asks for neither. Once granted,
-    // RequestPayoutOutputs is answered and DeclareMiningJob.Transactions
-    // pages are kept for their DeclareMiningJob; a granted extension's other
-    // messages (the pool's own) break the protocol. Every other extension
-    // frame, an ungranted one's and any with the channel bit, is discarded.
-    // Why: sv2-spec 3.2.1 has a receiver ignore what it does not know; the
-    // Knuth node negotiates these two right after setup and pages the same
-    // way.
-    // Look here if: a Knuth client's JD connection is closed, or its
-    // payout request or pages go unanswered.
+    // and BCH large templates (0x4C54) on either mode. A Full-Template
+    // request without 0x4C54 is refused with RequestExtensions.Error
+    // requiring it, and the connection closes: the refusal is final. Once
+    // granted, RequestPayoutOutputs and VerifyPayoutOutputs are answered,
+    // and on Full-Template DeclareMiningJob.Transactions pages and
+    // DeclareMiningJob.CoinbaseSuffix chunks are kept for their
+    // DeclareMiningJob. Any other message of 0x4C54 or 0x5052 (the pool's
+    // own, or a page or chunk on Coinbase-Only), a frame of 0x4C54, 0x5052
+    // or 0x4D4D that was not granted, and one of them with the channel bit
+    // close the connection. Every other extension's frame is discarded.
+    // Why: CHIP "Handshake Rules" rule 5, "Serving Bitcoin Cash" rule 2,
+    // "Job Declaration Mode Granting Rules" rules 2 and 3 (NEG-03, NEG-05,
+    // CO-02); sv2-spec 3.2.1 has a receiver ignore what it does not know.
+    // Look here if: a client's JD connection closes on an extension frame,
+    // or its payout request or pages go unanswered.
     fn extension(
         &mut self,
         frame: &mut SerializedFrame,
@@ -744,73 +816,149 @@ impl DeclaratorSession {
         now: Instant,
     ) -> Result<JdResponses, String> {
         let header = frame.header();
+        let extension = header.ext_type_without_channel_msg();
         let mut responses = JdResponses::default();
+        let (payout_outputs, large) = (self.payout_outputs, self.large_templates);
+        if ungranted(extension, |extension| {
+            (extension == PAYOUT_OUTPUTS && payout_outputs)
+                || (extension == LARGE_TEMPLATES && large)
+        }) {
+            return Err("a frame of an extension this connection was not granted".into());
+        }
         if header.channel_msg() {
+            if matches!(extension, LARGE_TEMPLATES | PAYOUT_OUTPUTS) {
+                return Err("a Job Declaration extension message with the channel bit".into());
+            }
             return Ok(responses);
         }
-        match (header.ext_type_without_channel_msg(), header.msg_type()) {
+        match (extension, header.msg_type()) {
             (NEGOTIATION, REQUEST_EXTENSIONS) => {
                 if !self.set_up {
                     return Err("extensions requested before setup".into());
                 }
                 let request = RequestExtensions::decode(frame.payload())
                     .ok_or("malformed extensions request")?;
-                let full = self.full_template;
+                let supported =
+                    |extension| extension == PAYOUT_OUTPUTS || extension == LARGE_TEMPLATES;
+                if self.full_template
+                    && !self.large_templates
+                    && !request.requested.contains(&LARGE_TEMPLATES)
+                {
+                    responses.frames.push(requirement_refusal(
+                        request.request_id,
+                        &request.requested,
+                        supported,
+                        LARGE_TEMPLATES,
+                    )?);
+                    responses.close = true;
+                    return Ok(responses);
+                }
                 responses
                     .frames
-                    .push(negotiation_answer(&request, |extension| {
-                        extension == PAYOUT_OUTPUTS || (full && extension == LARGE_TEMPLATES)
-                    })?);
+                    .push(negotiation_answer(&request, supported)?);
                 if request.requested.contains(&PAYOUT_OUTPUTS) && !self.payout_outputs {
                     self.payout_outputs = true;
                     self.terms = Some(terms(declarator)?);
                 }
-                self.large_templates |= full && request.requested.contains(&LARGE_TEMPLATES);
+                self.large_templates |= request.requested.contains(&LARGE_TEMPLATES);
             }
-            (PAYOUT_OUTPUTS, REQUEST_PAYOUT_OUTPUTS) if self.payout_outputs => {
+            (PAYOUT_OUTPUTS, REQUEST_PAYOUT_OUTPUTS) => {
                 let request = RequestPayoutOutputs::decode(frame.payload())
                     .ok_or("malformed payout outputs request")?;
-                let answer = match self.payout(&request, declarator, context, now) {
-                    Ok(outputs) => RequestPayoutOutputsSuccess {
-                        request_id: request.request_id,
-                        flags: EXACT_OUTPUTS,
-                        version: 2,
-                        sequence: u32::MAX,
-                        locktime: 0,
-                        outputs,
-                        // A Pickaxe pool writes no coinbase tag: the
-                        // job declares the head it asked with.
-                        coinbase_prefix: request.coinbase_script_head.clone(),
+                self.hold_token(&request.token, declarator, now)?;
+                let id = request.request_id;
+                match self.payout(&request, declarator, context, now) {
+                    Ok(outputs) => {
+                        let tail = chunked_outputs(id, &outputs, &mut responses)?;
+                        responses
+                            .frames
+                            .push(payout_success(&request, tail).frame()?);
                     }
-                    .frame()?,
                     Err(code) => {
                         // A stale answer is a race, not a refusal.
                         if code != STALE_PAYOUT_OUTPUTS {
                             responses.refused = Some(code);
                         }
-                        RequestPayoutOutputsError {
-                            request_id: request.request_id,
-                            code: code.into(),
-                        }
-                        .frame()?
+                        responses.frames.push(
+                            RequestPayoutOutputsError {
+                                request_id: id,
+                                code: code.into(),
+                            }
+                            .frame()?,
+                        );
                     }
-                };
-                responses.frames.push(answer);
+                }
             }
-            (LARGE_TEMPLATES, DECLARE_MINING_JOB_TRANSACTIONS) if self.large_templates => {
+            (PAYOUT_OUTPUTS, VERIFY_PAYOUT_OUTPUTS) => {
+                let request = VerifyPayoutOutputs::decode(frame.payload())
+                    .ok_or("malformed payout outputs verification")?;
+                let id = request.request.request_id;
+                match self.verify(&request, declarator, context, now) {
+                    Ok(outputs) => {
+                        let tail = chunked_outputs(id, &outputs, &mut responses)?;
+                        responses.frames.push(
+                            VerifyPayoutOutputsSuccess(payout_success(&request.request, tail))
+                                .frame()?,
+                        );
+                    }
+                    Err(code) => responses.frames.push(
+                        VerifyPayoutOutputsError(RequestPayoutOutputsError {
+                            request_id: id,
+                            code: code.into(),
+                        })
+                        .frame()?,
+                    ),
+                }
+            }
+            (LARGE_TEMPLATES, DECLARE_MINING_JOB_TRANSACTIONS) if self.full_template => {
                 let page = DeclareMiningJobTransactions::decode(frame.payload())
                     .ok_or("malformed transaction page")?;
-                self.page(page, context);
+                self.page(page)?;
             }
-            (PAYOUT_OUTPUTS, _) if self.payout_outputs => {
-                return Err("unexpected Job Declaration message".into());
+            (LARGE_TEMPLATES, DECLARE_MINING_JOB_COINBASE_SUFFIX) if self.full_template => {
+                let chunk = DeclareMiningJobCoinbaseSuffix::decode(frame.payload())
+                    .ok_or("malformed coinbase suffix chunk")?;
+                self.suffix_chunk(chunk)?;
             }
-            (LARGE_TEMPLATES, _) if self.large_templates => {
+            (PAYOUT_OUTPUTS | LARGE_TEMPLATES, _) => {
                 return Err("unexpected Job Declaration message".into());
             }
             _ => (),
         }
         Ok(responses)
+    }
+
+    // What: the tokens this connection was told payout outputs for, while
+    // the pool still holds each unspent for it; a request for a ninth closes
+    // the connection.
+    // Why: CHIP "Requested Payout Outputs", "Limits and Error Codes" rule 1.
+    // Look here if: a client asking for many tokens' outputs is closed.
+    /// Counts `token` among the open tokens asked for.
+    fn hold_token(
+        &mut self,
+        token: &[u8],
+        declarator: &Declarator,
+        now: Instant,
+    ) -> Result<(), String> {
+        if self.payout_tokens.iter().any(|held| held == token) {
+            return Ok(());
+        }
+        let owner = self.owner;
+        let mut book = declarator
+            .book
+            .lock()
+            .map_err(|_| "token book unavailable")?;
+        self.payout_tokens
+            .retain(|held| book.peek(held, owner, now).is_ok());
+        if book.peek(token, owner, now).is_err() {
+            // Answered invalid-mining-job-token; nothing is held.
+            return Ok(());
+        }
+        if self.payout_tokens.len() >= OPEN_PAYOUT_TOKENS {
+            return Err("payout outputs asked for a ninth open token".into());
+        }
+        self.payout_tokens.push_back(token.to_vec());
+        Ok(())
     }
 
     // What: RequestPayoutOutputs (0x5052) for a token this session
@@ -842,6 +990,7 @@ impl DeclaratorSession {
             self.owner,
             now,
         )?;
+        checked_request(request)?;
         if serial <= self.stale_before {
             return Err(STALE_PAYOUT_OUTPUTS);
         }
@@ -851,14 +1000,99 @@ impl DeclaratorSession {
         {
             return Err(STALE_PAYOUT_OUTPUTS);
         }
-        if request.available_payout_value > super::codec::MAX_MONEY {
-            return Err("invalid-available-payout-value");
-        }
         let rule = PayoutRule::from_rates(declarator.network, &payout, &declarator.public, rates)
-            .map_err(|_| "invalid-mining-job-token")?;
+            .map_err(|_| INVALID_MINING_JOB_TOKEN)?;
         let outputs = rule.exact_outputs(request.available_payout_value);
         rule.check(&outputs).map_err(|_| "internal-error")?;
-        Ok(serialize_outputs(&outputs))
+        self.sized(serialize_outputs(&outputs))
+    }
+
+    // What: payout outputs over the active max_coinbase_size, or over
+    // 65,535 bytes on a connection without 0x4C54 (which could not take
+    // their PayoutOutputs.Chunk frames), are payout-outputs-too-large.
+    // Why: CHIP "0x07 PayoutOutputs.Chunk" rules 1 and 4 (CB-06).
+    // Look here if: a client is refused payout-outputs-too-large.
+    /// `outputs` when this connection can be sent them.
+    fn sized(&self, outputs: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+        let most = self
+            .bounds
+            .map_or(crate::stratum_v2::template::MAX_TX_SIZE, |bounds| {
+                bounds.max_coinbase_size
+            });
+        if outputs.len() as u64 > most || !self.carries(&outputs) {
+            return Err(PAYOUT_OUTPUTS_TOO_LARGE);
+        }
+        Ok(outputs)
+    }
+
+    /// Whether this connection can be sent `outputs`: they fit the core
+    /// B0_64K, or it negotiated 0x4C54 and takes them in chunks.
+    fn carries(&self, outputs: &[u8]) -> bool {
+        outputs.len() <= CORE_FIELD_MAX || self.large_templates
+    }
+
+    // What: VerifyPayoutOutputs (0x5052 0x04): the outputs a Pickaxe
+    // token's job must pay, recomputed from the request alone, as a node
+    // that did not issue the token recomputes them: the token's rates (a PX
+    // v1 token carries them), the payout its user identifier names and the
+    // value asked, without the token book. At most 4 a second are answered
+    // (`verify-rate-limited` past that, the connection stays); a token that
+    // does not decode is invalid-mining-job-token; an anchor (parent,
+    // height and bits) that is not one of the pool's current or latest
+    // templates, or lies more than MAX_VERIFY_ANCHOR_DEPTH below the
+    // current one, is unknown-anchor. Requests are answered one at a time,
+    // so one is in flight at most.
+    // Why: CHIP "Requested Payout Outputs", "Messages 0x02 to 0x06" and
+    // "Limits and Error Codes" rules 2 and 3 (P2-01).
+    // Look here if: a second node's verification differs from the pool's
+    // answer, or is refused.
+    /// The serialized outputs `request` verifies to, or the error code.
+    fn verify(
+        &mut self,
+        request: &VerifyPayoutOutputs,
+        declarator: &Declarator,
+        context: &Context<'_>,
+        now: Instant,
+    ) -> Result<Vec<u8>, &'static str> {
+        while self
+            .verifies
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= Duration::from_secs(1))
+        {
+            self.verifies.pop_front();
+        }
+        if self.verifies.len() >= VERIFIES_PER_SECOND {
+            return Err(VERIFY_RATE_LIMITED);
+        }
+        self.verifies.push_back(now);
+        let ask = &request.request;
+        let token = PxToken::decode(&ask.token)
+            .filter(|token| !token.declared)
+            .ok_or(INVALID_MINING_JOB_TOKEN)?;
+        checked_request(ask)?;
+        let login =
+            crate::stratum_v2::payout::identity_login(declarator.network, &request.user_identifier)
+                .map_err(|_| INVALID_REQUEST)?;
+        let current = context.current.ok_or(UNKNOWN_ANCHOR)?;
+        let anchored = std::iter::once(current)
+            .chain(context.recent)
+            .any(|template| {
+                (template.previous_hash, template.height, template.bits)
+                    == (ask.prev_hash, ask.height, ask.nbits)
+            });
+        if !anchored || ask.height.saturating_add(MAX_VERIFY_ANCHOR_DEPTH) < current.height {
+            return Err(UNKNOWN_ANCHOR);
+        }
+        let rule = PayoutRule::from_rates(
+            declarator.network,
+            &login.payout,
+            &declarator.public,
+            token.rates,
+        )
+        .map_err(|_| INVALID_MINING_JOB_TOKEN)?;
+        let outputs = rule.exact_outputs(ask.available_payout_value);
+        rule.check(&outputs).map_err(|_| "internal-error")?;
+        self.sized(serialize_outputs(&outputs))
     }
 
     // What: PayoutOutputsStale (0x5052) once the pool's donation or fee
@@ -888,36 +1122,98 @@ impl DeclaratorSession {
         Ok(responses)
     }
 
-    // What: a DeclareMiningJob.Transactions page (0x4C54) joins the
-    // declaration with its request id; a page for another id starts over.
-    // Ids past what a block of the published template's size limit can hold
-    // (`declared_limit`) are dropped and that declaration is refused; with
-    // no template yet, every id is.
-    // Why: Knuth sends full pages right before the DeclareMiningJob they
-    // belong to; a client must not make the pool hold more ids than a block
-    // could carry, and that bound follows ABLA.
-    // Look here if: a paged declaration is refused for its size.
-    fn page(&mut self, page: DeclareMiningJobTransactions, context: &Context<'_>) {
-        let limit = context
-            .current
-            .map_or(0, |template| declared_limit(template.size_limit));
-        let paging = match self.paging.take() {
-            Some(paging) if paging.request == page.request_id => paging,
-            _ => Paging {
-                request: page.request_id,
-                txids: Some(Vec::new()),
-            },
-        };
-        let txids = paging.txids.and_then(|mut txids| {
-            (txids.len() + page.txids.len() <= limit).then(|| {
-                txids.extend(page.txids);
-                txids
-            })
-        });
-        self.paging = Some(Paging {
-            request: page.request_id,
-            txids,
-        });
+    // What: a DeclareMiningJob.Transactions page (0x4C54 0x01) joins the
+    // declaration with its request id until its DeclareMiningJob; a
+    // DeclareMiningJob.CoinbaseSuffix chunk (0x05) joins its suffix. Both are
+    // held to the bounds of the pool's latest template (`chunks::Pages`,
+    // `chunks::Sequences`): an empty page or chunk, one after its
+    // DeclareMiningJob, a ninth pending request id (pages and chunks
+    // together), more pages or chunks than the caps, more ids than
+    // floor(size_limit / min_tx_size) or more suffix bytes than
+    // max_coinbase_size close the connection. So do pages and chunks before
+    // the pool has a template to bound them.
+    // Why: CHIP "Chunking Rules" 1 and 5 to 8, "0x01" rule 3 (JD-05, JD-06,
+    // JD-09, CB-10).
+    // Look here if: a large declaration closes the connection.
+    fn page(&mut self, page: DeclareMiningJobTransactions) -> Result<(), String> {
+        let bounds = self
+            .bounds
+            .ok_or("transaction pages before the pool has a template")?;
+        let others = self
+            .suffixes
+            .keys()
+            .filter(|key| *key != page.request_id && !self.pages.is_open(*key))
+            .count();
+        self.pages
+            .page(
+                page.request_id,
+                &page.txids,
+                bounds.block_size_limit,
+                u64::from(bounds.min_tx_size),
+                others,
+            )
+            .map_err(|error| format!("Job Declaration client sent {error}"))
+    }
+
+    fn suffix_chunk(&mut self, chunk: DeclareMiningJobCoinbaseSuffix) -> Result<(), String> {
+        let bounds = self
+            .bounds
+            .ok_or("coinbase chunks before the pool has a template")?;
+        let others = self
+            .pages
+            .keys()
+            .filter(|key| *key != chunk.request_id && !self.suffixes.is_open(*key))
+            .count();
+        self.suffixes
+            .chunk(
+                chunk.request_id,
+                &chunk.chunk,
+                bounds.max_coinbase_size,
+                others,
+            )
+            .map_err(|error| format!("Job Declaration client sent {error}"))
+    }
+
+    // What: a DeclareMiningJob's whole coinbase suffix (its chunks, then its
+    // own) and transaction list (its pages, then its own). The whole
+    // coinbase (prefix, extranonce and suffix) over max_coinbase_size, or
+    // more ids than floor(size_limit / min_tx_size), close the connection
+    // before the coinbase's outputs are checked.
+    // Why: CHIP "Chunking Rules" rule 6 and "0x01" rule 3 (CB-03, JD-06).
+    // Look here if: a declaration closes the connection instead of being
+    // refused.
+    /// The suffix and ids `request` declares, pages and chunks first.
+    fn rebuilt(&mut self, request: &DeclareMiningJob<'_>) -> Result<Rebuilt, String> {
+        let id = request.request_id;
+        let (most, size_limit, min_tx_size) =
+            self.bounds.map_or((u64::MAX, u64::MAX, 1), |bounds| {
+                (
+                    bounds.max_coinbase_size,
+                    bounds.block_size_limit,
+                    u64::from(bounds.min_tx_size),
+                )
+            });
+        let suffix = self
+            .suffixes
+            .end(id, request.coinbase_tx_suffix.as_ref(), most)
+            .map_err(|error| format!("Job Declaration client sent {error}"))?;
+        let own = request
+            .wtxid_list
+            .iter()
+            .map(|txid| Hash::try_from(txid.as_ref()))
+            .collect::<Result<Vec<Hash>, _>>()
+            .map_err(|_| "malformed transaction id")?;
+        let txids = self
+            .pages
+            .end(id, &own, size_limit, min_tx_size)
+            .map_err(|error| format!("Job Declaration client sent {error}"))?;
+        let prefix = request.coinbase_tx_prefix.as_ref();
+        let extranonce =
+            CoinbaseShape::parse(prefix, &suffix).map_or(0, |shape| shape.extranonce_len());
+        if (prefix.len() + extranonce + suffix.len()) as u64 > most {
+            return Err("Job Declaration client declared a coinbase over max_coinbase_size".into());
+        }
+        Ok(Rebuilt { suffix, txids })
     }
 
     /// Refuses declarations whose latest request for missing transactions
@@ -962,17 +1258,13 @@ impl DeclaratorSession {
     fn declare(
         &mut self,
         request: &DeclareMiningJob<'_>,
+        rebuilt: Rebuilt,
         declarator: &Declarator,
         context: &Context<'_>,
         now: Instant,
         responses: &mut JdResponses,
     ) -> Result<(), Refusal> {
-        // The pages sent ahead of this declaration, if any.
-        let paged = self
-            .paging
-            .take()
-            .filter(|paging| paging.request == request.request_id)
-            .map(|paging| paging.txids);
+        let Rebuilt { suffix, txids } = rebuilt;
         while self
             .declarations
             .front()
@@ -997,10 +1289,7 @@ impl DeclaratorSession {
             .current
             .cloned()
             .ok_or_else(|| Refusal::new("stale-chain-tip", "the pool has no template"))?;
-        let shape = CoinbaseShape::parse(
-            request.coinbase_tx_prefix.as_ref(),
-            request.coinbase_tx_suffix.as_ref(),
-        )?;
+        let shape = CoinbaseShape::parse(request.coinbase_tx_prefix.as_ref(), &suffix)?;
         if !shape.head.starts_with(&current.height_push()) {
             // The height of the block before or after the pool's is a race
             // at a new block, not a broken client.
@@ -1029,32 +1318,8 @@ impl DeclaratorSession {
             request.excess_data.as_ref(),
         )
         .map_err(|why| Refusal::new("invalid-coinbase-tx", why))?;
-        if request.wtxid_list.len() > MAX_DECLARED_TXS {
-            return Err(Refusal::new("invalid-job", "more than 65,535 transactions"));
-        }
-        // The declared list is every page, then this one's.
-        let mut txids = match paged {
-            Some(Some(txids)) => txids,
-            Some(None) => {
-                return Err(Refusal::new(
-                    "invalid-job",
-                    "more transactions than a block of this pool's size can hold",
-                ))
-            }
-            None => Vec::new(),
-        };
-        if txids.len() + request.wtxid_list.len() > declared_limit(current.size_limit) {
-            return Err(Refusal::new(
-                "invalid-job",
-                "more transactions than a block of this pool's size can hold",
-            ));
-        }
-        for txid in request.wtxid_list.iter() {
-            txids.push(
-                Hash::try_from(txid.as_ref())
-                    .map_err(|_| Refusal::new("invalid-job", "malformed transaction id"))?,
-            );
-        }
+        // The declared list is every page, then this one's; its count was
+        // bounded as it arrived (`rebuilt`).
         if !ctor_ordered(&txids) {
             return Err(Refusal::new(
                 "invalid-job",
@@ -1113,9 +1378,9 @@ impl DeclaratorSession {
 
     // Missing transactions
     // What: a reply must carry every transaction asked for, each the one at
-    // its position and a plain transaction. 0x4C54: a session with BCH large
-    // templates may send the first of them only (those that fit one frame);
-    // the rest are asked for again. A reply is progress, so the 30-second
+    // its position and a plain transaction, or (0x4C54, which every
+    // Full-Template session has) the first of them only, those that fit one
+    // frame; the rest are asked for again. A reply is progress, so the 30-second
     // wait starts over with the next request. The transactions found may not
     // pass the template's size limit, and the bytes revealed count towards
     // the declared transaction memory (`Held`).
@@ -1134,7 +1399,7 @@ impl DeclaratorSession {
         now: Instant,
     ) -> Result<Pending, Refusal> {
         let count = reply.transaction_list.len();
-        let prefix = self.large_templates && (1..pending.asked.len()).contains(&count);
+        let prefix = (1..pending.asked.len()).contains(&count);
         if count != pending.asked.len() && !prefix {
             return Err(Refusal::new(
                 "invalid-job",
@@ -1192,47 +1457,32 @@ impl DeclaratorSession {
         now: Instant,
         responses: &mut JdResponses,
     ) -> Result<(), Refusal> {
-        // A session with BCH large templates is asked for up to
-        // 65,535 at once and sends what fits one frame; past a U16 position
-        // the request is ProvideMissingTransactions.Positions (U32 positions
-        // in the whole list, pages first). A client without them is asked
-        // for what one frame can carry.
-        let batch = if self.large_templates {
-            SEQ_MAX
-        } else {
-            MISSING_PER_ROUND
-        };
+        // What: every Full-Template session has BCH large templates (an
+        // allocation without them is refused), so it is asked for up to
+        // 65,535 transactions at once, always in
+        // ProvideMissingTransactions.Positions (U32 positions in the whole
+        // list, pages first), even when every position fits a U16, and may
+        // answer a prefix of them.
+        // Why: CHIP "0x02" rule 3 (JD-04).
+        // Look here if: a client is asked for missing transactions in the
+        // core message.
         let missing: Vec<u32> = pending
             .found
             .iter()
             .enumerate()
             .filter(|(_, tx)| tx.is_none())
             .map(|(position, _)| position as u32)
-            .take(batch)
+            .take(SEQ_MAX)
             .collect();
-        let Some(last) = missing.last() else {
+        if missing.is_empty() {
             return self.finish(id, pending, declarator, now, responses);
-        };
+        }
         responses.missing_rounds += 1;
-        let ask = if *last > u32::from(u16::MAX) {
-            ProvideMissingTransactionsPositions {
-                request_id: id,
-                positions: missing.clone(),
-            }
-            .frame()
-        } else {
-            let positions: Vec<u16> = missing.iter().map(|position| *position as u16).collect();
-            encoded(
-                ProvideMissingTransactions {
-                    request_id: id,
-                    unknown_tx_position_list: positions
-                        .try_into()
-                        .map_err(|_| Refusal::new("internal-error", "too many positions"))?,
-                },
-                MESSAGE_TYPE_PROVIDE_MISSING_TRANSACTIONS,
-                false,
-            )
-        };
+        let ask = ProvideMissingTransactionsPositions {
+            request_id: id,
+            positions: missing.clone(),
+        }
+        .frame();
         responses
             .frames
             .push(ask.map_err(|_| Refusal::new("internal-error", "cannot ask for transactions"))?);
@@ -1344,13 +1594,6 @@ fn terms(declarator: &Declarator) -> Result<(u16, u16), String> {
     Ok((u16::from(donation), fee))
 }
 
-/// The most transactions a declaration may list: as many of BCH's smallest
-/// (65-byte) transactions as a block of `size_limit` bytes holds. It
-/// follows the block size limit, as ABLA raises it.
-fn declared_limit(size_limit: u64) -> usize {
-    usize::try_from(size_limit / MIN_TX_SIZE).unwrap_or(usize::MAX)
-}
-
 /// The declared transaction memory the pool allows across connections:
 /// `DECLARED_BLOCKS` blocks at `size_limit`, the published template's, and
 /// at least `DECLARED_BYTES_FLOOR`. It follows the block size limit, as
@@ -1360,6 +1603,82 @@ fn declared_bytes_limit(size_limit: u64) -> usize {
         .unwrap_or(usize::MAX)
         .saturating_mul(DECLARED_BLOCKS)
         .max(DECLARED_BYTES_FLOOR)
+}
+
+/// A declaration's coinbase suffix and transaction ids, its chunks and
+/// pages first.
+struct Rebuilt {
+    suffix: Vec<u8>,
+    txids: Vec<Hash>,
+}
+
+// What: a RequestPayoutOutputs (or the request a VerifyPayoutOutputs
+// carries) is invalid-request for height 0, a coinbase script head over
+// 23 bytes or one that does not begin with the push of its height, or a
+// value over the money supply.
+// Why: CHIP "Requested Payout Outputs", "Limits and Error Codes".
+// Look here if: a payout request is refused invalid-request.
+/// Whether `request` is well formed past its encoding.
+fn checked_request(request: &RequestPayoutOutputs) -> Result<(), &'static str> {
+    if request.height == 0
+        || request.coinbase_script_head.len() > MAX_COINBASE_SCRIPT_HEAD
+        || !request
+            .coinbase_script_head
+            .starts_with(&height_script(request.height))
+        || request.available_payout_value > super::codec::MAX_MONEY
+    {
+        return Err(INVALID_REQUEST);
+    }
+    Ok(())
+}
+
+/// The Success (layout 0x01, also VerifyPayoutOutputs.Success) for
+/// `request` carrying `outputs`, the tail after any chunks.
+fn payout_success(request: &RequestPayoutOutputs, outputs: &[u8]) -> RequestPayoutOutputsSuccess {
+    RequestPayoutOutputsSuccess {
+        request_id: request.request_id,
+        flags: EXACT_OUTPUTS,
+        version: 2,
+        sequence: u32::MAX,
+        locktime: 0,
+        outputs: outputs.to_vec(),
+        // A Pickaxe pool writes no coinbase tag: the job declares the head
+        // it asked with.
+        coinbase_prefix: request.coinbase_script_head.clone(),
+    }
+}
+
+/// PayoutOutputs.Chunk frames (0x5052 0x07) for outputs over 65,535 bytes,
+/// added to `responses` ahead of the Success; the tail the Success carries.
+/// `payout` and `verify` send outputs that size only where 0x4C54 is
+/// granted too (`DeclaratorSession::sized`).
+fn chunked_outputs<'o>(
+    request_id: u32,
+    outputs: &'o [u8],
+    responses: &mut JdResponses,
+) -> Result<&'o [u8], String> {
+    chunked(
+        outputs,
+        PayoutOutputsChunk::HEAD,
+        |chunk| PayoutOutputsChunk { request_id, chunk }.frame(),
+        responses,
+    )
+}
+
+/// The chunk frames (`frame` of each chunk) of `outputs` over 65,535 bytes,
+/// added to `responses` ahead of the message that ends them; the tail that
+/// message carries. `head` is what precedes a chunk in its frame.
+fn chunked<'o>(
+    outputs: &'o [u8],
+    head: usize,
+    frame: impl Fn(Vec<u8>) -> Result<SerializedFrame, String>,
+    responses: &mut JdResponses,
+) -> Result<&'o [u8], String> {
+    let (chunks, tail) = chunks::split(outputs, head);
+    for chunk in chunks {
+        responses.frames.push(frame(chunk.to_vec())?);
+    }
+    Ok(tail)
 }
 
 /// DeclareMiningJob.Error for declaration `id`.

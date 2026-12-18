@@ -82,10 +82,11 @@ impl MiningNetwork {
         }
     }
 
-    /// Chipnet's 20-minute rule
-    /// What: on Chipnet a block more than 20 minutes after its parent must
-    /// carry the proof-of-work limit's bits (BCHN `fPowAllowMinDifficultyBlocks`);
-    /// mainnet has no such rule.
+    /// Chipnet's minimum-difficulty rule
+    /// What: on Chipnet a block more than twice its interval after its parent
+    /// (20 minutes for a ten-minute block, 2 minutes for a one-minute block
+    /// since Faster Blocks) must carry the proof-of-work limit's bits (BCHN
+    /// `fPowAllowMinDifficultyBlocks`); mainnet has no such rule.
     /// Why: templates on such a network carry their parent's time, so a
     /// share past that point on normal bits is not sent as a block.
     /// Look here if: a Chipnet node refuses a block as bad-diffbits.

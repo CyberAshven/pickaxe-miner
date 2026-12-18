@@ -1,15 +1,19 @@
 //! Templates from an SV2 Template Provider (another Pickaxe's template
 //! server, a node bridge, or a node with one built in), as a
 //! `TemplateSource` the server fails over with, like a node over JSON-RPC.
-//! A provider that grants 0x4C54 pushes each
-//! template's transactions (see `large`).
+//! The provider must grant 0x4C54 (CHIP-2026-12, "Serving Bitcoin Cash"):
+//! it then sends each template's TemplateLimits and pushes its transactions
+//! (see `large`), and a winning coinbase over 65,535 bytes goes back in
+//! SubmitSolution.CoinbaseTx chunks.
 
 use super::super::{
     channel::MAX_ACTIVE_JOBS,
+    chunks,
     extensions::{
-        ExtensionMessage, RequestExtensions, RequestExtensionsError, RequestExtensionsSuccess,
-        LARGE_TEMPLATES, NEGOTIATION, REQUEST_EXTENSIONS_ERROR, REQUEST_EXTENSIONS_SUCCESS,
-        REQUEST_TRANSACTION_DATA_KEPT, REQUEST_TRANSACTION_DATA_TRANSACTIONS,
+        negotiation_wait, ungranted, ExtensionMessage, RequestExtensions, RequestExtensionsError,
+        RequestExtensionsSuccess, SubmitSolutionCoinbaseTx, TemplateLimits, LARGE_TEMPLATES,
+        NEGOTIATION, REQUEST_EXTENSIONS_ERROR, REQUEST_EXTENSIONS_SUCCESS,
+        REQUEST_TRANSACTION_DATA_KEPT, REQUEST_TRANSACTION_DATA_TRANSACTIONS, TEMPLATE_LIMITS,
     },
     journal::PendingBlock,
     provider::{SourceKind, SubmissionOutcome, TemplateSource},
@@ -19,7 +23,7 @@ use super::super::{
 };
 use super::large::Received;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     net::{TcpStream, ToSocketAddrs},
     sync::Arc,
     time::{Duration, Instant},
@@ -30,12 +34,10 @@ use stratum_core::{
     codec_sv2::SerializedFrame,
     common_messages_sv2::{self as common, Protocol, SetupConnection},
     template_distribution_sv2::{
-        CoinbaseOutputConstraints, NewTemplate, RequestTransactionData,
-        RequestTransactionDataError, RequestTransactionDataSuccess, SetNewPrevHash, SubmitSolution,
-        MESSAGE_TYPE_COINBASE_OUTPUT_CONSTRAINTS, MESSAGE_TYPE_NEW_TEMPLATE,
-        MESSAGE_TYPE_REQUEST_TRANSACTION_DATA, MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR,
-        MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_SUCCESS, MESSAGE_TYPE_SET_NEW_PREV_HASH,
-        MESSAGE_TYPE_SUBMIT_SOLUTION,
+        CoinbaseOutputConstraints, NewTemplate, RequestTransactionDataSuccess, SetNewPrevHash,
+        SubmitSolution, MESSAGE_TYPE_COINBASE_OUTPUT_CONSTRAINTS, MESSAGE_TYPE_NEW_TEMPLATE,
+        MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR, MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_SUCCESS,
+        MESSAGE_TYPE_SET_NEW_PREV_HASH, MESSAGE_TYPE_SUBMIT_SOLUTION,
     },
 };
 
@@ -56,6 +58,9 @@ const PUSH_WAIT: Duration = Duration::from_secs(60);
 
 pub const BROKE_PROTOCOL: &str = "template provider broke the protocol";
 pub const CLOSED: &str = "template provider closed the connection";
+/// A provider that did not grant 0x4C54 in time.
+pub const NO_LARGE_TEMPLATES: &str =
+    "template provider did not grant SV2 extension 0x4C54 (large templates), which a Bitcoin Cash template provider must";
 
 /// Where a provider listens: `HOST:PORT` and its authority key, which may
 /// be left out only on this computer (loopback).
@@ -123,6 +128,8 @@ struct Announced {
     outputs_count: u32,
     outputs: Vec<u8>,
     merkle_path: Vec<Hash>,
+    /// Its TemplateLimits, once the provider sent them.
+    limits: Option<TemplateLimits>,
 }
 
 #[derive(Clone, Copy)]
@@ -143,25 +150,6 @@ struct Link {
     receiver: Receiver,
 }
 
-/// A template's transactions and excess data, as a provider sent them.
-type Transactions = (Vec<Arc<[u8]>>, Vec<u8>);
-
-/// Transaction data a provider sent, or its error code.
-type Data = Result<Transactions, String>;
-
-/// 0x4C54 on a provider's link.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Negotiation {
-    /// Not asked for: the provider closed the last link on the request.
-    Unasked,
-    /// Asked for, and not answered yet.
-    Asked,
-    /// Granted: the provider pushes each template's transactions.
-    Granted,
-    /// Refused, or the provider went on without answering.
-    Refused,
-}
-
 pub struct TdpSource {
     address: TdpAddress,
     reserve: u32,
@@ -171,17 +159,17 @@ pub struct TdpSource {
     last_id: Option<u64>,
     tip: Option<Tip>,
     newest: Option<Announced>,
-    data: HashMap<u64, Data>,
     current: Option<Ready>,
     previous: VecDeque<Ready>,
     generation: u64,
     confirmed: VecDeque<Hash>,
     /// The parent `guard` confirmed last, and its time when given.
     guarded: Option<(Hash, Option<u32>)>,
-    /// What the provider answered on this link,
-    /// and its pushes once it granted 0x4C54.
-    negotiation: Negotiation,
+    /// The provider's pushes (it granted 0x4C54).
     received: Received,
+    /// The latest TemplateLimits on this link, for a template the provider
+    /// sent none for.
+    last_limits: Option<TemplateLimits>,
 }
 
 impl TdpSource {
@@ -197,26 +185,18 @@ impl TdpSource {
             last_id: None,
             tip: None,
             newest: None,
-            data: HashMap::new(),
             current: None,
             previous: VecDeque::new(),
             generation: 0,
             confirmed: VecDeque::new(),
             guarded: None,
-            negotiation: Negotiation::Unasked,
             received: Received::default(),
+            last_limits: None,
         }
     }
 
-    /// Whether this link's provider granted
-    /// 0x4C54.
-    #[cfg(test)]
-    pub(super) fn large_templates(&self) -> bool {
-        self.negotiation == Negotiation::Granted
-    }
-
-    /// Opens a link; with `ask`, asking for BCH large templates.
-    fn connect(&mut self, ask: bool) -> Result<(), String> {
+    /// Opens a link, on which the provider granted BCH large templates.
+    fn connect(&mut self) -> Result<(), String> {
         let address = self
             .address
             .address
@@ -238,6 +218,7 @@ impl TdpSource {
             .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
             .ok_or("the template provider's address has no port")?;
         let firmware = format!("pickaxe {}", env!("CARGO_PKG_VERSION"));
+        let asked = Instant::now();
         sender.send(encoded(
             SetupConnection {
                 protocol: Protocol::TemplateDistributionProtocol,
@@ -259,11 +240,16 @@ impl TdpSource {
         )?)?;
         let deadline = Instant::now() + FIRST_TEMPLATE_WAIT;
         let reply = loop {
-            // An extension's frame is
-            // not the answer, and is discarded (see `handle`).
+            // An extension's frame is not the answer, and is discarded (see
+            // `handle`); one of 0x4C54, 0x5052 or 0x4D4D, granted to no one
+            // yet, closes the link (CHIP "Handshake Rules" rule 5).
             if let Some(frame) = receiver.receive(Duration::from_millis(100))? {
-                if frame.header().ext_type_without_channel_msg() == 0 {
+                let extension = frame.header().ext_type_without_channel_msg();
+                if extension == 0 {
                     break frame;
+                }
+                if ungranted(extension, |_| false) {
+                    return Err(BROKE_PROTOCOL.into());
                 }
             }
             if Instant::now() >= deadline {
@@ -274,38 +260,68 @@ impl TdpSource {
             return Err("template provider refused the setup".into());
         }
         // What: right after the setup the client asks for 0x4C54 (request
-        // 1), then sends its constraints without waiting: a provider that
-        // negotiates answers before it reads them, and one that does not
-        // goes on to its templates, which leaves the extension off.
-        // Why: Knuth's provider takes RequestExtensions only before the
-        // constraints; a provider that ignores it costs no wait.
-        // Look here if: a provider's link never gets the extension, or one
-        // closes it right after the setup.
-        if ask {
-            sender.send(
-                RequestExtensions {
-                    request_id: EXTENSIONS_REQUEST,
-                    requested: vec![LARGE_TEMPLATES],
+        // 1) and waits for the answer (`negotiation_wait`) before it sends
+        // its constraints. A provider that does not grant it in time, or
+        // goes on to anything but its answer, is not used: the link closes
+        // with an error naming 0x4C54 and the server moves to its next
+        // source. Frames of other extensions meanwhile are discarded.
+        // Why: CHIP-2026-12, "Serving Bitcoin Cash" rules 3 and 4: a client
+        // of a Template Provider that serves transaction data must not go on
+        // without 0x4C54, whose pushes and TemplateLimits carry templates of
+        // any size; "Handshake Rules" rule 3 sets the wait.
+        // Look here if: a provider's link closes right after its setup, or
+        // a provider without 0x4C54 is mined on.
+        sender.send(
+            RequestExtensions {
+                request_id: EXTENSIONS_REQUEST,
+                requested: vec![LARGE_TEMPLATES],
+            }
+            .frame()?,
+        )?;
+        let deadline = Instant::now() + negotiation_wait(asked.elapsed());
+        let granted = loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(NO_LARGE_TEMPLATES.into());
+            }
+            let idle = (deadline - now).min(Duration::from_millis(100));
+            let Some(frame) = receiver.receive(idle).map_err(|_| NO_LARGE_TEMPLATES)? else {
+                continue;
+            };
+            let header = frame.header();
+            let kind = header.msg_type();
+            match header.ext_type_without_channel_msg() {
+                NEGOTIATION
+                    if !header.channel_msg()
+                        && matches!(
+                            kind,
+                            REQUEST_EXTENSIONS_SUCCESS | REQUEST_EXTENSIONS_ERROR
+                        ) =>
+                {
+                    let mut frame = frame;
+                    break grants_large_templates(kind, frame.payload())?;
                 }
-                .frame()?,
-            )?;
+                0 => return Err(NO_LARGE_TEMPLATES.into()),
+                extension if ungranted(extension, |_| false) => return Err(BROKE_PROTOCOL.into()),
+                _ => (),
+            }
+        };
+        if !granted {
+            return Err(NO_LARGE_TEMPLATES.into());
         }
-        sender
-            .send(encoded(
-                CoinbaseOutputConstraints {
-                    coinbase_output_max_additional_size: self.reserve,
-                    coinbase_output_max_additional_sigops: 0,
-                },
-                MESSAGE_TYPE_COINBASE_OUTPUT_CONSTRAINTS,
-                false,
-            )?)
-            // A provider that closed on the request, before the constraints
-            // went out.
-            .map_err(|error| if ask { CLOSED.to_owned() } else { error })?;
+        // A granted link carries frames up to the full U24 payload each way
+        // (CHIP "Frame Size and Merkle Path Depth" rule 1): a winning
+        // coinbase's chunk may fill one.
+        sender.set_limits(Limits::JD);
+        sender.send(encoded(
+            CoinbaseOutputConstraints {
+                coinbase_output_max_additional_size: self.reserve,
+                coinbase_output_max_additional_sigops: 0,
+            },
+            MESSAGE_TYPE_COINBASE_OUTPUT_CONSTRAINTS,
+            false,
+        )?)?;
         self.forget();
-        if ask {
-            self.negotiation = Negotiation::Asked;
-        }
         self.link = Some(Link { sender, receiver });
         Ok(())
     }
@@ -316,9 +332,8 @@ impl TdpSource {
         self.last_id = None;
         self.tip = None;
         self.newest = None;
-        self.data.clear();
-        self.negotiation = Negotiation::Unasked;
         self.received = Received::default();
+        self.last_limits = None;
     }
 
     fn close(&mut self) {
@@ -359,9 +374,9 @@ impl TdpSource {
     // What: a frame of a non-zero extension type (the channel bit aside) is
     // an extension's (see `extension`). Template Distribution has no
     // channel messages, so the channel bit on extension 0 still breaks the
-    // protocol. #### BCH large templates: a Template Distribution message
-    // before the answer to RequestExtensions means the provider went on
-    // without it, which leaves 0x4C54 off.
+    // protocol. The transaction data comes only as pushes: a
+    // RequestTransactionData.Error (this client asks for nothing) breaks
+    // the protocol.
     // Why: SV2 requires frames of an unknown extension meant for this end to
     // be discarded and ignored; closing the link on them left a provider
     // that sends them for the next source.
@@ -375,10 +390,6 @@ impl TdpSource {
         if header.channel_msg() {
             return Err(BROKE_PROTOCOL.into());
         }
-        if self.negotiation == Negotiation::Asked {
-            self.negotiation = Negotiation::Refused;
-        }
-        let granted = self.negotiation == Negotiation::Granted;
         match header.msg_type() {
             MESSAGE_TYPE_NEW_TEMPLATE => {
                 let message: NewTemplate =
@@ -387,9 +398,7 @@ impl TdpSource {
                     return Err(BROKE_PROTOCOL.into());
                 }
                 self.last_id = Some(message.template_id);
-                if granted {
-                    self.received.announced(message.template_id);
-                }
+                self.received.announced(message.template_id);
                 let announced = Announced {
                     id: message.template_id,
                     version: message.version,
@@ -402,6 +411,7 @@ impl TdpSource {
                         .iter()
                         .map(|hash| Hash::try_from(hash.as_ref()).map_err(|_| BROKE_PROTOCOL))
                         .collect::<Result<_, _>>()?,
+                    limits: None,
                 };
                 if message.future_template {
                     if self.futures.len() >= MAX_FUTURES {
@@ -439,74 +449,74 @@ impl TdpSource {
             MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_SUCCESS => {
                 let message: RequestTransactionDataSuccess =
                     binary_sv2::from_bytes(frame.payload()).map_err(|_| BROKE_PROTOCOL)?;
-                if granted {
-                    return self.finish_push(&message);
-                }
-                let transactions = message
-                    .transaction_list
-                    .iter()
-                    .map(|tx| Arc::from(tx.as_ref()))
-                    .collect();
-                self.data.insert(
-                    message.template_id,
-                    Ok((transactions, message.excess_data.as_ref().to_vec())),
-                );
+                return self.finish_push(&message);
             }
-            // With 0x4C54 this client asks for
-            // nothing, so no answer comes.
-            MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR if granted => {
-                return Err(BROKE_PROTOCOL.into())
-            }
-            MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR => {
-                let message: RequestTransactionDataError =
-                    binary_sv2::from_bytes(frame.payload()).map_err(|_| BROKE_PROTOCOL)?;
-                self.data.insert(
-                    message.template_id,
-                    Err(String::from_utf8_lossy(message.error_code.as_ref()).into_owned()),
-                );
-            }
+            // This client asks for nothing, so no answer comes.
+            MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR => return Err(BROKE_PROTOCOL.into()),
             _ => return Err(BROKE_PROTOCOL.into()),
         }
         Ok(())
     }
 
-    // What: an extension's frame. While RequestExtensions is unanswered,
-    // its Success (request 1) grants 0x4C54 when it lists it; its Error
-    // grants nothing, unless it requires an extension this client does not
-    // implement, which ends the link. Once 0x4C54 is granted, its Kept and
-    // pages build the push due, and any other of its messages, or one with
-    // the channel bit, breaks the protocol. Any other extension's frame is
-    // discarded, as before.
-    // Why: Knuth's provider sends only Kept and pages on Template
-    // Distribution, and the client checks what they rebuild before it
-    // mines on it (`Received`).
-    // Look here if: a provider's grant goes unused, or its pushes close the
-    // link.
+    // What: an extension's frame. 0x4C54's TemplateLimits, Kept and pages
+    // describe the templates and build their pushes; any other of its
+    // messages, or one with the channel bit, breaks the protocol, and so
+    // does a frame of 0x5052 or 0x4D4D, which this link never negotiated.
+    // Any other extension's frame is discarded.
+    // Why: CHIP-2026-12 "Handshake Rules" rule 5; the provider sends only
+    // TemplateLimits, Kept and pages on Template Distribution, and the
+    // client checks what they rebuild before it mines on it (`Received`).
+    // Look here if: a provider's pushes or TemplateLimits close the link.
     fn extension(&mut self, frame: &mut SerializedFrame) -> Result<(), String> {
         let header = frame.header();
         let kind = header.msg_type();
-        match (header.ext_type_without_channel_msg(), self.negotiation) {
-            (NEGOTIATION, Negotiation::Asked)
-                if !header.channel_msg()
-                    && matches!(kind, REQUEST_EXTENSIONS_SUCCESS | REQUEST_EXTENSIONS_ERROR) =>
-            {
-                self.negotiation = if grants_large_templates(kind, frame.payload())? {
-                    Negotiation::Granted
-                } else {
-                    Negotiation::Refused
-                };
-            }
-            (LARGE_TEMPLATES, Negotiation::Granted) => {
-                let read = match kind {
-                    _ if header.channel_msg() => Err("a large templates message on a channel"),
-                    REQUEST_TRANSACTION_DATA_TRANSACTIONS => self.received.page(frame.payload()),
-                    REQUEST_TRANSACTION_DATA_KEPT => self.received.kept(frame.payload()),
-                    _ => Err("a large templates message only a client sends"),
-                };
-                read.map_err(|_| BROKE_PROTOCOL)?;
-            }
-            _ => (),
+        let extension = header.ext_type_without_channel_msg();
+        if ungranted(extension, |extension| extension == LARGE_TEMPLATES) {
+            return Err(BROKE_PROTOCOL.into());
         }
+        if extension != LARGE_TEMPLATES {
+            return Ok(());
+        }
+        let read = match kind {
+            _ if header.channel_msg() => Err("a large templates message on a channel"),
+            TEMPLATE_LIMITS => self.template_limits(frame.payload()),
+            REQUEST_TRANSACTION_DATA_TRANSACTIONS => self.received.page(frame.payload()),
+            REQUEST_TRANSACTION_DATA_KEPT => self.received.kept(frame.payload()),
+            _ => Err("a large templates message only a client sends"),
+        };
+        read.map_err(|_| BROKE_PROTOCOL.into())
+    }
+
+    // What: a TemplateLimits (0x4C54 0x09) is taken for the template it
+    // names, which must be the latest announced, before any of that
+    // template's Kept or pages; its bounds must be consistent
+    // (`TemplateLimits::check`). Anything else breaks the protocol. The
+    // template is then built and mined to those bounds; a template without
+    // one takes the link's latest, or today's consensus values.
+    // Why: CHIP-2026-12, "0x09 TemplateLimits" rules 3 and 4: a client
+    // closes on any such fault and uses the bounds whenever it gets them.
+    // Look here if: a provider's TemplateLimits closes the link, or a
+    // template's bounds are not the provider's.
+    /// A provider's TemplateLimits.
+    fn template_limits(&mut self, payload: &[u8]) -> Result<(), &'static str> {
+        let limits = TemplateLimits::decode(payload).ok_or("malformed TemplateLimits")?;
+        limits.check()?;
+        let id = limits.template_id;
+        if self.last_id != Some(id) {
+            return Err("TemplateLimits for a template that is not the latest");
+        }
+        if self.received.started(id) {
+            return Err("TemplateLimits after its template's push started");
+        }
+        let announced = match self.newest.as_mut() {
+            Some(newest) if newest.id == id => newest,
+            _ => self
+                .futures
+                .get_mut(&id)
+                .ok_or("TemplateLimits for a template that is not the latest")?,
+        };
+        announced.limits = Some(limits);
+        self.last_limits = Some(limits);
         Ok(())
     }
 
@@ -565,32 +575,6 @@ impl TdpSource {
             }
         }
     }
-
-    /// The transactions of template `id`, asked for and awaited.
-    fn transactions(&mut self, id: u64) -> Result<Transactions, String> {
-        if !self.data.contains_key(&id) {
-            let link = self.link.as_mut().ok_or(CLOSED)?;
-            link.sender
-                .send(encoded(
-                    RequestTransactionData { template_id: id },
-                    MESSAGE_TYPE_REQUEST_TRANSACTION_DATA,
-                    false,
-                )?)
-                .map_err(|_| CLOSED)?;
-            let deadline = Instant::now() + TX_DATA_WAIT;
-            while !self.data.contains_key(&id) {
-                if Instant::now() >= deadline {
-                    return Err("template provider sent no transaction data in time".into());
-                }
-                self.drain(Duration::from_millis(50))?;
-            }
-        }
-        match self.data.remove(&id).ok_or(CLOSED)? {
-            Ok(data) => Ok(data),
-            Err(code) if code == "template-too-large" => Err("template too large for SV2".into()),
-            Err(_) => Err("template provider sent no transaction data in time".into()),
-        }
-    }
 }
 
 impl TemplateSource for TdpSource {
@@ -614,32 +598,18 @@ impl TemplateSource for TdpSource {
 
     fn refresh(&mut self) -> Result<(u64, &BchTemplate), String> {
         if self.link.is_none() {
-            // A provider that closes the link on
-            // RequestExtensions (a Pickaxe before it took extension frames)
-            // is asked nothing on a second one, here or below.
-            match self.connect(true) {
-                Err(error) if error == CLOSED => self.connect(false)?,
-                other => other?,
-            }
+            self.connect()?;
             let deadline = Instant::now() + FIRST_TEMPLATE_WAIT;
             while self.newest.is_none() || self.tip.is_none() {
                 if Instant::now() >= deadline {
                     self.close();
                     return Err("template provider sent no template".into());
                 }
-                let unanswered = self.negotiation == Negotiation::Asked;
-                match self.drain(Duration::from_millis(100)) {
-                    Ok(()) => (),
-                    Err(error) if unanswered && error == CLOSED => self.connect(false)?,
-                    Err(error) => return Err(error),
-                }
+                self.drain(Duration::from_millis(100))?;
             }
         }
         self.drain(Duration::from_millis(1))?;
-        let granted = self.negotiation == Negotiation::Granted;
-        if granted {
-            self.await_push()?;
-        }
+        self.await_push()?;
         let newest = self
             .newest
             .clone()
@@ -653,20 +623,16 @@ impl TemplateSource for TdpSource {
             let ready = self.current.as_ref().ok_or(CLOSED)?;
             return Ok((self.generation, &ready.template));
         }
-        let (transactions, excess) = if granted {
-            let pushed = self
-                .received
-                .pushed(newest.id)
-                .ok_or("template provider sent no transaction data in time")?;
-            (pushed.transactions.clone(), Vec::new())
-        } else if newest.merkle_path.is_empty() {
-            (Vec::new(), Vec::new())
-        } else {
-            self.transactions(newest.id)?
-        };
-        // BCH: no required coinbase outputs and no excess data, which would
-        // mean a Bitcoin provider (a segwit commitment).
-        if newest.outputs_count != 0 || !newest.outputs.is_empty() || !excess.is_empty() {
+        let transactions = self
+            .received
+            .pushed(newest.id)
+            .ok_or("template provider sent no transaction data in time")?
+            .transactions
+            .clone();
+        // BCH: no required coinbase outputs, which would mean a Bitcoin
+        // provider (a segwit commitment). A push's Success carries no
+        // excess data (`finish_push`).
+        if newest.outputs_count != 0 || !newest.outputs.is_empty() {
             return Err("template provider requires coinbase outputs (a Bitcoin template?)".into());
         }
         let mut template = BchTemplate::from_provided(Provided {
@@ -680,6 +646,7 @@ impl TemplateSource for TdpSource {
             transactions,
             merkle_path: &newest.merkle_path,
             reserve: self.reserve,
+            limits: newest.limits.or(self.last_limits),
         })
         .map_err(|_| "template provider sent an invalid template")?;
         // The network guard
@@ -755,21 +722,43 @@ impl TemplateSource for TdpSource {
         };
         let word =
             |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap_or_default());
-        let Ok(coinbase_tx) = coinbase.as_slice().try_into() else {
+        // What: a winning coinbase over 65,535 bytes goes as
+        // SubmitSolution.CoinbaseTx chunks (0x4C54 0x08), each but the last
+        // a whole frame, then the SubmitSolution with the rest; one that
+        // fits goes whole, byte for byte core Stratum V2.
+        // Why: CHIP-2026-12, "0x08 SubmitSolution.CoinbaseTx" and "Chunking
+        // Rules" 3 and 4: SubmitSolution.coinbase_tx is a B0_64K.
+        // Look here if: a block with a large coinbase does not reach the
+        // provider's node.
+        let (chunks, tail) = chunks::split(&coinbase, SubmitSolutionCoinbaseTx::HEAD);
+        let Ok(coinbase_tx) = tail.try_into() else {
             return SubmissionOutcome::Pending("template-provider-template-gone");
         };
-        let sent = encoded(
-            SubmitSolution {
-                template_id: id,
-                version: word(0),
-                ntime: word(68),
-                nonce: word(76),
-                coinbase_tx,
-            },
-            MESSAGE_TYPE_SUBMIT_SOLUTION,
-            false,
-        )
-        .and_then(|frame| link.sender.send(frame));
+        let sent = chunks
+            .into_iter()
+            .try_for_each(|chunk| {
+                link.sender.send(
+                    SubmitSolutionCoinbaseTx {
+                        template_id: id,
+                        chunk: chunk.to_vec(),
+                    }
+                    .frame()?,
+                )
+            })
+            .and_then(|()| {
+                encoded(
+                    SubmitSolution {
+                        template_id: id,
+                        version: word(0),
+                        ntime: word(68),
+                        nonce: word(76),
+                        coinbase_tx,
+                    },
+                    MESSAGE_TYPE_SUBMIT_SOLUTION,
+                    false,
+                )
+            })
+            .and_then(|frame| link.sender.send(frame));
         if sent.is_err() {
             self.close();
             return SubmissionOutcome::Pending("template-provider-closed");
@@ -824,10 +813,16 @@ fn block_parts(block: &str) -> Option<([u8; 80], Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::super::super::{
+        extensions::{
+            RequestTransactionDataTransactions, MERGE_DISCLOSURE, PAYOUT_OUTPUTS,
+            SUBMIT_SOLUTION_COINBASE_TX,
+        },
+        template::Bounds,
         template_tests::rpc_template,
         transport::Limits,
         wire::{encoded, extension_frame},
     };
+    use super::super::convert::tests::padded_coinbase;
     use super::super::large::{tests::template, Pusher};
     use super::*;
     use std::net::TcpListener;
@@ -861,20 +856,19 @@ mod tests {
         }
     }
 
-    /// A provider that answers the setup, then sends `frames`.
+    /// A provider that grants 0x4C54, then sends `frames`.
     fn scripted(frames: Vec<SerializedFrame>) -> (TdpAddress, std::thread::JoinHandle<()>) {
         scripted_with(Vec::new(), frames)
     }
 
-    /// The same, sending `early` before its setup answer. It does not
-    /// negotiate: the client's RequestExtensions is read and ignored, as a
-    /// provider that knows no extension discards it.
+    /// The same, sending `early` before its setup answer.
     fn scripted_with(
         early: Vec<SerializedFrame>,
         frames: Vec<SerializedFrame>,
     ) -> (TdpAddress, std::thread::JoinHandle<()>) {
         provider(
             move |sender, receiver| {
+                grant(sender, receiver);
                 constraints(receiver);
                 for frame in frames {
                     sender.send(frame).unwrap();
@@ -925,20 +919,45 @@ mod tests {
         for frame in early {
             sender.send(frame).unwrap();
         }
-        sender
-            .send(
-                encoded(
-                    stratum_core::common_messages_sv2::SetupConnectionSuccess {
-                        used_version: 2,
-                        flags: 0,
-                    },
-                    common::MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
-                    false,
-                )
-                .unwrap(),
+        // A client that closes on an early frame may be gone before the
+        // answer; the test sees that on the client's side.
+        let _ = sender.send(
+            encoded(
+                stratum_core::common_messages_sv2::SetupConnectionSuccess {
+                    used_version: 2,
+                    flags: 0,
+                },
+                common::MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
+                false,
             )
-            .unwrap();
+            .unwrap(),
+        );
         (sender, receiver)
+    }
+
+    /// Reads the client's RequestExtensions, checked: request 1 for 0x4C54
+    /// alone, sent right after the setup.
+    fn asked(receiver: &mut Receiver) {
+        let mut ask = receiver.receive(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(
+            (ask.header().ext_type(), ask.header().msg_type()),
+            (NEGOTIATION, 0x00)
+        );
+        assert_eq!(
+            RequestExtensions::decode(ask.payload()),
+            Some(RequestExtensions {
+                request_id: 1,
+                requested: vec![LARGE_TEMPLATES],
+            })
+        );
+    }
+
+    /// Reads the client's RequestExtensions and grants it; the link then
+    /// takes frames of the full U24 payload.
+    fn grant(sender: &mut Sender, receiver: &mut Receiver) {
+        asked(receiver);
+        sender.send(granted()).unwrap();
+        receiver.set_limits(Limits::JD);
     }
 
     /// Reads the client's frames up to its CoinbaseOutputConstraints.
@@ -968,8 +987,8 @@ mod tests {
         provider.join().unwrap();
     }
 
-    // What: a provider's frames of an extension this client never
-    // negotiated, before its setup answer and between templates, with and
+    // What: a provider's frames of an extension this client does not know
+    // (0x7777), before its setup answer and between templates, with and
     // without the channel bit, are discarded: the link stays up and the
     // next template (new bits) arrives. A NewTemplate with the channel bit
     // still breaks the protocol.
@@ -981,18 +1000,12 @@ mod tests {
         raw["bits"] = serde_json::json!("1d00ffff");
         raw["target"] = serde_json::json!(format!("00000000ffff{}", "00".repeat(26)));
         let limit = BchTemplate::from_rpc(&raw).unwrap();
-        let unknown = |channel| extension_frame(0x4c54, 0x00, channel, &[0; 8]).unwrap();
-        let (address, provider) = scripted_with(
-            vec![unknown(false)],
-            vec![
-                super::super::convert::new_template(5, true, &template).unwrap(),
-                super::super::convert::set_new_prev_hash(5, &template).unwrap(),
-                unknown(false),
-                unknown(true),
-                super::super::convert::new_template(6, true, &limit).unwrap(),
-                super::super::convert::set_new_prev_hash(6, &limit).unwrap(),
-            ],
-        );
+        let unknown = |channel| extension_frame(0x7777, 0x00, channel, &[0; 8]).unwrap();
+        let mut pusher = Pusher::default();
+        let mut frames = announce(&mut pusher, 5, true, &template, &template, None);
+        frames.extend([unknown(false), unknown(true)]);
+        frames.extend(announce(&mut pusher, 6, true, &limit, &limit, None));
+        let (address, provider) = scripted_with(vec![unknown(false)], frames);
         let mut source = TdpSource::new(address, 122, Box::new(|_, _| Ok(None)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while source
@@ -1018,6 +1031,55 @@ mod tests {
         provider.join().unwrap();
     }
 
+    // What: NEG-05 on the client. A provider's 0x4C54 frame before its
+    // setup answer (nothing is granted yet), and a 0x5052 or 0x4D4D frame
+    // (never negotiated here, with and without the channel bit) after the
+    // grant, break the protocol and close the link.
+    // Why: CHIP "Handshake Rules" rule 5.
+    // Look here if: TdpSource::connect or TdpSource::extension changes.
+    #[test]
+    fn a_providers_ungranted_bitcoin_cash_extension_frames_close_the_link() {
+        let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        let early = extension_frame(LARGE_TEMPLATES, TEMPLATE_LIMITS, false, &[0; 36]).unwrap();
+        let (address, handle) = provider(|_, _| (), vec![early]);
+        let mut source = TdpSource::new(address, 122, Box::new(|_, _| Ok(None)));
+        assert_eq!(source.refresh().err().as_deref(), Some(BROKE_PROTOCOL));
+        handle.join().unwrap();
+        for (extension, channel) in [
+            (PAYOUT_OUTPUTS, false),
+            (MERGE_DISCLOSURE, false),
+            (MERGE_DISCLOSURE, true),
+        ] {
+            let mut frames = announce(&mut Pusher::default(), 5, true, &template, &template, None);
+            frames.insert(
+                0,
+                extension_frame(extension, 0x00, channel, &[0; 8]).unwrap(),
+            );
+            // The client closes on the first frame, so the provider's later
+            // sends may fail.
+            let (address, handle) = provider(
+                move |sender, receiver| {
+                    grant(sender, receiver);
+                    constraints(receiver);
+                    for frame in frames {
+                        if sender.send(frame).is_err() {
+                            break;
+                        }
+                    }
+                },
+                Vec::new(),
+            );
+            let mut source = TdpSource::new(address, 122, Box::new(|_, _| Ok(None)));
+            assert_eq!(
+                source.refresh().err().as_deref(),
+                Some(BROKE_PROTOCOL),
+                "{extension:#x} {channel}"
+            );
+            assert!(source.link.is_none());
+            handle.join().unwrap();
+        }
+    }
+
     // What: a template whose parent the guard does not confirm is refused
     // with "network is not confirmed"; the same template passes once the
     // guard confirms it. And carries the parent's time the
@@ -1026,12 +1088,7 @@ mod tests {
     #[test]
     fn the_network_guard_refuses_a_provider_on_another_chain() {
         let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
-        let frames = || {
-            vec![
-                super::super::convert::new_template(5, true, &template).unwrap(),
-                super::super::convert::set_new_prev_hash(5, &template).unwrap(),
-            ]
-        };
+        let frames = || announce(&mut Pusher::default(), 5, true, &template, &template, None);
         let (address, provider) = scripted(frames());
         let mut source = TdpSource::new(
             address,
@@ -1063,9 +1120,9 @@ mod tests {
     }
 
     // What: a second SetNewPrevHash on the same parent with new bits (a
-    // provider at Chipnet's 20-minute point) gives a new template on those
-    // bits and their target, keeping the parent's time the guard gave
-    // without asking it again.
+    // provider at Chipnet's minimum-difficulty point) gives a new template
+    // on those bits and their target, keeping the parent's time the guard
+    // gave without asking it again.
     // Look here if: TdpSource::handle's SetNewPrevHash or the guard's cache
     // changes.
     #[test]
@@ -1075,12 +1132,10 @@ mod tests {
         raw["bits"] = serde_json::json!("1d00ffff");
         raw["target"] = serde_json::json!(format!("00000000ffff{}", "00".repeat(26)));
         let limit = BchTemplate::from_rpc(&raw).unwrap();
-        let (address, provider) = scripted(vec![
-            super::super::convert::new_template(5, true, &template).unwrap(),
-            super::super::convert::set_new_prev_hash(5, &template).unwrap(),
-            super::super::convert::new_template(6, true, &limit).unwrap(),
-            super::super::convert::set_new_prev_hash(6, &limit).unwrap(),
-        ]);
+        let mut pusher = Pusher::default();
+        let mut frames = announce(&mut pusher, 5, true, &template, &template, None);
+        frames.extend(announce(&mut pusher, 6, true, &limit, &limit, None));
+        let (address, provider) = scripted(frames);
         let mut asked = 0;
         let mut source = TdpSource::new(
             address,
@@ -1123,10 +1178,10 @@ mod tests {
         assert_eq!(super::super::reserve(hub.current().as_deref()), 175);
     }
 
-    /// A provider that answers the client's
-    /// RequestExtensions (checked: request 1 for 0x4C54 alone) with
-    /// `answer`, or ignores it, reads up to the constraints, then sends each
-    /// batch it is given, and stays until the batches end.
+    /// A provider that answers the client's RequestExtensions (checked:
+    /// request 1 for 0x4C54 alone) with `answer`, or ignores it, reads up to
+    /// the constraints, then sends each batch it is given, and stays until
+    /// the batches end.
     fn paced(
         answer: Option<SerializedFrame>,
     ) -> (
@@ -1137,18 +1192,7 @@ mod tests {
         let (batches, inbox) = std::sync::mpsc::channel::<Vec<SerializedFrame>>();
         let (address, thread) = provider(
             move |sender, receiver| {
-                let mut ask = receiver.receive(Duration::from_secs(5)).unwrap().unwrap();
-                assert_eq!(
-                    (ask.header().ext_type(), ask.header().msg_type()),
-                    (NEGOTIATION, 0x00)
-                );
-                assert_eq!(
-                    RequestExtensions::decode(ask.payload()),
-                    Some(RequestExtensions {
-                        request_id: 1,
-                        requested: vec![LARGE_TEMPLATES],
-                    })
-                );
+                asked(receiver);
                 if let Some(answer) = answer {
                     sender.send(answer).unwrap();
                 }
@@ -1174,7 +1218,8 @@ mod tests {
     }
 
     /// Template `id`'s NewTemplate (and with `future` its SetNewPrevHash),
-    /// then the push `pusher` makes of `data` for it: the provider's bytes.
+    /// its TemplateLimits, then the push `pusher` makes of `data` for it
+    /// (`frames` of it when given): the provider's bytes.
     fn announce(
         pusher: &mut Pusher,
         id: u64,
@@ -1183,10 +1228,32 @@ mod tests {
         data: &BchTemplate,
         frames: Option<usize>,
     ) -> Vec<SerializedFrame> {
+        announce_with(
+            pusher,
+            id,
+            future,
+            template,
+            data,
+            frames,
+            Some(template.limits(id)),
+        )
+    }
+
+    /// The same with `limits` as its TemplateLimits, or none.
+    fn announce_with(
+        pusher: &mut Pusher,
+        id: u64,
+        future: bool,
+        template: &BchTemplate,
+        data: &BchTemplate,
+        frames: Option<usize>,
+        limits: Option<TemplateLimits>,
+    ) -> Vec<SerializedFrame> {
         let mut sent = vec![super::super::convert::new_template(id, future, template).unwrap()];
         if future {
             sent.push(super::super::convert::set_new_prev_hash(id, template).unwrap());
         }
+        sent.extend(limits.map(|limits| limits.frame().unwrap()));
         pusher.push(id, data);
         for _ in 0..frames.unwrap_or(usize::MAX) {
             match pusher
@@ -1231,7 +1298,6 @@ mod tests {
             .send(announce(&mut pusher, 5, true, &big, &big, None))
             .unwrap();
         refresh_to(&mut source, &big);
-        assert_eq!(source.negotiation, Negotiation::Granted);
         assert_eq!(source.current().unwrap().1.transactions().len(), 65_537);
         let delta = template(
             (1..=65_537).filter(|n| n % 7 != 0).chain([70_000, 70_001]),
@@ -1239,10 +1305,7 @@ mod tests {
             0xab,
         );
         let frames = announce(&mut pusher, 6, false, &delta, &delta, None);
-        assert_eq!(
-            frames[1].header().msg_type(),
-            super::super::super::extensions::REQUEST_TRANSACTION_DATA_KEPT
-        );
+        assert_eq!(frames[2].header().msg_type(), REQUEST_TRANSACTION_DATA_KEPT);
         batches.send(frames).unwrap();
         refresh_to(&mut source, &delta);
         let unfinished = template(1..=2500, 1024, 0xcd);
@@ -1250,8 +1313,8 @@ mod tests {
         let mut frames = announce(&mut pusher, 7, true, &unfinished, &unfinished, Some(2));
         let next = announce(&mut pusher, 8, true, &full, &full, None);
         assert_ne!(
-            next[2].header().msg_type(),
-            super::super::super::extensions::REQUEST_TRANSACTION_DATA_KEPT,
+            next[3].header().msg_type(),
+            REQUEST_TRANSACTION_DATA_KEPT,
             "a full push"
         );
         frames.extend(next);
@@ -1275,118 +1338,324 @@ mod tests {
         provider.join().unwrap();
     }
 
-    // What: a provider that refuses 0x4C54 (RequestExtensions.Error), or
-    // ignores the request and goes on to its templates, is asked for a
-    // template's transactions as before; one that requires an extension
-    // this client does not implement fails the refresh and closes the link.
-    // Look here if: TdpSource's negotiation changes.
+    /// A provider that reads the client's RequestExtensions, runs
+    /// `answer`, and then checks that the client sends nothing more (no
+    /// constraints) and closes the link.
+    fn refusing(
+        answer: impl FnOnce(&mut Sender) + Send + 'static,
+    ) -> (TdpAddress, std::thread::JoinHandle<()>) {
+        provider(
+            move |sender, receiver| {
+                asked(receiver);
+                answer(sender);
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    assert!(Instant::now() < deadline, "the client kept the link");
+                    match receiver.receive(Duration::from_millis(100)) {
+                        Err(_) => break,
+                        Ok(None) => (),
+                        Ok(Some(frame)) => {
+                            panic!("the client sent {:#x}", frame.header().msg_type())
+                        }
+                    }
+                }
+            },
+            Vec::new(),
+        )
+    }
+
+    // What: NEG-03 on the client. A provider that does not grant 0x4C54 is
+    // not used: one answering RequestExtensions.Error, one answering
+    // Success without it, one that stays silent past the wait, one that
+    // goes on to a template before answering and one that closes the link
+    // on the request all fail the refresh with the error naming 0x4C54;
+    // the client sends no constraints and closes the link. One that
+    // requires an extension this client does not implement fails naming
+    // that extension.
+    // Why: CHIP "Serving Bitcoin Cash" rule 4: no degraded mode.
+    // Look here if: TdpSource::connect changes.
     #[test]
-    fn a_provider_without_large_templates_is_asked_for_data_as_before() {
-        let small = template(1..=3, 0, 0xab);
-        let refused = RequestExtensionsError {
+    fn a_provider_that_does_not_grant_0x4c54_is_not_used() {
+        let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        let refused = |required: Vec<u16>| {
+            RequestExtensionsError {
+                request_id: 1,
+                unsupported: vec![LARGE_TEMPLATES],
+                required,
+            }
+            .frame()
+            .unwrap()
+        };
+        let without = RequestExtensionsSuccess {
             request_id: 1,
-            unsupported: vec![LARGE_TEMPLATES],
-            required: Vec::new(),
+            supported: Vec::new(),
         }
         .frame()
         .unwrap();
-        for (answer, negotiation) in [
-            (Some(refused), Negotiation::Refused),
-            (None, Negotiation::Refused),
-        ] {
-            let (address, provider) = provider(
-                {
-                    let small = small.clone();
-                    move |sender, receiver| {
-                        receiver.receive(Duration::from_secs(5)).unwrap().unwrap();
-                        if let Some(answer) = answer {
-                            sender.send(answer).unwrap();
-                        }
-                        constraints(receiver);
-                        sender
-                            .send(super::super::convert::new_template(5, true, &small).unwrap())
-                            .unwrap();
-                        sender
-                            .send(super::super::convert::set_new_prev_hash(5, &small).unwrap())
-                            .unwrap();
-                        let ask = receiver.receive(Duration::from_secs(5)).unwrap().unwrap();
-                        assert_eq!(
-                            (ask.header().ext_type(), ask.header().msg_type()),
-                            (0, MESSAGE_TYPE_REQUEST_TRANSACTION_DATA)
-                        );
-                        sender
-                            .send(super::super::convert::transaction_data(5, &small).unwrap())
-                            .unwrap();
-                        let _ = receiver.receive(Duration::from_secs(2));
-                    }
-                },
-                Vec::new(),
-            );
+        let first = super::super::convert::new_template(5, true, &template).unwrap();
+        type Answer = Box<dyn FnOnce(&mut Sender) + Send>;
+        let answers: Vec<(Answer, &str)> = vec![
+            (
+                Box::new({
+                    let refused = refused(Vec::new());
+                    move |sender: &mut Sender| sender.send(refused).unwrap()
+                }),
+                NO_LARGE_TEMPLATES,
+            ),
+            (
+                Box::new(move |sender: &mut Sender| sender.send(without).unwrap()),
+                NO_LARGE_TEMPLATES,
+            ),
+            (Box::new(|_: &mut Sender| ()), NO_LARGE_TEMPLATES),
+            (
+                Box::new(move |sender: &mut Sender| sender.send(first).unwrap()),
+                NO_LARGE_TEMPLATES,
+            ),
+            (Box::new(|sender: &mut Sender| sender.close()), NO_LARGE_TEMPLATES),
+            (
+                Box::new({
+                    let refused = refused(vec![0x1234]);
+                    move |sender: &mut Sender| sender.send(refused).unwrap()
+                }),
+                "the template provider requires SV2 extension 0x1234, which this client does not implement",
+            ),
+        ];
+        for (answer, expected) in answers {
+            let (address, provider) = refusing(answer);
             let mut source = TdpSource::new(address, 122, Box::new(|_, _| Ok(None)));
-            let (_, refreshed) = source.refresh().unwrap();
-            assert_eq!(refreshed.transactions(), small.transactions());
-            assert_eq!(source.negotiation, negotiation);
+            assert_eq!(source.refresh().err().as_deref(), Some(expected));
+            assert!(source.link.is_none());
+            drop(source);
             provider.join().unwrap();
         }
-        let requires = RequestExtensionsError {
-            request_id: 1,
-            unsupported: vec![LARGE_TEMPLATES],
-            required: vec![0x1234],
-        }
-        .frame()
-        .unwrap();
-        let (address, provider, batches) = paced(Some(requires));
+        assert!(NO_LARGE_TEMPLATES.contains("0x4C54"));
+    }
+
+    // What: TD-06 on the client. A TemplateLimits after its NewTemplate and
+    // SetNewPrevHash becomes the template's bounds; a later template
+    // without one keeps the link's latest; a provider that never sends one
+    // gives today's consensus bounds.
+    // Why: CHIP "0x09 TemplateLimits" rules 3 and 4.
+    // Look here if: TdpSource::template_limits or refresh changes.
+    #[test]
+    fn template_limits_become_the_templates_bounds() {
+        let first = template(1..=3, 0, 0xab);
+        let second = template(1..=4, 0, 0xab);
+        let limits = TemplateLimits {
+            template_id: 5,
+            block_size_limit: 64_000_000,
+            max_tx_size: 2_000_000,
+            max_coinbase_size: 1_500_000,
+            min_tx_size: 100,
+        };
+        let mut pusher = Pusher::default();
+        let (address, provider, batches) = paced(Some(granted()));
         let mut source = TdpSource::new(address, 122, Box::new(|_, _| Ok(None)));
-        let error = source.refresh().unwrap_err();
-        assert!(error.contains("requires SV2 extension 0x1234"), "{error}");
-        assert!(source.link.is_none());
+        batches
+            .send(announce_with(
+                &mut pusher,
+                5,
+                true,
+                &first,
+                &first,
+                None,
+                Some(limits),
+            ))
+            .unwrap();
+        refresh_to(&mut source, &first);
+        let reported = Bounds {
+            max_tx_size: 2_000_000,
+            max_coinbase_size: 1_500_000,
+            min_tx_size: 100,
+            block_size_limit: Some(64_000_000),
+        };
+        assert_eq!(source.current().unwrap().1.bounds, reported);
+        batches
+            .send(announce_with(
+                &mut pusher,
+                6,
+                false,
+                &second,
+                &second,
+                None,
+                None,
+            ))
+            .unwrap();
+        refresh_to(&mut source, &second);
+        assert_eq!(source.current().unwrap().1.bounds, reported);
         drop(batches);
+        provider.join().unwrap();
+        let (address, provider) = scripted(announce_with(
+            &mut Pusher::default(),
+            5,
+            true,
+            &first,
+            &first,
+            None,
+            None,
+        ));
+        let mut source = TdpSource::new(address, 122, Box::new(|_, _| Ok(None)));
+        refresh_to(&mut source, &first);
+        assert_eq!(source.current().unwrap().1.bounds, Bounds::CONSENSUS);
         provider.join().unwrap();
     }
 
-    // What: a provider that closes the link on RequestExtensions (as a
-    // Pickaxe template server did before it took extension frames) gets a
-    // second link at once, whose first frame after the setup is the
-    // constraints; its template is then mined.
-    // Look here if: TdpSource::refresh's first link changes.
+    // What: TD-06 and TD-01 on the client: each of these closes the link
+    // with the protocol broken: a TemplateLimits with a zero limit (each of
+    // the four), max_tx_size or max_coinbase_size one over block_size_limit,
+    // min_tx_size one over max_tx_size or max_coinbase_size, a template id
+    // other than the latest announced (one below, one above), one byte
+    // short of 36, or after its template's first page; and an empty page.
+    // Why: CHIP "0x09 TemplateLimits" rule 3, "Chunking Rules" rule 1.
+    // Look here if: TemplateLimits::check, TdpSource::template_limits or
+    // Received::page changes.
     #[test]
-    fn a_provider_closing_on_the_request_is_asked_nothing_next() {
-        let secret = [21; 32];
-        let public = super::super::super::server::authority_public(&secret).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = TdpAddress {
-            address: listener.local_addr().unwrap().to_string(),
-            authority: Some(public),
+    fn bad_template_limits_and_empty_pages_close_the_link() {
+        let template = template(1..=3, 0, 0xab);
+        let good = template.limits(5);
+        let with = |change: &dyn Fn(&mut TemplateLimits)| {
+            let mut limits = good;
+            change(&mut limits);
+            limits.frame().unwrap()
         };
-        let small = template(1..=3, 0, 0xab);
-        let served = small.clone();
-        let provider = std::thread::spawn(move || {
-            let (_, mut receiver) = set_up(&listener, &public, &secret, Vec::new());
-            let ask = receiver.receive(Duration::from_secs(5)).unwrap().unwrap();
-            assert_eq!(ask.header().ext_type(), NEGOTIATION);
-            drop(receiver);
-            let (mut sender, mut receiver) = set_up(&listener, &public, &secret, Vec::new());
-            let first = receiver.receive(Duration::from_secs(5)).unwrap().unwrap();
+        let page = |transactions: Vec<Vec<u8>>| {
+            RequestTransactionDataTransactions {
+                template_id: 5,
+                transactions,
+            }
+            .frame()
+            .unwrap()
+        };
+        let mut payload = good.encode().unwrap();
+        payload.pop();
+        let bad: Vec<Vec<SerializedFrame>> = vec![
+            vec![with(&|limits| limits.block_size_limit = 0)],
+            vec![with(&|limits| limits.max_tx_size = 0)],
+            vec![with(&|limits| limits.max_coinbase_size = 0)],
+            vec![with(&|limits| limits.min_tx_size = 0)],
+            vec![with(&|limits| {
+                limits.max_tx_size = limits.block_size_limit + 1
+            })],
+            vec![with(&|limits| {
+                limits.max_coinbase_size = limits.block_size_limit + 1
+            })],
+            vec![with(&|limits| {
+                limits.max_tx_size = 1_000;
+                limits.min_tx_size = 1_001;
+            })],
+            vec![with(&|limits| {
+                limits.max_coinbase_size = 1_000;
+                limits.min_tx_size = 1_001;
+            })],
+            vec![with(&|limits| limits.template_id = 4)],
+            vec![with(&|limits| limits.template_id = 6)],
+            vec![extension_frame(LARGE_TEMPLATES, TEMPLATE_LIMITS, false, &payload).unwrap()],
+            vec![
+                page(vec![template.transactions()[0].to_vec()]),
+                good.frame().unwrap(),
+            ],
+            vec![good.frame().unwrap(), page(Vec::new())],
+        ];
+        for (index, frames) in bad.into_iter().enumerate() {
+            let mut sent = vec![
+                super::super::convert::new_template(5, true, &template).unwrap(),
+                super::super::convert::set_new_prev_hash(5, &template).unwrap(),
+            ];
+            sent.extend(frames);
+            let (address, provider) = scripted(sent);
+            let mut source = TdpSource::new(address, 122, Box::new(|_, _| Ok(None)));
             assert_eq!(
-                (first.header().ext_type(), first.header().msg_type()),
-                (0, MESSAGE_TYPE_COINBASE_OUTPUT_CONSTRAINTS)
+                source.refresh().err().as_deref(),
+                Some(BROKE_PROTOCOL),
+                "case {index}"
             );
-            sender
-                .send(super::super::convert::new_template(5, true, &served).unwrap())
-                .unwrap();
-            sender
-                .send(super::super::convert::set_new_prev_hash(5, &served).unwrap())
-                .unwrap();
-            receiver.receive(Duration::from_secs(5)).unwrap().unwrap();
-            sender
-                .send(super::super::convert::transaction_data(5, &served).unwrap())
-                .unwrap();
-            let _ = receiver.receive(Duration::from_secs(2));
-        });
+            assert!(source.link.is_none());
+            provider.join().unwrap();
+        }
+    }
+
+    // What: CB-01, CB-02 and CB-03 for the sender of 0x08: a winning
+    // coinbase of 65,535 bytes goes whole in SubmitSolution; one of 65,536
+    // bytes, and one of 1,000,000, go as one SubmitSolution.CoinbaseTx
+    // chunk of every byte (named by the template id) and a SubmitSolution
+    // with an empty coinbase field. The provider rebuilds each byte for
+    // byte.
+    // Why: CHIP "Chunking Rules" rules 2 to 4.
+    // Look here if: TdpSource::submit_saved or chunks::split changes.
+    #[test]
+    fn a_winning_coinbase_over_65_535_bytes_goes_in_chunks() {
+        let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        let sizes = [65_535usize, 65_536, 1_000_000];
+        let (rebuilt, inbox) = std::sync::mpsc::channel::<(Vec<usize>, Vec<u8>)>();
+        let frames = announce(&mut Pusher::default(), 5, true, &template, &template, None);
+        let (address, provider) = provider(
+            move |sender, receiver| {
+                grant(sender, receiver);
+                constraints(receiver);
+                for frame in frames {
+                    sender.send(frame).unwrap();
+                }
+                for _ in sizes {
+                    let mut chunks = Vec::new();
+                    let mut coinbase = Vec::new();
+                    loop {
+                        let mut frame = receiver.receive(Duration::from_secs(10)).unwrap().unwrap();
+                        let header = frame.header();
+                        match (header.ext_type(), header.msg_type()) {
+                            (LARGE_TEMPLATES, SUBMIT_SOLUTION_COINBASE_TX) => {
+                                let chunk =
+                                    SubmitSolutionCoinbaseTx::decode(frame.payload()).unwrap();
+                                assert_eq!(chunk.template_id, 5);
+                                chunks.push(chunk.chunk.len());
+                                coinbase.extend(chunk.chunk);
+                            }
+                            (0, MESSAGE_TYPE_SUBMIT_SOLUTION) => {
+                                let solution: SubmitSolution =
+                                    binary_sv2::from_bytes(frame.payload()).unwrap();
+                                assert_eq!(solution.template_id, 5);
+                                chunks.push(solution.coinbase_tx.as_ref().len());
+                                coinbase.extend_from_slice(solution.coinbase_tx.as_ref());
+                                break;
+                            }
+                            other => panic!("unexpected frame {other:#x?}"),
+                        }
+                    }
+                    rebuilt.send((chunks, coinbase)).unwrap();
+                }
+            },
+            Vec::new(),
+        );
         let mut source = TdpSource::new(address, 122, Box::new(|_, _| Ok(None)));
-        let (_, refreshed) = source.refresh().unwrap();
-        assert_eq!(refreshed.transactions(), small.transactions());
-        assert_eq!(source.negotiation, Negotiation::Unasked);
+        source.refresh().unwrap();
+        for (size, expected) in
+            sizes
+                .into_iter()
+                .zip([vec![65_535], vec![65_536, 0], vec![1_000_000, 0]])
+        {
+            let coinbase = padded_coinbase(&[3, 0x15, 0xf9, 0x04], &[size as u8; 8], 1, size);
+            let mut block = template.version.to_le_bytes().to_vec();
+            block.extend(template.previous_hash);
+            block.extend(fold(double_sha256(&coinbase), template.merkle_path()));
+            block.extend(template.current_time.to_le_bytes());
+            block.extend(template.bits.to_le_bytes());
+            block.extend(0u32.to_le_bytes());
+            block.push(1);
+            block.extend(&coinbase);
+            let pending = PendingBlock {
+                hash: String::new(),
+                block: hex::encode(&block),
+                payout: None,
+                miner: None,
+                operator: None,
+            };
+            assert!(matches!(
+                source.submit_saved(&pending),
+                SubmissionOutcome::Pending("submitted-to-template-provider")
+            ));
+            let (chunks, rebuilt) = inbox.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(chunks, expected, "{size}");
+            assert!(rebuilt == coinbase, "{size}");
+        }
         provider.join().unwrap();
     }
 }

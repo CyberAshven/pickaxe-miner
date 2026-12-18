@@ -171,13 +171,19 @@ fn worker_fields_match_knuths_bytes() {
         Tlv::user_identity(&format!("{exact}x")).value,
         exact.as_bytes()
     );
+    // A STR0_255-like name is printable ASCII (sv2-spec PR #252): other
+    // characters are left out before the cut, and 0x20 and 0x7E stay.
     let straddling = format!("{}é", "w".repeat(31));
     assert_eq!(
         Tlv::user_identity(&straddling).value,
         "w".repeat(31).as_bytes()
     );
-    let fits = format!("{}é", "w".repeat(30));
-    assert_eq!(Tlv::user_identity(&fits).value, fits.as_bytes());
+    let accented = format!("{}é", "w".repeat(30));
+    assert_eq!(
+        Tlv::user_identity(&accented).value,
+        "w".repeat(30).as_bytes()
+    );
+    assert_eq!(Tlv::user_identity("a\u{1f}b\u{7f}c d~").value, b"abc d~");
 }
 
 // What: what a share's trailing bytes name: without the grant whole fields
@@ -559,4 +565,60 @@ fn a_kept_bitmap_is_exactly_its_bases_length() {
     // Bit 0 of byte 0 is the base's first transaction; 0x05 keeps 0 and 2.
     let kept: Vec<bool> = (0..8).map(|index| kept_bit(&[0x05], index)).collect();
     assert_eq!(kept, [true, false, true, false, false, false, false, false]);
+}
+
+// What: TemplateLimits bounds at their edges (TD-06): a maximum equal to
+// block_size_limit and min_tx_size equal to either maximum are taken; one
+// more, or any zero limit, is refused; the payload is exactly 36 bytes.
+// Look here if: TemplateLimits changes.
+#[test]
+fn template_limits_hold_their_bounds_at_the_edges() {
+    let good = TemplateLimits {
+        template_id: 9,
+        block_size_limit: 32_000_000,
+        max_tx_size: 1_000_000,
+        max_coinbase_size: 1_000_000,
+        min_tx_size: 65,
+    };
+    let with = |change: &dyn Fn(&mut TemplateLimits)| {
+        let mut limits = good;
+        change(&mut limits);
+        limits.check()
+    };
+    assert!(good.check().is_ok());
+    assert!(with(&|l| l.max_tx_size = l.block_size_limit).is_ok());
+    assert!(with(&|l| l.max_tx_size = l.block_size_limit + 1).is_err());
+    assert!(with(&|l| l.max_coinbase_size = l.block_size_limit).is_ok());
+    assert!(with(&|l| l.max_coinbase_size = l.block_size_limit + 1).is_err());
+    assert!(with(&|l| {
+        l.max_tx_size = 65;
+    })
+    .is_ok());
+    assert!(with(&|l| {
+        l.max_tx_size = 64;
+    })
+    .is_err());
+    assert!(with(&|l| {
+        l.max_coinbase_size = 65;
+    })
+    .is_ok());
+    assert!(with(&|l| {
+        l.max_coinbase_size = 64;
+    })
+    .is_err());
+    for zero in [
+        &(|l: &mut TemplateLimits| l.block_size_limit = 0) as &dyn Fn(&mut TemplateLimits),
+        &|l: &mut TemplateLimits| l.max_tx_size = 0,
+        &|l: &mut TemplateLimits| l.max_coinbase_size = 0,
+        &|l: &mut TemplateLimits| l.min_tx_size = 0,
+    ] {
+        assert!(with(zero).is_err());
+    }
+    let payload = good.encode().unwrap();
+    assert_eq!(payload.len(), 36);
+    assert_eq!(TemplateLimits::decode(&payload), Some(good));
+    assert!(TemplateLimits::decode(&payload[..35]).is_none());
+    let mut long = payload.clone();
+    long.push(0);
+    assert!(TemplateLimits::decode(&long).is_none());
 }
