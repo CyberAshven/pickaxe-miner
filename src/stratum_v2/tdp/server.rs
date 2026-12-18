@@ -370,12 +370,14 @@ impl Active {
         // SetNewPrevHash on the same parent goes out as a new parent does: a
         // future template and a SetNewPrevHash with the new bits, after which
         // the earlier templates are stale (answered for 10 seconds more).
-        // Why: on Chipnet the node switches to the limit's bits 20 minutes
-        // after the parent; SetNewPrevHash is the only Template Distribution
-        // message that carries bits, so a current template alone left
-        // clients mining blocks the node would refuse (bad-diffbits).
+        // Why: on Chipnet the node switches to the limit's bits twice the
+        // block interval after the parent (2 minutes for one-minute
+        // blocks); SetNewPrevHash is the only Template Distribution message
+        // that carries bits, so a current template alone left clients
+        // mining blocks the node would refuse (bad-diffbits).
         // Look here if: a template client keeps normal bits past Chipnet's
-        // 20-minute point, or gets a second SetNewPrevHash on one parent.
+        // minimum-difficulty point, or gets a second SetNewPrevHash on one
+        // parent.
         let tip = (template.previous_hash, template.bits);
         let future = self.parent != Some(tip);
         sender.send(convert::new_template(id, future, template)?)?;
@@ -404,14 +406,16 @@ impl Active {
     }
 
     /// The largest coinbase a solution on `template_id` may carry: its
-    /// template's, or the active one for a template this server no longer
-    /// holds (CHIP "Chunking Rules", 0x08).
+    /// template's, or the active one (the newest template sent) for a
+    /// template this server no longer holds (CHIP "Chunking Rules", 0x08).
+    /// Today's consensus value only before any template was sent.
     fn max_coinbase_size(&self, template_id: u64) -> u64 {
         self.retained
             .iter()
             .find(|old| old.id == template_id)
+            .or_else(|| self.retained.back())
             .map_or(MAX_TX_SIZE, |old| {
-                old.template.limits(template_id).max_coinbase_size
+                old.template.limits(old.id).max_coinbase_size
             })
     }
 

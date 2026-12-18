@@ -19,17 +19,22 @@ use super::{
 use crate::{
     p2pool::jd::Prepared,
     stratum_v2::{
+        chunks::{self, Sequences},
         extensions::{
-            pages, str0_255, DeclareMiningJobTransactions, ExtensionMessage, PayoutOutputsStale,
-            ProvideMissingTransactionsPositions, RequestExtensions, RequestExtensionsError,
-            RequestExtensionsSuccess, RequestPayoutOutputs, RequestPayoutOutputsError,
-            RequestPayoutOutputsSuccess, LARGE_TEMPLATES, NEGOTIATION, PAYOUT_OUTPUTS,
-            PAYOUT_OUTPUTS_STALE, PROVIDE_MISSING_TRANSACTIONS_POSITIONS, REQUEST_EXTENSIONS_ERROR,
-            REQUEST_EXTENSIONS_SUCCESS, REQUEST_PAYOUT_OUTPUTS_ERROR,
-            REQUEST_PAYOUT_OUTPUTS_SUCCESS, STALE_PAYOUT_OUTPUTS,
+            core_str0_255, negotiation_wait, pages, str0_255, ungranted,
+            AllocateMiningJobTokenCoinbaseOutputs, DeclareMiningJobCoinbaseSuffix,
+            DeclareMiningJobTransactions, ExtensionMessage, NewExtendedMiningJobCoinbaseSuffix,
+            PayoutOutputsChunk, PayoutOutputsStale, ProvideMissingTransactionsPositions,
+            RequestExtensions, RequestExtensionsError, RequestExtensionsSuccess,
+            RequestPayoutOutputs, RequestPayoutOutputsError, RequestPayoutOutputsSuccess,
+            SetCustomMiningJobCoinbaseOutputs, ALLOCATE_MINING_JOB_TOKEN_COINBASE_OUTPUTS,
+            LARGE_TEMPLATES, NEGOTIATION, NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX, PAYOUT_OUTPUTS,
+            PAYOUT_OUTPUTS_CHUNK, PAYOUT_OUTPUTS_STALE, PROVIDE_MISSING_TRANSACTIONS_POSITIONS,
+            REQUEST_EXTENSIONS_ERROR, REQUEST_EXTENSIONS_SUCCESS, REQUEST_PAYOUT_OUTPUTS_ERROR,
+            REQUEST_PAYOUT_OUTPUTS_SUCCESS, STALE_PAYOUT_OUTPUTS, UNSUPPORTED_FEATURE_FLAGS,
         },
         sv1::addressed_to,
-        template::{meets_target, BchTemplate, Hash},
+        template::{meets_target, BchTemplate, Bounds, Hash},
         transport::{Limits, Receiver, Sender, Session},
         wire::{encoded, mining},
     },
@@ -73,6 +78,16 @@ const CACHED_SHARES: usize = 256;
 const KEPT_JOBS: usize = 16;
 /// How long the pool has to answer a setup, a channel, a token or a job.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// A Full-Template pool that did not grant 0x4C54.
+const NO_LARGE_TEMPLATES: &str = "the pool did not grant SV2 extension 0x4C54 (large templates), \
+     which Full-Template Job Declaration on Bitcoin Cash needs";
+/// A pool that refused Coinbase-Only (unsupported-feature-flags with
+/// DECLARE_TX_DATA).
+const COINBASE_ONLY_REFUSED: &str =
+    "the pool refused Coinbase-Only Job Declaration (unsupported-feature-flags, DECLARE_TX_DATA)";
+/// Open chunk sequences of one kind a connection holds (CHIP "Chunking
+/// Rules": 0x0A and 0x5052 0x07).
+const OPEN_SEQUENCES: usize = 8;
 /// How long the pool has to answer a declaration: its node check may wait
 /// for a slot and take a while on a large template.
 const DECLARE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -540,37 +555,43 @@ fn uplink(
     serial: u64,
     paused: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let full = target.mode == JdMode::FullTemplate;
     let login = target.login();
-    let limits = if full { Limits::JD } else { Limits::DEVICE };
-    let (mut jd, mut jd_replies) = connect(target, limits)?;
-    setup(
-        target,
-        &mut jd,
-        &mut jd_replies,
-        Protocol::JobDeclarationProtocol,
-        u32::from(full),
-    )?;
+    let limits = |full: bool| if full { Limits::JD } else { Limits::DEVICE };
+    let (mut jd, mut jd_replies, full, setup_rtt) =
+        setup_jd(target, target.mode == JdMode::FullTemplate)?;
     // What: right after the JD setup, the client asks for Requested Payout
-    // Outputs (0x5052) and, in Full-Template, BCH large templates (0x4C54),
-    // as the Knuth node does. No answer within the answer deadline (or a pool
-    // that closes the connection on the request) is not a refusal: that JD
-    // connection is closed and one new connection sets up without asking. A
-    // refusal leaves both off. A P2Pool session, whose coinbase P2Pool
-    // prepares, does not ask.
-    // Why: Knuth's fallbacks (docs/sv2.md, "Job Declaration"); a pool that
-    // does not know the negotiation must still work.
-    // Look here if: a pool's JD connection is opened twice, or a granted
-    // extension goes unused.
+    // Outputs (0x5052) and BCH large templates (0x4C54), in either mode, and
+    // waits clamp(2 * setup_rtt, 250 ms, 10 s) for the answer. In
+    // Full-Template a pool that does not grant 0x4C54 (no answer, an Error,
+    // or a Success without it) ends the session with an error naming
+    // 0x4C54: the client fails over and never declares in a degraded mode.
+    // In Coinbase-Only no answer (or a pool that closes the connection on
+    // the request) is not a refusal: that JD connection is closed and one
+    // new connection sets up without asking, and a refusal leaves both off;
+    // a Coinbase-Only grant of 0x4C54 carries outputs over 65,535 bytes
+    // (0x0A and 0x5052 0x07). Once 0x4C54 is granted the connection takes
+    // frames up to the full U24 payload. A P2Pool session, whose coinbase
+    // P2Pool prepares, does not ask.
+    // Why: CHIP-2026-12, "Handshake Rules" rule 3, "Serving Bitcoin Cash"
+    // rules 3 and 4, "Job Declaration Mode Granting Rules" rules 2 and 5,
+    // "Frame Size and Merkle Path Depth" rule 1.
+    // Look here if: a pool's JD connection is opened twice, a granted
+    // extension goes unused, or a Full-Template pool without 0x4C54 is
+    // mined on.
+    let wait = negotiation_wait(setup_rtt);
     let granted = if target.p2pool_prepare_api.is_some() {
         Granted::default()
     } else {
-        match negotiate(&mut jd, &mut jd_replies, full, ANSWER_TIMEOUT)? {
+        match negotiate(&mut jd, &mut jd_replies, wait)? {
+            Some(granted) if full && !granted.large => {
+                return Err(NO_LARGE_TEMPLATES.into());
+            }
             Some(granted) => granted,
+            None if full => return Err(NO_LARGE_TEMPLATES.into()),
             None => {
                 jd.close();
                 jd_replies.close();
-                (jd, jd_replies) = connect(target, limits)?;
+                (jd, jd_replies) = connect(target, limits(full))?;
                 setup(
                     target,
                     &mut jd,
@@ -582,14 +603,37 @@ fn uplink(
             }
         }
     };
+    if granted.large {
+        jd.set_limits(Limits::JD);
+        jd_replies.set_limits(Limits::JD);
+    }
     let (mut pool, mut replies) = connect(target, Limits::DEVICE)?;
-    setup(
+    let mining_rtt = setup(
         target,
         &mut pool,
         &mut replies,
         Protocol::MiningProtocol,
         0b110,
     )?;
+    // What: the Mining connection asks for 0x4C54 too, before its channel,
+    // and waits clamp(2 * setup_rtt, 250 ms, 10 s): with it, custom job
+    // outputs over 65,535 bytes go as SetCustomMiningJob.CoinbaseOutputs
+    // chunks (0x06), and the pool may send NewExtendedMiningJob suffixes in
+    // chunks (0x07). A pool that refuses or does not answer is mined on
+    // without it while every coinbase fits 65,535 bytes.
+    // Why: CHIP-2026-12, Role Matrix ("Extended-Channel proxy or Job
+    // Declaration Client (Mining side)") and "Job Declaration Mode Granting
+    // Rules" rule 4.
+    // Look here if: a custom job with large outputs is not installed.
+    let mut mining_large = mining_negotiate(&mut pool, &mut replies, negotiation_wait(mining_rtt))?;
+    if mining_large {
+        pool.set_limits(Limits::JD);
+        replies.set_limits(Limits::JD);
+    }
+    // NewExtendedMiningJob.CoinbaseSuffix chunks (0x4C54 0x07) of the pool's
+    // own jobs, keyed by channel and job id: no cap on open sequences, stale
+    // ones are dropped (CHIP "Chunking Rules" rule 9).
+    let mut suffixes = Sequences::<(u32, u32)>::new(None);
     let open = |pool: &mut Sender, request_id: u32, rollable: usize| -> Result<(), String> {
         pool.send(mining(Mining::OpenExtendedMiningChannel(
             OpenExtendedMiningChannel {
@@ -602,7 +646,13 @@ fn uplink(
         ))?)
     };
     open(&mut pool, 1, JD_ROLLABLE)?;
-    let mut frame = answer(&mut replies, stop)?;
+    let mut frame = mining_answer(
+        &mut pool,
+        &mut replies,
+        stop,
+        &mut mining_large,
+        &mut suffixes,
+    )?;
     // The compact layout
     // What: a pool that refuses 16 rollable bytes is asked once more for 8;
     // granted, the plan is compact: a 2-byte job id, the pad, a 2-byte lane
@@ -614,7 +664,13 @@ fn uplink(
     // reconnect when the pool changes.
     if frame.header().msg_type() == MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR {
         open(&mut pool, 2, JD_COMPACT_ROLLABLE)?;
-        frame = answer(&mut replies, stop)?;
+        frame = mining_answer(
+            &mut pool,
+            &mut replies,
+            stop,
+            &mut mining_large,
+            &mut suffixes,
+        )?;
     }
     let login_refused = target.pickaxe_donation.is_some() && refuses_login(&mut frame);
     let (channel, mut group, mut pool_target, prefix, rollable) = match frame.header().msg_type() {
@@ -641,15 +697,21 @@ fn uplink(
         allocate(&login, &mut jd, &mut requests)?;
     }
     let mut tokens: VecDeque<Token> = VecDeque::new();
+    // Token outputs over 65,535 bytes arrive as AllocateMiningJobToken.
+    // CoinbaseOutputs chunks (0x4C54 0x0A) ahead of their Success.
+    let mut allocations = Sequences::<u32>::new(Some(OPEN_SEQUENCES));
     // A notice (0x5052) before the first token names no token yet.
     let mut first = answer(&mut jd_replies, stop)?;
     while first.header().ext_type_without_channel_msg() != 0 {
+        early_extension(&mut first, granted, &mut allocations)?;
         first = answer(&mut jd_replies, stop)?;
     }
     let (first, mut scripts) = token_for(
         &mut first,
         target.p2pool_prepare_api.is_some(),
         granted.payouts,
+        &mut allocations,
+        Bounds::CONSENSUS.max_coinbase_size,
     )?;
     let local_rates = first.local_rates;
     let (payouts, asks) = if granted.payouts {
@@ -739,7 +801,11 @@ fn uplink(
         // The next preparation's request (see `PayoutWork`).
         if let Some(asks) = asks.as_ref() {
             if payout.is_none() {
-                payout = asks.try_recv().ok().map(PayoutWork::new);
+                payout = asks.try_recv().ok().map(|ask| {
+                    let mut work = PayoutWork::new(ask);
+                    work.max_coinbase = max_coinbase(&published);
+                    work
+                });
             }
             if let Some(work) = payout.as_mut() {
                 if work.inflight.is_none() {
@@ -764,18 +830,46 @@ fn uplink(
         }
         while let Some(mut frame) = jd_replies.receive(Duration::from_millis(5))? {
             // What: Knuth's extensions' frames on the JD connection: the
-            // pool's payout answers and notices (0x5052) once granted, and
-            // ProvideMissingTransactions.Positions (0x4C54) in Full-Template
-            // once granted. A granted extension's other messages break the
-            // protocol; any other extension frame is discarded.
+            // pool's payout answers, their PayoutOutputs.Chunk frames (only
+            // where 0x4C54 is granted too) and notices (0x5052) once granted,
+            // AllocateMiningJobToken.CoinbaseOutputs chunks (0x4C54 0x0A) in
+            // either mode and ProvideMissingTransactions.Positions (0x4C54
+            // 0x02) in Full-Template once granted. A granted extension's
+            // other messages, one with the channel bit, and any frame of
+            // 0x4C54, 0x5052 or 0x4D4D not granted break the protocol; any
+            // other extension frame is discarded.
+            // Why: CHIP-2026-12, "Handshake Rules" rule 5, "Job Declaration
+            // Mode Granting Rules" rule 3, "0x07 PayoutOutputs.Chunk" rule 1.
             // Look here if: a payout answer or a Positions request is
             // ignored, or the session ends on one.
             let header = frame.header();
-            if header.ext_type_without_channel_msg() != 0 {
+            let extension = header.ext_type_without_channel_msg();
+            if extension != 0 {
+                if ungranted(extension, |extension| {
+                    (extension == PAYOUT_OUTPUTS && granted.payouts)
+                        || (extension == LARGE_TEMPLATES && granted.large)
+                }) {
+                    return Err("the pool sent a frame of an extension it was not granted".into());
+                }
                 if header.channel_msg() {
+                    if matches!(extension, PAYOUT_OUTPUTS | LARGE_TEMPLATES) {
+                        return Err(
+                            "the pool sent a Job Declaration extension message with the channel bit"
+                                .into(),
+                        );
+                    }
                     continue;
                 }
-                match (header.ext_type_without_channel_msg(), header.msg_type()) {
+                match (extension, header.msg_type()) {
+                    (PAYOUT_OUTPUTS, PAYOUT_OUTPUTS_CHUNK) if granted.large => {
+                        payout
+                            .as_mut()
+                            .ok_or("the pool answered a payout request never sent")?
+                            .chunk(&mut frame)?;
+                    }
+                    (LARGE_TEMPLATES, ALLOCATE_MINING_JOB_TOKEN_COINBASE_OUTPUTS) => {
+                        allocation_chunk(&mut frame, &mut allocations, max_coinbase(&published))?;
+                    }
                     (
                         PAYOUT_OUTPUTS,
                         REQUEST_PAYOUT_OUTPUTS_SUCCESS | REQUEST_PAYOUT_OUTPUTS_ERROR,
@@ -830,8 +924,13 @@ fn uplink(
             }
             match frame.header().msg_type() {
                 MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN_SUCCESS => {
-                    let (mut token, scripts) =
-                        token_for(&mut frame, plan.p2pool.is_some(), granted.payouts)?;
+                    let (mut token, scripts) = token_for(
+                        &mut frame,
+                        plan.p2pool.is_some(),
+                        granted.payouts,
+                        &mut allocations,
+                        max_coinbase(&published),
+                    )?;
                     if let Some(p2pool) = &plan.p2pool {
                         let mut queued = p2pool
                             .tokens
@@ -901,6 +1000,7 @@ fn uplink(
                         request,
                         success.new_mining_job_token.as_ref(),
                         &declaration.template,
+                        mining_large,
                     )?;
                     pending.insert(request, (declaration.serial, Instant::now()));
                 }
@@ -935,10 +1035,40 @@ fn uplink(
         }
         while let Some(mut frame) = replies.receive(Duration::from_millis(5))? {
             let header = frame.header();
+            if header.ext_type_without_channel_msg() != 0 {
+                if mining_extension(
+                    &mut frame,
+                    &mut mining_large,
+                    &mut suffixes,
+                    max_coinbase(&published),
+                )? {
+                    pool.set_limits(Limits::JD);
+                    replies.set_limits(Limits::JD);
+                }
+                continue;
+            }
             let Ok(message) = Mining::try_from((header.msg_type(), frame.payload())) else {
                 continue;
             };
             match message {
+                // The pool's own jobs are not mined here (the channel mines
+                // custom jobs), but a job's 0x07 chunks end with it: the
+                // suffix is rebuilt and held to the coinbase limit, and the
+                // unfinished chunks of the channel's earlier jobs go.
+                Mining::NewExtendedMiningJob(job) => {
+                    let key = (job.channel_id, job.job_id);
+                    suffixes.drop_where(|(channel, id)| *channel == key.0 && *id != key.1);
+                    suffixes
+                        .end(
+                            key,
+                            job.coinbase_tx_suffix.as_ref(),
+                            max_coinbase(&published),
+                        )
+                        .map_err(|error| format!("the pool sent {error}"))?;
+                }
+                Mining::SetNewPrevHash(set) => {
+                    suffixes.drop_where(|(channel, _)| *channel == set.channel_id);
+                }
                 Mining::SetCustomMiningJobSuccess(success) => {
                     let Some((serial, _)) = pending.remove(&success.request_id) else {
                         continue;
@@ -1093,7 +1223,7 @@ fn uplink(
                 } else {
                     let request = next_request;
                     next_request = next_request.wrapping_add(1);
-                    declare(&mut pool, channel, request, &token, &template)?;
+                    declare(&mut pool, channel, request, &token, &template, mining_large)?;
                     pending.insert(request, (serial, Instant::now()));
                 }
                 // Shares of jobs this one replaces on another parent stay
@@ -1181,23 +1311,20 @@ fn declarable(template: &BchTemplate, large: bool) -> bool {
 struct Granted {
     /// Requested Payout Outputs (0x5052).
     payouts: bool,
-    /// BCH large templates (0x4C54), asked for in Full-Template only.
+    /// BCH large templates (0x4C54), asked for in either mode.
     large: bool,
 }
 
-/// Asks for Knuth's extensions right after the JD setup: what the pool
-/// granted, or `None` when it did not answer in time or closed the
-/// connection (a pool that does not know the negotiation).
+/// Asks for Knuth's extensions (0x5052 and 0x4C54) right after the JD
+/// setup: what the pool granted, or `None` when it did not answer within
+/// `wait` or closed the connection (a pool that does not know the
+/// negotiation).
 fn negotiate(
     jd: &mut Sender,
     replies: &mut Receiver,
-    full: bool,
     wait: Duration,
 ) -> Result<Option<Granted>, String> {
-    let mut requested = vec![PAYOUT_OUTPUTS];
-    if full {
-        requested.push(LARGE_TEMPLATES);
-    }
+    let requested = vec![PAYOUT_OUTPUTS, LARGE_TEMPLATES];
     jd.send(
         RequestExtensions {
             request_id: 1,
@@ -1210,13 +1337,141 @@ fn negotiate(
         if Instant::now() >= deadline {
             return Ok(None);
         }
-        match replies.receive(Duration::from_millis(100)) {
+        match replies.receive(Duration::from_millis(10)) {
             Ok(Some(frame)) => break frame,
             Ok(None) => (),
             Err(_) => return Ok(None),
         }
     };
     granted_by(&mut reply, &requested).map(Some)
+}
+
+/// Asks the pool's Mining connection for 0x4C54 before its channel opens:
+/// whether it was granted within `wait`. A refusal, no answer or any other
+/// first frame leaves it off; a late answer is discarded with other
+/// extension frames.
+fn mining_negotiate(
+    pool: &mut Sender,
+    replies: &mut Receiver,
+    wait: Duration,
+) -> Result<bool, String> {
+    pool.send(
+        RequestExtensions {
+            request_id: 1,
+            requested: vec![LARGE_TEMPLATES],
+        }
+        .frame()?,
+    )?;
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
+        let Some(mut frame) = replies.receive(Duration::from_millis(10))? else {
+            continue;
+        };
+        let header = frame.header();
+        if header.ext_type_without_channel_msg() != NEGOTIATION {
+            return Err("the pool sent a frame before answering RequestExtensions".into());
+        }
+        let granted = match header.msg_type() {
+            REQUEST_EXTENSIONS_SUCCESS => RequestExtensionsSuccess::decode(frame.payload())
+                .filter(|success| success.request_id == 1)
+                .ok_or("malformed RequestExtensions.Success")?
+                .supported
+                .contains(&LARGE_TEMPLATES),
+            REQUEST_EXTENSIONS_ERROR => {
+                RequestExtensionsError::decode(frame.payload())
+                    .filter(|error| error.request_id == 1)
+                    .ok_or("malformed RequestExtensions.Error")?;
+                false
+            }
+            _ => return Err("the pool answered RequestExtensions with another message".into()),
+        };
+        return Ok(granted);
+    }
+    Ok(false)
+}
+
+/// The next core frame on the pool's Mining connection, extension frames
+/// before it handled as `mining_extension` does.
+fn mining_answer(
+    pool: &mut Sender,
+    replies: &mut Receiver,
+    stop: &AtomicBool,
+    large: &mut bool,
+    suffixes: &mut Sequences<(u32, u32)>,
+) -> Result<SerializedFrame, String> {
+    loop {
+        let mut frame = answer(replies, stop)?;
+        if frame.header().ext_type_without_channel_msg() == 0 {
+            return Ok(frame);
+        }
+        if mining_extension(
+            &mut frame,
+            large,
+            suffixes,
+            Bounds::CONSENSUS.max_coinbase_size,
+        )? {
+            pool.set_limits(Limits::JD);
+            replies.set_limits(Limits::JD);
+        }
+    }
+}
+
+// What: an extension frame on the pool's Mining connection. A late answer
+// to the client's RequestExtensions counts as the pool gave it: a grant of
+// 0x4C54 turns it on, and frames up to the full U24 payload are taken from
+// then on. A NewExtendedMiningJob.CoinbaseSuffix chunk (0x4C54 0x07, wire
+// 0xCC54) is kept until its job ends the sequence; one for another job of
+// the channel drops that job's unfinished chunks. Any other 0x4C54 message,
+// one without the channel bit, and a frame of 0x4C54, 0x5052 or 0x4D4D not
+// granted break the protocol; any other extension frame is discarded.
+// Why: CHIP-2026-12, "Handshake Rules" rule 5, "0x07 NewExtendedMining
+// Job.CoinbaseSuffix" and "Chunking Rules" rules 1, 5, 6 and 9.
+// Look here if: a pool's large suffix chunks close the session, or a late
+// grant is ignored.
+/// Handles one extension `frame` from the pool's Mining connection: whether
+/// it turned 0x4C54 on (the connection then takes full U24 frames).
+fn mining_extension(
+    frame: &mut SerializedFrame,
+    large: &mut bool,
+    suffixes: &mut Sequences<(u32, u32)>,
+    max_coinbase: u64,
+) -> Result<bool, String> {
+    let header = frame.header();
+    let extension = header.ext_type_without_channel_msg();
+    if extension == NEGOTIATION {
+        if header.msg_type() == REQUEST_EXTENSIONS_SUCCESS {
+            let success = RequestExtensionsSuccess::decode(frame.payload())
+                .ok_or("malformed RequestExtensions.Success")?;
+            if success.request_id == 1 && success.supported.contains(&LARGE_TEMPLATES) && !*large {
+                *large = true;
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if ungranted(extension, |extension| {
+        extension == LARGE_TEMPLATES && *large
+    }) {
+        return Err("the pool sent a frame of an extension it was not granted".into());
+    }
+    if extension != LARGE_TEMPLATES {
+        return Ok(false);
+    }
+    if header.msg_type() != NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX || !header.channel_msg() {
+        return Err("the pool sent an unexpected large template message".into());
+    }
+    let chunk = NewExtendedMiningJobCoinbaseSuffix::decode(frame.payload())
+        .ok_or("malformed NewExtendedMiningJob.CoinbaseSuffix")?;
+    suffixes.drop_where(|(channel, job)| *channel == chunk.channel_id && *job != chunk.job_id);
+    suffixes
+        .chunk(
+            (chunk.channel_id, chunk.job_id),
+            &chunk.chunk,
+            max_coinbase,
+            0,
+        )
+        .map_err(|error| format!("the pool sent {error}"))?;
+    Ok(false)
 }
 
 // What: the answer to RequestExtensions: Success grants the requested
@@ -1303,6 +1558,10 @@ struct PayoutWork {
     received: Instant,
     restarts: u8,
     inflight: Option<Inflight>,
+    /// The PayoutOutputs.Chunk frames (0x5052 0x07) of the request in
+    /// flight, and the coinbase size limit their outputs are held to.
+    chunks: Sequences<u32>,
+    max_coinbase: u64,
 }
 
 impl PayoutWork {
@@ -1312,7 +1571,33 @@ impl PayoutWork {
             received: Instant::now(),
             restarts: 0,
             inflight: None,
+            chunks: Sequences::new(Some(OPEN_SEQUENCES)),
+            max_coinbase: Bounds::CONSENSUS.max_coinbase_size,
         }
+    }
+
+    // What: a PayoutOutputs.Chunk (0x5052 0x07) of the request in flight,
+    // kept for its Success (RequestPayoutOutputs.Success), which ends the
+    // sequence and carries the rest of the outputs. A chunk for any other
+    // request id, an empty one, one past the chunk-count cap or past
+    // max_coinbase_size breaks the protocol.
+    // Why: CHIP-2026-12, "0x07 PayoutOutputs.Chunk" rules 2 and 3 and
+    // "Chunking Rules".
+    // Look here if: a pool's large payout outputs are refused.
+    /// Takes the pool's PayoutOutputs.Chunk `frame`.
+    fn chunk(&mut self, frame: &mut SerializedFrame) -> Result<(), String> {
+        let chunk =
+            PayoutOutputsChunk::decode(frame.payload()).ok_or("malformed PayoutOutputs.Chunk")?;
+        if self
+            .inflight
+            .as_ref()
+            .is_none_or(|inflight| inflight.id != chunk.request_id)
+        {
+            return Err("the pool sent payout output chunks for a request never sent".into());
+        }
+        self.chunks
+            .chunk(chunk.request_id, &chunk.chunk, self.max_coinbase, 0)
+            .map_err(|error| format!("the pool sent {error}"))
     }
 
     /// The request for `token`, now in flight as request `id`.
@@ -1364,9 +1649,14 @@ impl PayoutWork {
             .ok_or("the pool answered a payout request never sent")?;
         let stale = inflight.epoch < epoch;
         if frame.header().msg_type() == REQUEST_PAYOUT_OUTPUTS_SUCCESS {
-            let success = RequestPayoutOutputsSuccess::decode(frame.payload())
+            let mut success = RequestPayoutOutputsSuccess::decode(frame.payload())
                 .filter(|success| success.request_id == inflight.id)
                 .ok_or("malformed RequestPayoutOutputs.Success")?;
+            // The outputs: any chunks, then the Success's own bytes.
+            success.outputs = self
+                .chunks
+                .end(inflight.id, &success.outputs, self.max_coinbase)
+                .map_err(|error| format!("the pool sent {error}"))?;
             if stale {
                 return self.restart();
             }
@@ -1387,6 +1677,8 @@ impl PayoutWork {
         let error = RequestPayoutOutputsError::decode(frame.payload())
             .filter(|error| error.request_id == inflight.id)
             .ok_or("malformed RequestPayoutOutputs.Error")?;
+        // An Error ends the request: chunks sent ahead of it go.
+        self.chunks.drop_where(|key| *key == inflight.id);
         if error.code == STALE_PAYOUT_OUTPUTS {
             if stale {
                 return self.restart();
@@ -1455,13 +1747,55 @@ fn connect(target: &JdTarget, limits: Limits) -> Result<(Sender, Receiver), Stri
     Ok(Session::initiate_with(stream, target.authority, limits)?.split())
 }
 
+// What: a pool that refuses Coinbase-Only (SetupConnection.Error with
+// unsupported-feature-flags naming DECLARE_TX_DATA) is set up again in
+// Full-Template on a new connection; no second SetupConnection goes on the
+// refused one, which the pool closes. Any other refusal ends the session.
+// Why: CHIP-2026-12, "Coinbase-Only Job Declaration", "Refusal and
+// Fallback" rule 2 (conformance CO-01).
+// Look here if: a PPS pool that refuses Coinbase-Only is never mined, or a
+// client sends two setups on one connection.
+/// The pool's Job Declaration connection set up in Full-Template (`full`)
+/// or Coinbase-Only: its two halves, the mode it runs in and how long the
+/// setup took.
+fn setup_jd(target: &JdTarget, full: bool) -> Result<(Sender, Receiver, bool, Duration), String> {
+    let limits = |full: bool| if full { Limits::JD } else { Limits::DEVICE };
+    let (mut jd, mut replies) = connect(target, limits(full))?;
+    match setup(
+        target,
+        &mut jd,
+        &mut replies,
+        Protocol::JobDeclarationProtocol,
+        u32::from(full),
+    ) {
+        Ok(rtt) => Ok((jd, replies, full, rtt)),
+        Err(error) if !full && error == COINBASE_ONLY_REFUSED => {
+            jd.close();
+            replies.close();
+            let (mut jd, mut replies) = connect(target, limits(true))?;
+            let rtt = setup(
+                target,
+                &mut jd,
+                &mut replies,
+                Protocol::JobDeclarationProtocol,
+                1,
+            )?;
+            Ok((jd, replies, true, rtt))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Sets up a connection: how long the pool took to answer, or why it
+/// refused (`COINBASE_ONLY_REFUSED` for a Job Declaration pool that refuses
+/// Coinbase-Only).
 fn setup(
     target: &JdTarget,
     sender: &mut Sender,
     receiver: &mut Receiver,
     protocol: Protocol,
     flags: u32,
-) -> Result<(), String> {
+) -> Result<Duration, String> {
     let (host, port) = target
         .address
         .rsplit_once(':')
@@ -1487,17 +1821,23 @@ fn setup(
         common::MESSAGE_TYPE_SETUP_CONNECTION,
         false,
     )?)?;
+    let asked = Instant::now();
     let stop = AtomicBool::new(false);
     let mut reply = answer(receiver, &stop)?;
     match reply.header().msg_type() {
-        common::MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS => Ok(()),
+        common::MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS => Ok(asked.elapsed()),
         common::MESSAGE_TYPE_SETUP_CONNECTION_ERROR => {
             let error: SetupConnectionError =
                 binary_sv2::from_bytes(reply.payload()).map_err(|_| "malformed setup error")?;
-            Err(format!(
-                "the pool refused the setup: {}",
-                String::from_utf8_lossy(error.error_code.as_ref())
-            ))
+            let code = core_str0_255(error.error_code.as_ref())?;
+            if protocol == Protocol::JobDeclarationProtocol
+                && flags & 1 == 0
+                && code == UNSUPPORTED_FEATURE_FLAGS
+                && error.flags & 1 != 0
+            {
+                return Err(COINBASE_ONLY_REFUSED.into());
+            }
+            Err(format!("the pool refused the setup: {code}"))
         }
         _ => Err("the pool answered the setup with something else".into()),
     }
@@ -1526,6 +1866,64 @@ fn allocate(login: &str, jd: &mut Sender, requests: &mut u32) -> Result<(), Stri
     )?)
 }
 
+/// The coinbase size limit of the newest template published (today's
+/// consensus value before any).
+fn max_coinbase(published: &VecDeque<(u64, Arc<BchTemplate>)>) -> u64 {
+    published
+        .back()
+        .map_or(Bounds::CONSENSUS.max_coinbase_size, |(_, template)| {
+            template.bounds.max_coinbase_size
+        })
+}
+
+// What: an AllocateMiningJobToken.CoinbaseOutputs chunk (0x4C54 0x0A), kept
+// for the Success with its request id. An empty chunk, one after its
+// Success, a ninth open request id, one past the chunk-count cap or past
+// max_coinbase_size breaks the protocol.
+// Why: CHIP-2026-12, "0x0A AllocateMiningJobToken.CoinbaseOutputs" and
+// "Chunking Rules" (CB-09, CB-10).
+// Look here if: a pool's large token outputs are refused.
+/// Takes the pool's 0x0A chunk `frame`.
+fn allocation_chunk(
+    frame: &mut SerializedFrame,
+    allocations: &mut Sequences<u32>,
+    max_coinbase: u64,
+) -> Result<(), String> {
+    let chunk = AllocateMiningJobTokenCoinbaseOutputs::decode(frame.payload())
+        .ok_or("malformed AllocateMiningJobToken.CoinbaseOutputs")?;
+    allocations
+        .chunk(chunk.request_id, &chunk.chunk, max_coinbase, 0)
+        .map_err(|error| format!("the pool sent {error}"))
+}
+
+/// An extension frame before the first token: a 0x0A chunk is kept, a
+/// notice (0x5052) names no token yet and is discarded, and a frame of an
+/// extension not granted breaks the protocol.
+fn early_extension(
+    frame: &mut SerializedFrame,
+    granted: Granted,
+    allocations: &mut Sequences<u32>,
+) -> Result<(), String> {
+    let header = frame.header();
+    let extension = header.ext_type_without_channel_msg();
+    if ungranted(extension, |extension| {
+        (extension == PAYOUT_OUTPUTS && granted.payouts)
+            || (extension == LARGE_TEMPLATES && granted.large)
+    }) {
+        return Err("the pool sent a frame of an extension it was not granted".into());
+    }
+    match (extension, header.msg_type(), header.channel_msg()) {
+        (LARGE_TEMPLATES, ALLOCATE_MINING_JOB_TOKEN_COINBASE_OUTPUTS, false) => {
+            allocation_chunk(frame, allocations, Bounds::CONSENSUS.max_coinbase_size)
+        }
+        (PAYOUT_OUTPUTS, PAYOUT_OUTPUTS_STALE, false) => Ok(()),
+        (PAYOUT_OUTPUTS | LARGE_TEMPLATES, _, _) => {
+            Err("the pool sent an unexpected extension message before its first token".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A token, and the pool's output scripts in its order. #### 0x5052: with
 /// the pool's own outputs (`payouts`) another pool's opaque token serves
 /// too.
@@ -1533,12 +1931,23 @@ fn token_for(
     frame: &mut SerializedFrame,
     p2pool: bool,
     payouts: bool,
+    allocations: &mut Sequences<u32>,
+    max_coinbase: u64,
 ) -> Result<(Token, Vec<Vec<u8>>), String> {
     if frame.header().msg_type() != MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN_SUCCESS {
         return Err("the pool did not allocate a token".into());
     }
     let success: AllocateMiningJobTokenSuccess =
         binary_sv2::from_bytes(frame.payload()).map_err(|_| "malformed token")?;
+    // The outputs: any AllocateMiningJobToken.CoinbaseOutputs chunks
+    // (0x4C54 0x0A), then the Success's own bytes.
+    let outputs = allocations
+        .end(
+            success.request_id,
+            success.coinbase_outputs.as_ref(),
+            max_coinbase,
+        )
+        .map_err(|error| format!("the pool sent {error}"))?;
     let bytes = success.mining_job_token.as_ref().to_vec();
     let none = super::token::PoolRates {
         donation_bps: 0,
@@ -1565,14 +1974,14 @@ fn token_for(
             }
         }
     };
-    let scripts = parse_outputs(success.coinbase_outputs.as_ref())?
+    let scripts = parse_outputs(&outputs)?
         .into_iter()
         .map(|(_, script)| script)
         .collect();
     Ok((
         Token {
             bytes,
-            reservation: success.coinbase_outputs.as_ref().len(),
+            reservation: outputs.len(),
             rates,
             local_rates,
             epoch: 0,
@@ -1586,7 +1995,8 @@ fn token_for(
 /// the transaction ids in block order. #### 0x4C54: with BCH large
 /// templates (`large`), the ids past one SEQ0_64K list go first as
 /// DeclareMiningJob.Transactions pages (`extensions::pages`), each in its
-/// own frame before the DeclareMiningJob.
+/// own frame before the DeclareMiningJob, then a suffix past 65,535 bytes
+/// as DeclareMiningJob.CoinbaseSuffix chunks.
 fn declaration(
     request: u32,
     token: &[u8],
@@ -1609,6 +2019,28 @@ fn declaration(
             .frame()
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // What: a suffix over 65,535 bytes goes as DeclareMiningJob.
+    // CoinbaseSuffix chunks (0x4C54 0x05) after the pages, every chunk but
+    // the last a whole frame, and DeclareMiningJob carries the tail; one
+    // that fits goes whole, so the exchange is core Stratum V2. Without
+    // 0x4C54 a larger suffix is not declared.
+    // Why: CHIP-2026-12, "0x05 DeclareMiningJob.CoinbaseSuffix" and
+    // "Chunking Rules" rules 2 to 4 (conformance CB-01, CB-02).
+    // Look here if: a pool refuses a declaration with large payout outputs.
+    let (suffix_chunks, suffix) = if large {
+        chunks::split(&parts.suffix, DeclareMiningJobCoinbaseSuffix::HEAD)
+    } else {
+        (Vec::new(), parts.suffix.as_slice())
+    };
+    for chunk in suffix_chunks {
+        frames.push(
+            DeclareMiningJobCoinbaseSuffix {
+                request_id: request,
+                chunk: chunk.to_vec(),
+            }
+            .frame()?,
+        );
+    }
     let txids: Vec<binary_sv2::U256> = own.iter().map(Into::into).collect();
     let excess = template
         .declared_aux()?
@@ -1624,11 +2056,9 @@ fn declaration(
                 .as_slice()
                 .try_into()
                 .map_err(|_| "coinbase prefix too long")?,
-            coinbase_tx_suffix: parts
-                .suffix
-                .as_slice()
+            coinbase_tx_suffix: suffix
                 .try_into()
-                .map_err(|_| "coinbase suffix too long")?,
+                .map_err(|_| "coinbase suffix over 65,535 bytes without 0x4C54")?,
             wtxid_list: txids.try_into().map_err(|_| "too many transactions")?,
             // The token leaves behind output 0, for
             // the pool to check (`merge::disclosure`); none without tokens.
@@ -1718,14 +2148,32 @@ fn push_solution(
 
 /// SetCustomMiningJob for `template`: the local jobs' coinbase around the
 /// pool channel's prefix and the 16 rolled bytes, with the merge-mining
-/// outputs when tokens are merge-mined.
+/// outputs when tokens are merge-mined. #### 0x4C54: where the Mining
+/// connection granted it (`large`), outputs over 65,535 bytes go first as
+/// SetCustomMiningJob.CoinbaseOutputs chunks.
 fn declare(
     pool: &mut Sender,
     channel: u32,
     request: u32,
     token: &[u8],
     template: &BchTemplate,
+    large: bool,
 ) -> Result<(), String> {
+    for frame in custom_job(channel, request, token, template, large)? {
+        pool.send(frame)?;
+    }
+    Ok(())
+}
+
+/// The frames of `declare`: any SetCustomMiningJob.CoinbaseOutputs chunks,
+/// then the SetCustomMiningJob.
+fn custom_job(
+    channel: u32,
+    request: u32,
+    token: &[u8],
+    template: &BchTemplate,
+    large: bool,
+) -> Result<Vec<SerializedFrame>, String> {
     // The script a prepared coinbase carries, the coinbase tag the pool
     // wrote included (`BchTemplate::coinbase_script_prefix`).
     let head = template.coinbase_script_prefix();
@@ -1742,7 +2190,31 @@ fn declare(
         .map_or((2, u32::MAX, 0), |shape| {
             (shape.tx_version, shape.sequence, shape.locktime)
         });
-    pool.send(mining(Mining::SetCustomMiningJob(SetCustomMiningJob {
+    // What: outputs over 65,535 bytes go as SetCustomMiningJob.
+    // CoinbaseOutputs chunks (0x4C54 0x06, wire 0xCC54) keyed by the channel
+    // and request id, every chunk but the last a whole frame; the
+    // SetCustomMiningJob carries the tail. Outputs that fit go whole. Without
+    // 0x4C54 on the Mining connection, larger outputs end the session.
+    // Why: CHIP-2026-12, "0x06 SetCustomMiningJob.CoinbaseOutputs",
+    // "Chunking Rules" rules 2 to 4, and "0x07 PayoutOutputs.Chunk" rule 5.
+    // Look here if: a custom job with a large payout set is refused.
+    let (chunks, tail) = if large {
+        chunks::split(&outputs, SetCustomMiningJobCoinbaseOutputs::HEAD)
+    } else {
+        (Vec::new(), outputs.as_slice())
+    };
+    let mut frames = chunks
+        .into_iter()
+        .map(|chunk| {
+            SetCustomMiningJobCoinbaseOutputs {
+                channel_id: channel,
+                request_id: request,
+                chunk: chunk.to_vec(),
+            }
+            .frame()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    frames.push(mining(Mining::SetCustomMiningJob(SetCustomMiningJob {
         channel_id: channel,
         request_id: request,
         token: token.try_into().map_err(|_| "token too long")?,
@@ -1753,13 +2225,14 @@ fn declare(
         coinbase_tx_version: version,
         coinbase_prefix: head.as_slice().try_into().map_err(|_| "prefix too long")?,
         coinbase_tx_input_n_sequence: sequence,
-        coinbase_tx_outputs: outputs
-            .as_slice()
-            .try_into()
-            .map_err(|_| "outputs too long")?,
+        coinbase_tx_outputs: tail.try_into().map_err(|_| {
+            "coinbase outputs over 65,535 bytes, and the pool's Mining connection did not \
+             grant 0x4C54"
+        })?,
         coinbase_tx_locktime: locktime,
         merkle_path: path.try_into().map_err(|_| "merkle path too long")?,
-    }))?)
+    }))?);
+    Ok(frames)
 }
 
 // Only the pool's shares go to the pool
@@ -1816,6 +2289,7 @@ fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stratum_v2::extensions::CORE_FIELD_MAX;
 
     // The miner's donation at a Pickaxe pool
     #[test]
@@ -2374,6 +2848,342 @@ mod tests {
         assert_eq!(declaration(8, &[1; 26], &fits, true).unwrap().len(), 1);
     }
 
+    /// A template declared on a plan whose pool outputs are `scripts`.
+    fn declared_with(scripts: Vec<Vec<u8>>) -> BchTemplate {
+        let mut declared = template();
+        declared.declare(Arc::new(JdPlan {
+            serial: 1,
+            upstream_prefix: vec![9; 4],
+            pad: Vec::new(),
+            compact: false,
+            scripts,
+            rates: super::super::token::PoolRates {
+                donation_bps: 0,
+                fee_bps: 0,
+                donation_output: None,
+                fee_output: None,
+            },
+            pool_target: [0xff; 32],
+            p2pool: None,
+            payouts: None,
+            full_template: true,
+        }));
+        declared
+    }
+
+    /// A declared template whose `measure` (its suffix or its outputs) is
+    /// exactly `size` bytes: 25-byte scripts (34-byte outputs) and one short
+    /// script that takes up the rest.
+    fn sized(size: usize, measure: impl Fn(&BchTemplate) -> usize) -> BchTemplate {
+        let count = 1_000;
+        let mut scripts = vec![vec![0x51; 25]; count];
+        scripts.push(Vec::new());
+        let need = size - measure(&declared_with(scripts));
+        let mut scripts = vec![vec![0x51; 25]; count + need / 34];
+        scripts.push(vec![0x52; need % 34]);
+        let declared = declared_with(scripts);
+        assert_eq!(measure(&declared), size);
+        declared
+    }
+
+    // What: a declared suffix of 65,535 bytes goes whole in DeclareMiningJob;
+    // one of 65,536 goes as one DeclareMiningJob.CoinbaseSuffix chunk (0x4C54
+    // 0x05, channel bit clear) with the request id, and DeclareMiningJob's
+    // suffix holds the rest, so the chunks then the core field rebuild it.
+    // Without 0x4C54 the larger suffix is not declared.
+    // Look here if: `declaration` or `chunks::split` changes (CB-01, CB-02).
+    #[test]
+    fn a_large_suffix_is_declared_in_chunks_before_its_declaration() {
+        use crate::stratum_v2::extensions::DECLARE_MINING_JOB_COINBASE_SUFFIX;
+        let suffix = |declared: &BchTemplate| declared.declared_parts().unwrap().suffix.len();
+        let fits = sized(CORE_FIELD_MAX, suffix);
+        let mut frames = declaration(3, &[1; 26], &fits, true).unwrap();
+        assert_eq!(frames.len(), 1);
+        let declared: DeclareMiningJob = binary_sv2::from_bytes(frames[0].payload()).unwrap();
+        assert_eq!(
+            declared.coinbase_tx_suffix.as_ref(),
+            fits.declared_parts().unwrap().suffix
+        );
+        assert_eq!(declaration(3, &[1; 26], &fits, false).unwrap().len(), 1);
+        let over = sized(CORE_FIELD_MAX + 1, suffix);
+        let mut frames = declaration(4, &[1; 26], &over, true).unwrap();
+        assert_eq!(frames.len(), 2);
+        let header = frames[0].header();
+        assert_eq!(
+            (header.ext_type(), header.msg_type()),
+            (LARGE_TEMPLATES, DECLARE_MINING_JOB_COINBASE_SUFFIX)
+        );
+        let chunk = DeclareMiningJobCoinbaseSuffix::decode(frames[0].payload()).unwrap();
+        assert_eq!(chunk.request_id, 4);
+        assert!(chunk.chunk.len() >= CORE_FIELD_MAX);
+        let declared: DeclareMiningJob = binary_sv2::from_bytes(frames[1].payload()).unwrap();
+        assert_eq!(declared.request_id, 4);
+        let mut rebuilt = chunk.chunk.clone();
+        rebuilt.extend_from_slice(declared.coinbase_tx_suffix.as_ref());
+        assert_eq!(rebuilt, over.declared_parts().unwrap().suffix);
+        assert!(declaration(4, &[1; 26], &over, false)
+            .unwrap_err()
+            .contains("0x4C54"));
+    }
+
+    // What: custom job outputs of 65,535 bytes go whole in
+    // SetCustomMiningJob; 65,536 bytes go as one SetCustomMiningJob.
+    // CoinbaseOutputs chunk (0x4C54 0x06, wire 0xCC54) with the channel and
+    // request id, the SetCustomMiningJob carrying the rest. Without 0x4C54
+    // on the Mining connection the larger outputs end the session.
+    // Look here if: `custom_job` changes (CB-03).
+    #[test]
+    fn large_custom_job_outputs_go_in_chunks_before_the_job() {
+        use crate::stratum_v2::extensions::SET_CUSTOM_MINING_JOB_COINBASE_OUTPUTS;
+        let outputs =
+            |declared: &BchTemplate| serialize_outputs(&declared.declared_outputs().unwrap()).len();
+        let fits = sized(CORE_FIELD_MAX, outputs);
+        assert_eq!(custom_job(5, 9, &[1; 26], &fits, true).unwrap().len(), 1);
+        assert_eq!(custom_job(5, 9, &[1; 26], &fits, false).unwrap().len(), 1);
+        let over = sized(CORE_FIELD_MAX + 1, outputs);
+        let mut frames = custom_job(5, 9, &[1; 26], &over, true).unwrap();
+        assert_eq!(frames.len(), 2);
+        let header = frames[0].header();
+        assert!(header.channel_msg());
+        assert_eq!(
+            (header.ext_type_without_channel_msg(), header.msg_type()),
+            (LARGE_TEMPLATES, SET_CUSTOM_MINING_JOB_COINBASE_OUTPUTS)
+        );
+        assert_eq!(header.ext_type(), 0xCC54);
+        let chunk = SetCustomMiningJobCoinbaseOutputs::decode(frames[0].payload()).unwrap();
+        assert_eq!((chunk.channel_id, chunk.request_id), (5, 9));
+        let job: SetCustomMiningJob = binary_sv2::from_bytes(frames[1].payload()).unwrap();
+        let mut rebuilt = chunk.chunk.clone();
+        rebuilt.extend_from_slice(job.coinbase_tx_outputs.as_ref());
+        assert_eq!(
+            rebuilt,
+            serialize_outputs(&over.declared_outputs().unwrap())
+        );
+        assert!(custom_job(5, 9, &[1; 26], &over, false)
+            .unwrap_err()
+            .contains("0x4C54"));
+    }
+
+    // What: the extension frames of the pool's Mining connection: 0x4C54
+    // frames before a grant close the session; a late RequestExtensions.
+    // Success for request 1 that grants 0x4C54 turns it on once; then 0x07
+    // chunks (wire 0xCC54) are kept by channel and job id, another job's
+    // chunk drops the earlier job's, and an empty chunk, one past the
+    // coinbase limit, one without the channel bit and the client's own 0x06
+    // close; 0x5052 and 0x4D4D were never asked for and close; an unknown
+    // extension is discarded.
+    // Look here if: `mining_extension` changes (NEG-05, CB-07, CB-08).
+    #[test]
+    fn the_mining_connection_takes_granted_suffix_chunks_only() {
+        use crate::stratum_v2::{
+            extensions::{MERGE_DISCLOSURE, SET_CUSTOM_MINING_JOB_COINBASE_OUTPUTS},
+            wire::extension_frame,
+        };
+        let limit = 1_000_000;
+        let mut large = false;
+        let mut suffixes = Sequences::<(u32, u32)>::new(None);
+        let chunk = |job: u32, bytes: Vec<u8>| {
+            NewExtendedMiningJobCoinbaseSuffix {
+                channel_id: 1,
+                job_id: job,
+                chunk: bytes,
+            }
+            .frame()
+            .unwrap()
+        };
+        assert!(
+            mining_extension(&mut chunk(1, vec![1]), &mut large, &mut suffixes, limit).is_err()
+        );
+        let success = |request_id: u16| {
+            RequestExtensionsSuccess {
+                request_id,
+                supported: vec![LARGE_TEMPLATES],
+            }
+            .frame()
+            .unwrap()
+        };
+        assert_eq!(
+            mining_extension(&mut success(2), &mut large, &mut suffixes, limit),
+            Ok(false)
+        );
+        assert!(!large);
+        assert_eq!(
+            mining_extension(&mut success(1), &mut large, &mut suffixes, limit),
+            Ok(true)
+        );
+        assert!(large);
+        assert_eq!(
+            mining_extension(&mut success(1), &mut large, &mut suffixes, limit),
+            Ok(false)
+        );
+        assert_eq!(
+            mining_extension(
+                &mut chunk(1, vec![1; 70_000]),
+                &mut large,
+                &mut suffixes,
+                limit
+            ),
+            Ok(false)
+        );
+        assert!(suffixes.is_open((1, 1)));
+        assert_eq!(
+            mining_extension(&mut chunk(2, vec![1]), &mut large, &mut suffixes, limit),
+            Ok(false)
+        );
+        assert!(!suffixes.is_open((1, 1)) && suffixes.is_open((1, 2)));
+        assert!(mining_extension(
+            &mut chunk(3, vec![1; limit as usize + 1]),
+            &mut large,
+            &mut suffixes,
+            limit
+        )
+        .is_err());
+        assert_eq!(
+            mining_extension(
+                &mut chunk(4, vec![1; limit as usize]),
+                &mut large,
+                &mut suffixes,
+                limit
+            ),
+            Ok(false)
+        );
+        let empty = |channel: bool| {
+            let mut payload = 1u32.to_le_bytes().to_vec();
+            payload.extend_from_slice(&5u32.to_le_bytes());
+            payload.extend_from_slice(&[0, 0, 0]);
+            extension_frame(
+                LARGE_TEMPLATES,
+                NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX,
+                channel,
+                &payload,
+            )
+            .unwrap()
+        };
+        assert!(mining_extension(&mut empty(true), &mut large, &mut suffixes, limit).is_err());
+        let mut no_channel_bit = extension_frame(
+            LARGE_TEMPLATES,
+            NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX,
+            false,
+            chunk(6, vec![1]).payload(),
+        )
+        .unwrap();
+        assert!(mining_extension(&mut no_channel_bit, &mut large, &mut suffixes, limit).is_err());
+        let mut own = SetCustomMiningJobCoinbaseOutputs {
+            channel_id: 1,
+            request_id: 1,
+            chunk: vec![1],
+        }
+        .frame()
+        .unwrap();
+        assert_eq!(
+            own.header().msg_type(),
+            SET_CUSTOM_MINING_JOB_COINBASE_OUTPUTS
+        );
+        assert!(mining_extension(&mut own, &mut large, &mut suffixes, limit).is_err());
+        for extension in [PAYOUT_OUTPUTS, MERGE_DISCLOSURE] {
+            let mut frame = extension_frame(extension, 0, false, &[]).unwrap();
+            assert!(mining_extension(&mut frame, &mut large, &mut suffixes, limit).is_err());
+        }
+        let mut unknown = extension_frame(0x0003, 0, false, &[]).unwrap();
+        assert_eq!(
+            mining_extension(&mut unknown, &mut large, &mut suffixes, limit),
+            Ok(false)
+        );
+    }
+
+    // What: a Coinbase-Only setup refused with unsupported-feature-flags
+    // naming DECLARE_TX_DATA (flags 0x00000001) is set up again in
+    // Full-Template on a new connection, and the refused one carries no
+    // second setup; the same code without that flag, another code, or a
+    // refused Full-Template setup end the session.
+    // Look here if: `setup_jd` changes (CO-01).
+    #[test]
+    fn a_refused_coinbase_only_setup_retries_full_template_on_a_new_connection() {
+        use stratum_core::common_messages_sv2::SetupConnectionSuccess;
+        let secret = [7; 32];
+        let public = crate::stratum_v2::server::authority_public(&secret).unwrap();
+        for (code, flags, full, retried) in [
+            (UNSUPPORTED_FEATURE_FLAGS, 1, false, true),
+            (UNSUPPORTED_FEATURE_FLAGS, 2, false, false),
+            ("unsupported-protocol", 1, false, false),
+            (UNSUPPORTED_FEATURE_FLAGS, 1, true, false),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let mut setups = Vec::new();
+                for connection in 0..if retried { 2 } else { 1 } {
+                    let (stream, _) = listener.accept().unwrap();
+                    let (mut send, mut receive) =
+                        Session::accept_with(stream, &public, &secret, Limits::JD)
+                            .unwrap()
+                            .split();
+                    let mut ask = loop {
+                        if let Some(frame) = receive.receive(Duration::from_millis(50)).unwrap() {
+                            break frame;
+                        }
+                    };
+                    let setup: SetupConnection = binary_sv2::from_bytes(ask.payload()).unwrap();
+                    setups.push(setup.flags);
+                    if connection == 0 {
+                        send.send(
+                            encoded(
+                                SetupConnectionError {
+                                    flags,
+                                    error_code: code.try_into().unwrap(),
+                                },
+                                common::MESSAGE_TYPE_SETUP_CONNECTION_ERROR,
+                                false,
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                        // No second setup on the refused connection.
+                        assert!(matches!(
+                            receive.receive(Duration::from_millis(200)),
+                            Ok(None) | Err(_)
+                        ));
+                    } else {
+                        send.send(
+                            encoded(
+                                SetupConnectionSuccess {
+                                    used_version: 2,
+                                    flags: 0,
+                                },
+                                common::MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
+                                false,
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    }
+                }
+                setups
+            });
+            let target = JdTarget {
+                address: address.to_string(),
+                authority: public,
+                identity: "bchtest:qq.rig".into(),
+                retry: Duration::from_secs(1),
+                mode: JdMode::CoinbaseOnly,
+                p2pool_prepare_api: None,
+                required: false,
+                pickaxe_donation: None,
+                operator_name: String::new(),
+            };
+            let result = setup_jd(&target, full);
+            let setups = server.join().unwrap();
+            if retried {
+                let (_, _, mode, _) = result.unwrap();
+                assert!(mode, "{code} {flags}");
+                assert_eq!(setups, [0, 1]);
+            } else {
+                assert!(result.is_err(), "{code} {flags} {full}");
+                assert_eq!(setups, [u32::from(full)]);
+            }
+        }
+    }
+
     // What: the answer to RequestExtensions: Success grants what it lists of
     // what was asked; Error with nothing required grants nothing; Error
     // requiring an extension this client lacks ends the session; any other
@@ -2447,22 +3257,17 @@ mod tests {
     }
 
     // What: over a Noise session, the client's RequestExtensions asks for
-    // 0x5052 and, in Full-Template, 0x4C54 (request id 1); a grant turns them
+    // 0x5052 and 0x4C54 in either mode (request id 1); a grant turns them
     // on, a refusal leaves them off, and a pool that closes the connection
-    // or stays silent past the wait gives `None` (the uplink then sets up a
-    // new JD connection without asking).
+    // or stays silent past the wait gives `None` (the uplink then fails over
+    // in Full-Template, or sets up a new Coinbase-Only connection without
+    // asking).
     // Look here if: `negotiate` changes.
     #[test]
     fn the_client_negotiates_and_takes_silence_as_no_answer() {
         let secret = [7; 32];
         let public = crate::stratum_v2::server::authority_public(&secret).unwrap();
-        for (case, full) in [
-            ("granted", true),
-            ("granted", false),
-            ("refused", true),
-            ("closed", true),
-            ("silent", true),
-        ] {
+        for case in ["granted", "refused", "closed", "silent"] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let server = thread::spawn(move || {
@@ -2512,22 +3317,20 @@ mod tests {
             let (mut jd, mut replies) = Session::initiate_with(stream, public, Limits::JD)
                 .unwrap()
                 .split();
-            let granted =
-                negotiate(&mut jd, &mut replies, full, Duration::from_millis(300)).unwrap();
+            let granted = negotiate(&mut jd, &mut replies, Duration::from_millis(300)).unwrap();
             let request = server.join().unwrap();
             assert_eq!(request.request_id, 1);
-            let expected: &[u16] = if full {
-                &[PAYOUT_OUTPUTS, LARGE_TEMPLATES]
-            } else {
-                &[PAYOUT_OUTPUTS]
-            };
-            assert_eq!(request.requested, expected, "{case}");
+            assert_eq!(
+                request.requested,
+                [PAYOUT_OUTPUTS, LARGE_TEMPLATES],
+                "{case}"
+            );
             assert_eq!(
                 granted,
                 match case {
                     "granted" => Some(Granted {
                         payouts: true,
-                        large: full
+                        large: true
                     }),
                     "refused" => Some(Granted::default()),
                     _ => None,
