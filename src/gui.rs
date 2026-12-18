@@ -23,6 +23,9 @@ mod launch;
 #[cfg(all(test, feature = "gui-preview"))]
 mod preview;
 mod rig;
+/// The node's P2Pool service, shown instead of starting another.
+#[cfg(feature = "stratum-v2")]
+mod service;
 mod session;
 mod setup;
 mod style;
@@ -51,9 +54,40 @@ pub struct Start {
     pub cli_gpus: bool,
 }
 
+/// The screen the window opens on.
+#[cfg(feature = "stratum-v2")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstScreen {
+    Setup,
+    /// `--start`: the profile last started starts at once.
+    StartNow,
+    /// The node's P2Pool service runs: the window shows it instead of
+    /// starting a second server or P2Pool.
+    Service,
+}
+
+/// The first screen from `--start` and who holds the P2Pool owner lock
+/// (`owner::busy`, asked once as the window opens).
+#[cfg(feature = "stratum-v2")]
+pub fn first_screen(
+    start: bool,
+    busy: Option<&Option<crate::p2pool::owner::Holder>>,
+) -> FirstScreen {
+    match busy {
+        Some(Some(holder)) if holder.kind == crate::p2pool::owner::OwnerKind::Service => {
+            FirstScreen::Service
+        }
+        _ if start => FirstScreen::StartNow,
+        _ => FirstScreen::Setup,
+    }
+}
+
 /// Opens the window and returns when it closes. A session still mining
 /// when the window is closed finishes its pending rewards and stops first.
 pub fn run(start: Start) -> Result<(), String> {
+    // A P2Pool the window runs holds the owner lock as the window's.
+    #[cfg(feature = "stratum-v2")]
+    crate::p2pool::owner::set_process_kind(crate::p2pool::owner::OwnerKind::Window);
     let link = Arc::new(session::Link::default());
     crate::tui::show_sessions_in(Box::new(session::WindowView(Arc::clone(&link))))?;
     let rigs = Arc::new(rig::RigLink::default());
@@ -164,6 +198,9 @@ fn window_renderer() -> eframe::egui_wgpu::WgpuConfiguration {
 
 enum Screen {
     Setup,
+    /// The node's P2Pool service runs; the window only shows it.
+    #[cfg(feature = "stratum-v2")]
+    Service,
     /// A session runs, on the screen `launch::screen_for` chose for it.
     Mining(launch::Screen),
 }
@@ -192,11 +229,25 @@ struct App {
 
 impl App {
     fn new(
-        start: Start,
+        mut start: Start,
         link: Arc<session::Link>,
         rigs: Arc<rig::RigLink>,
         #[cfg(feature = "stratum-v2")] servers: Arc<asic::AsicLink>,
     ) -> Self {
+        #[cfg(feature = "stratum-v2")]
+        let screen = match first_screen(
+            start.start,
+            crate::p2pool::owner::busy(&crate::p2pool::home(&start.config_path)).as_ref(),
+        ) {
+            FirstScreen::Service => {
+                // The service already serves the devices: no second start.
+                start.start = false;
+                Screen::Service
+            }
+            FirstScreen::StartNow | FirstScreen::Setup => Screen::Setup,
+        };
+        #[cfg(not(feature = "stratum-v2"))]
+        let screen = Screen::Setup;
         let setup = setup::Setup::new(setup::Inputs {
             cfg: start.cfg.clone(),
             config_path: start.config_path.clone(),
@@ -217,7 +268,7 @@ impl App {
             #[cfg(feature = "stratum-v2")]
             servers,
             setup,
-            screen: Screen::Setup,
+            screen,
             worker: None,
             closing: false,
             interrupt,
@@ -288,6 +339,8 @@ impl App {
                 .servers
                 .send(crate::stratum_v2::view::ServerControl::Stop),
             Screen::Mining(_) | Screen::Setup => crate::session_control::stop_session(),
+            #[cfg(feature = "stratum-v2")]
+            Screen::Service => crate::session_control::stop_session(),
         }
     }
 
@@ -391,6 +444,13 @@ impl eframe::App for App {
                     self.ended(done, &ctx);
                 }
             }
+            #[cfg(feature = "stratum-v2")]
+            Screen::Service => {
+                let home = crate::p2pool::home(&self.start.config_path);
+                if service::show(ui, &home, &self.start.config_path) {
+                    self.screen = Screen::Setup;
+                }
+            }
             Screen::Mining(launch::Screen::Tokens) => {
                 dashboard::show(ui, &self.link.board(), &self.link)
             }
@@ -432,6 +492,27 @@ fn without_asic_server(ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // What: `gui --start` (MINE) and a plain window, with and without the
+    // node's service holding the P2Pool owner lock.
+    // Why: MINE must not start a second server or P2Pool beside the
+    // service; it shows the service instead.
+    // Look here if: the window starts mining while the service runs.
+    #[cfg(feature = "stratum-v2")]
+    #[test]
+    fn gui_start_shows_the_running_service_instead_of_starting_a_second_one() {
+        use crate::p2pool::owner::{Holder, OwnerKind};
+        let holder = |kind| Some(Holder { kind, pid: 42 });
+        let service = holder(OwnerKind::Service);
+        assert_eq!(first_screen(true, Some(&service)), FirstScreen::Service);
+        assert_eq!(first_screen(true, None), FirstScreen::StartNow);
+        assert_eq!(first_screen(false, Some(&service)), FirstScreen::Service);
+        assert_eq!(first_screen(false, None), FirstScreen::Setup);
+        // Another window or a terminal: the setup says so when it starts.
+        let terminal = holder(OwnerKind::Terminal);
+        assert_eq!(first_screen(true, Some(&terminal)), FirstScreen::StartNow);
+        assert_eq!(first_screen(false, Some(&None)), FirstScreen::Setup);
+    }
 
     #[test]
     fn the_window_stays_dark_on_a_light_desktop() {

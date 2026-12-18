@@ -437,18 +437,19 @@ mod tests {
         serde_json::from_value(json).unwrap()
     }
 
-    fn serve_fields(
-        action: StratumV2Command,
-    ) -> (
-        std::net::SocketAddr,
-        Option<std::net::SocketAddr>,
-        bool,
-        bool,
-        Vec<String>,
-        Option<crate::donation::bch::BchDonation>,
-        Option<String>,
-        Option<String>,
-    ) {
+    /// The fields of a serve command these tests look at.
+    struct Served {
+        listen: std::net::SocketAddr,
+        sv1_listen: Option<std::net::SocketAddr>,
+        own_p2pool: bool,
+        public: bool,
+        fallback_pool: Vec<String>,
+        pool_fee: Option<crate::donation::bch::BchDonation>,
+        pool_fee_address: Option<String>,
+        pool_tag: Option<String>,
+    }
+
+    fn served(action: StratumV2Command) -> Served {
         let StratumV2Command::Serve {
             listen,
             sv1_listen,
@@ -463,7 +464,7 @@ mod tests {
         else {
             panic!("not a serve command")
         };
-        (
+        Served {
             listen,
             sv1_listen,
             own_p2pool,
@@ -472,7 +473,7 @@ mod tests {
             pool_fee,
             pool_fee_address,
             pool_tag,
-        )
+        }
     }
 
     // What: the service runs on the saved ASIC setup's ports, with its
@@ -487,24 +488,22 @@ mod tests {
             "sv2_port": 3401,
             "fallback_pools": ["stratum2+tcp://a.example:3336/KEY"],
         }));
-        let (listen, sv1_listen, own_p2pool, public, fallback, ..) =
-            serve_fields(service_action(Some(&saved), Some(&SavedP2Pool::default())));
-        assert_eq!(listen, "0.0.0.0:3401".parse().unwrap());
-        assert_eq!(sv1_listen, Some("0.0.0.0:3400".parse().unwrap()));
-        assert!(own_p2pool);
-        assert!(!public);
-        assert_eq!(fallback, ["stratum2+tcp://a.example:3336/KEY"]);
+        let served = served(service_action(Some(&saved), Some(&SavedP2Pool::default())));
+        assert_eq!(served.listen, "0.0.0.0:3401".parse().unwrap());
+        assert_eq!(served.sv1_listen, Some("0.0.0.0:3400".parse().unwrap()));
+        assert!(served.own_p2pool);
+        assert!(!served.public);
+        assert_eq!(served.fallback_pool, ["stratum2+tcp://a.example:3336/KEY"]);
     }
 
     #[test]
     fn service_action_defaults_to_3333_and_3336_with_nothing_saved() {
-        let (listen, sv1_listen, own_p2pool, public, fallback, ..) =
-            serve_fields(service_action(None, None));
-        assert_eq!(listen, "0.0.0.0:3336".parse().unwrap());
-        assert_eq!(sv1_listen, Some("0.0.0.0:3333".parse().unwrap()));
-        assert!(own_p2pool);
-        assert!(!public);
-        assert!(fallback.is_empty());
+        let served = served(service_action(None, None));
+        assert_eq!(served.listen, "0.0.0.0:3336".parse().unwrap());
+        assert_eq!(served.sv1_listen, Some("0.0.0.0:3333".parse().unwrap()));
+        assert!(served.own_p2pool);
+        assert!(!served.public);
+        assert!(served.fallback_pool.is_empty());
     }
 
     // What: a saved ASIC pool with its own P2Pool stays a public pool with
@@ -523,18 +522,17 @@ mod tests {
             standalone: true,
             ..SavedP2Pool::default()
         };
-        let (listen, _, own_p2pool, public, _, fee, address, tag) =
-            serve_fields(service_action(Some(&saved), Some(&p2pool)));
-        assert_eq!(listen, "0.0.0.0:3336".parse().unwrap());
-        assert!(own_p2pool && public);
-        assert_eq!(fee.map(u16::from), Some(250));
+        let pool = served(service_action(Some(&saved), Some(&p2pool)));
+        assert_eq!(pool.listen, "0.0.0.0:3336".parse().unwrap());
+        assert!(pool.own_p2pool && pool.public);
+        assert_eq!(pool.pool_fee.map(u16::from), Some(250));
         assert_eq!(
-            address.as_deref(),
+            pool.pool_fee_address.as_deref(),
             Some("bchtest:pq0000000000000000000000000000000000000")
         );
-        assert_eq!(tag.as_deref(), Some("MyPool"));
-        let (_, _, own_p2pool, public, ..) = serve_fields(service_action(Some(&saved), None));
-        assert!(own_p2pool && !public);
+        assert_eq!(pool.pool_tag.as_deref(), Some("MyPool"));
+        let own = served(service_action(Some(&saved), None));
+        assert!(own.own_p2pool && !own.public);
     }
 
     #[test]
