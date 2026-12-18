@@ -229,11 +229,13 @@ struct App {
 
 impl App {
     fn new(
-        mut start: Start,
+        start: Start,
         link: Arc<session::Link>,
         rigs: Arc<rig::RigLink>,
         #[cfg(feature = "stratum-v2")] servers: Arc<asic::AsicLink>,
     ) -> Self {
+        #[cfg(feature = "stratum-v2")]
+        let mut start = start;
         #[cfg(feature = "stratum-v2")]
         let screen = match first_screen(
             start.start,
