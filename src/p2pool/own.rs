@@ -132,7 +132,7 @@ impl OwnNode {
         let owner_lock =
             owner::take(&home, owner::process_kind()).map_err(|error| error.message())?;
         let settings = Settings::load(&home)?;
-        let (installed, update) = prepare(&home, &settings, false)?;
+        let (installed, update) = prepare(&home)?;
         let mut plan = launch::plan(cfg, &home, &installed, &settings)?;
         plan.operator = options.operator.clone();
         plan.standalone = options.standalone;
@@ -166,6 +166,11 @@ impl OwnNode {
             standalone: options.standalone,
             started_with,
             update_note: match update {
+                // The update worker installs it once P2Pool serves.
+                Update::Available(release) if settings.auto_update => Some(format!(
+                    "P2Pool {} is available and installs by itself",
+                    release.tag
+                )),
                 Update::Available(release) => Some(format!(
                     "P2Pool {} is available: `pickaxe p2pool update`",
                     release.tag

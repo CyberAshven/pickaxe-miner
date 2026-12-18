@@ -292,25 +292,18 @@ fn install_if_signed(
     release::install_verified(home, release, &verified, feed).map(Some)
 }
 
-/// The installed P2Pool after applying the update policy: install when
-/// none is installed; with auto-update on, install a newer signed release
-/// (and keep the current one if that fails); with it off, or when the
-/// release is unsigned, offer it.
-pub(crate) fn prepare(
-    home: &Path,
-    settings: &Settings,
-    no_update: bool,
-) -> Result<(Installed, Update), String> {
-    prepare_with(home, settings, no_update, &GitHub)
+/// The installed P2Pool after applying the update policy at a start: a
+/// signed release installs when none is installed. A newer release over an
+/// installed one is only offered here: with auto-update on, the update
+/// worker installs it once P2Pool serves, with its health check, rollback,
+/// store handling and memory of builds that failed, which an install at
+/// start would skip.
+pub(crate) fn prepare(home: &Path) -> Result<(Installed, Update), String> {
+    prepare_with(home, &GitHub)
 }
 
 /// `prepare` through `feed`.
-pub(crate) fn prepare_with(
-    home: &Path,
-    settings: &Settings,
-    no_update: bool,
-    feed: &dyn Feed,
-) -> Result<(Installed, Update), String> {
+pub(crate) fn prepare_with(home: &Path, feed: &dyn Feed) -> Result<(Installed, Update), String> {
     let current = release::installed(home)?.filter(|installed| installed.binary.is_file());
     let checked = release::check_with(home, feed);
     match (current, checked) {
@@ -336,22 +329,11 @@ pub(crate) fn prepare_with(
             "P2Pool is not installed and its releases cannot be read: {}",
             String::from(error)
         )),
-        (Some(current), Ok(Check::Available { release, .. }))
-            if settings.auto_update && !no_update =>
-        {
-            eprintln!(
-                "Updating P2Pool {} to {}…",
-                current.label(),
-                release.label()
-            );
-            match install_if_signed(home, &release, feed) {
-                Ok(Some(installed)) => Ok((installed, Update::UpToDate)),
-                Ok(None) => Ok((current, Update::Unsigned(release))),
-                Err(error) => Ok((current, Update::Failed(format!("{}: {error}", release.tag)))),
-            }
+        (Some(current), Ok(Check::Available { release, .. })) if release.may_be_signed() => {
+            Ok((current, Update::Available(release)))
         }
         (Some(current), Ok(Check::Available { release, .. })) => {
-            Ok((current, Update::Available(release)))
+            Ok((current, Update::Unsigned(release)))
         }
         (Some(current), Ok(Check::UpToDate(_))) => Ok((current, Update::UpToDate)),
         (Some(current), Err(error)) => Ok((current, Update::Unknown(String::from(error)))),
@@ -413,9 +395,6 @@ enum Exit {
     Quit,
     /// The user asked for this release: it installs signed or not.
     Update(Release),
-    /// Auto-update was turned on with this release waiting: it installs
-    /// only if it is signed.
-    AutoUpdate(Release),
 }
 
 /// Runs P2Pool until `q` or Ctrl+C, installing an update first as the
@@ -433,7 +412,7 @@ fn run(
     let _owner = super::owner::take(&home, super::owner::OwnerKind::Terminal)
         .map_err(|error| error.message())?;
     let mut settings = Settings::load(&home)?;
-    let (mut installed, mut update) = prepare(&home, &settings, no_update)?;
+    let (mut installed, mut update) = prepare(&home)?;
     let node = cfg
         .custom_node_endpoints()
         .first()
@@ -485,14 +464,6 @@ fn run(
                     Err(error) => update = Update::Failed(format!("{}: {error}", release.tag)),
                 }
             }
-            Exit::AutoUpdate(release) => match install_if_signed(&home, &release, &GitHub) {
-                Ok(Some(next)) => {
-                    installed = next;
-                    update = Update::UpToDate;
-                }
-                Ok(None) => update = Update::Unsigned(release),
-                Err(error) => update = Update::Failed(format!("{}: {error}", release.tag)),
-            },
         }
     }
 }
@@ -660,17 +631,12 @@ fn screen(
                 }
                 _ => status = "No newer P2Pool release to install.".into(),
             },
+            // The update worker reads the setting at its next check and
+            // installs a signed release waiting then.
             KeyCode::Char('a') => {
                 settings.auto_update = !settings.auto_update;
-                match settings.save(home) {
-                    Ok(()) if settings.auto_update => {
-                        if let Update::Available(release) = update {
-                            // Auto-update on: install what is waiting now.
-                            return Ok(Exit::AutoUpdate(release.clone()));
-                        }
-                    }
-                    Ok(()) => {}
-                    Err(error) => status = error,
+                if let Err(error) = settings.save(home) {
+                    status = error;
                 }
             }
             _ => {}
@@ -734,7 +700,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &Shown<'_>) {
             "{} is available{}",
             release.label(),
             if state.auto_update {
-                " (installs at the next start)"
+                " (installs by itself while P2Pool serves)"
             } else {
                 " · press u to install"
             }
@@ -855,11 +821,7 @@ pub(crate) mod tests {
             release::install_archive(&home, "v0.0.1", name, &old, release::sha256(&old)).unwrap();
         let new = archive(&[(release::BINARY, b"node two")]);
         let feed = unsigned_feed("v0.0.2", &new);
-        let settings = Settings {
-            auto_update: true,
-            ..Settings::default()
-        };
-        let (installed, update) = prepare_with(&home, &settings, false, &feed).unwrap();
+        let (installed, update) = prepare_with(&home, &feed).unwrap();
         assert_eq!(installed, current);
         match update {
             Update::Unsigned(release) => assert_eq!(release.tag, "v0.0.2"),
@@ -874,28 +836,11 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
-    // What: with auto-update on, the real signed release (v0.0.1-alpha)
-    // is installed by itself: verified, then downloaded. The archive here
-    // is not the one the signed sums name, so the download's SHA-256 check
-    // stops it and the installed version stays.
-    // Why: shows the signed path tries to install without being asked,
-    // and that a wrong download changes nothing.
-    // Look here if: signed P2Pool releases stop installing by themselves.
-    #[test]
-    fn prepare_tries_a_signed_release_by_itself() {
+    /// A feed whose newest release is the real signed v0.0.1-alpha for
+    /// this platform's archive `name`, serving `archive` as its download.
+    fn real_signed_feed(name: &str, archive: Vec<u8>) -> FakeFeed {
         use crate::p2pool::release::tests::{REAL_BUNDLE, REAL_RELEASE_JSON, REAL_SUMS, REAL_TAG};
         let sums = std::str::from_utf8(REAL_SUMS).unwrap();
-        // Only where P2Pool publishes this platform's archive.
-        let Some(name) = release::asset_name()
-            .filter(|name| crate::update::trust::sums_entry(sums, name).is_ok())
-        else {
-            return;
-        };
-        let home = crate::p2pool::test_dir("prepare-signed");
-        let old = archive(&[(release::BINARY, b"node one")]);
-        let current =
-            release::install_archive(&home, "v0.0.0", name, &old, release::sha256(&old)).unwrap();
-        let before = std::fs::read(home.join("installed.json")).unwrap();
         let url = |file: &str| format!("https://example.test/{file}");
         let asset =
             |file: &str| serde_json::json!({ "name": file, "browser_download_url": url(file) });
@@ -906,7 +851,7 @@ pub(crate) mod tests {
                        asset("release.json")]
         }]);
         let entry = crate::update::trust::sums_entry(sums, name).unwrap();
-        let feed = FakeFeed::new()
+        FakeFeed::new()
             .with(release::RELEASES, list.to_string())
             .with(
                 &url(&format!("{name}.sha256")),
@@ -915,30 +860,74 @@ pub(crate) mod tests {
             .with(&url("SHA256SUMS.txt"), REAL_SUMS)
             .with(&url("SHA256SUMS.txt.sigstore.json"), REAL_BUNDLE)
             .with(&url("release.json"), REAL_RELEASE_JSON)
-            .with(
-                &url(name),
-                archive(&[(release::BINARY, b"not the signed build")]),
-            );
-        let settings = Settings {
-            auto_update: true,
-            ..Settings::default()
+            .with(&url(name), archive)
+    }
+
+    /// This platform's archive name, when the real release has one.
+    fn real_asset() -> Option<&'static str> {
+        let sums = std::str::from_utf8(crate::p2pool::release::tests::REAL_SUMS).unwrap();
+        release::asset_name().filter(|name| crate::update::trust::sums_entry(sums, name).is_ok())
+    }
+
+    // What: with nothing installed, the real signed release (v0.0.1-alpha)
+    // installs by itself: verified, then downloaded. The archive here is
+    // not the one the signed sums name, so the download's SHA-256 check
+    // stops it and nothing is installed.
+    // Why: shows the signed path tries to install without being asked,
+    // and that a wrong download installs nothing.
+    // Look here if: a first P2Pool no longer installs by itself.
+    #[test]
+    fn prepare_tries_a_signed_release_by_itself() {
+        // Only where P2Pool publishes this platform's archive.
+        let Some(name) = real_asset() else {
+            return;
         };
-        let (installed, update) = prepare_with(&home, &settings, false, &feed).unwrap();
-        assert_eq!(installed, current);
-        match update {
-            Update::Failed(error) => {
-                assert!(error.starts_with(REAL_TAG), "{error}");
-                assert!(error.contains("SHA-256"), "{error}");
-                assert!(error.contains("nothing was installed"), "{error}");
-            }
-            other => panic!("{other:?}"),
-        }
+        let home = crate::p2pool::test_dir("prepare-signed");
+        let feed = real_signed_feed(name, archive(&[(release::BINARY, b"not the signed build")]));
+        let error = prepare_with(&home, &feed).unwrap_err();
+        assert!(error.contains("SHA-256"), "{error}");
+        assert!(error.contains("nothing was installed"), "{error}");
         // Verified first, then downloaded.
         let requests = feed.requests();
-        let at = |file: &str| requests.iter().position(|request| *request == url(file));
+        let at = |file: &str| {
+            requests
+                .iter()
+                .position(|request| *request == format!("https://example.test/{file}"))
+        };
         let bundle = at("SHA256SUMS.txt.sigstore.json").expect("the bundle was read");
         let download = at(name).expect("the archive was downloaded");
         assert!(bundle < download, "{requests:?}");
+        assert_eq!(release::installed(&home).unwrap(), None);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    // What: with a P2Pool installed, a newer signed release is only offered
+    // at the start; nothing is verified or downloaded there.
+    // Why: the update worker installs it once P2Pool serves, with its
+    // health check, rollback, store handling and the builds that failed; an
+    // install at start skipped all of them and put a failed build back at
+    // every restart.
+    // Look here if: a build that was rolled back returns after a restart.
+    #[test]
+    fn prepare_leaves_a_newer_signed_release_to_the_update_worker() {
+        let Some(name) = real_asset() else {
+            return;
+        };
+        let home = crate::p2pool::test_dir("prepare-installed");
+        let old = archive(&[(release::BINARY, b"node one")]);
+        let current =
+            release::install_archive(&home, "v0.0.0", name, &old, release::sha256(&old)).unwrap();
+        let before = std::fs::read(home.join("installed.json")).unwrap();
+        let feed = real_signed_feed(name, archive(&[(release::BINARY, b"node two")]));
+        let (installed, update) = prepare_with(&home, &feed).unwrap();
+        assert_eq!(installed, current);
+        match update {
+            Update::Available(release) => {
+                assert_eq!(release.tag, crate::p2pool::release::tests::REAL_TAG)
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(feed.requests(), vec![release::RELEASES.to_owned()]);
         assert_eq!(std::fs::read(home.join("installed.json")).unwrap(), before);
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -948,7 +937,7 @@ pub(crate) mod tests {
         let home = crate::p2pool::test_dir("prepare-first");
         let new = archive(&[(release::BINARY, b"node two")]);
         let feed = unsigned_feed("v0.0.2", &new);
-        let error = prepare_with(&home, &Settings::default(), false, &feed).unwrap_err();
+        let error = prepare_with(&home, &feed).unwrap_err();
         assert!(error.contains("unsigned"), "{error}");
         assert!(error.contains("`pickaxe p2pool update`"), "{error}");
         assert_eq!(release::installed(&home).unwrap(), None);

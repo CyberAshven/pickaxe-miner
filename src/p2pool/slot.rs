@@ -60,8 +60,11 @@ impl Slot {
     /// Stops the child gracefully and closes the slot for good: a later
     /// `replace` fails and starts nothing.
     pub fn stop(&self) {
-        let _replacing = lock(&self.replacing);
+        // Set before waiting for a replace under way: once its old child
+        // has stopped, it starts nothing, so a stop during a swap waits for
+        // one child's grace, not two.
         *lock(&self.stopped) = true;
+        let _replacing = lock(&self.replacing);
         let supervisor = lock(&self.supervisor).take();
         if let Some(supervisor) = supervisor {
             supervisor.stop();
@@ -141,6 +144,9 @@ impl Target for Slot {
         let supervisor = lock(&self.supervisor).take();
         if let Some(supervisor) = supervisor {
             supervisor.stop();
+        }
+        if *lock(&self.stopped) {
+            return Err("P2Pool is stopping".into());
         }
         let started = between().and_then(|()| {
             let mut next = old.clone();

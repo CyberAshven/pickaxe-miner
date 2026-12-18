@@ -74,8 +74,10 @@ pub fn tick(ctx: &Context, state: UpdateState, now: u64) -> (UpdateState, Option
 
 /// `tick` with the worker's own interval and its `stop` flag. A worker
 /// stopped before an install begins, or before its swap, keeps nothing of
-/// the step: installed.json names the running build, the state file is not
-/// written, and the `None` wait ends the thread.
+/// the step: installed.json names the running build, the state file keeps
+/// at most the swap saved before the download (which the next start drops,
+/// since installed.json does not name its build), and the `None` wait ends
+/// the thread.
 fn tick_every(
     ctx: &Context,
     state: UpdateState,
@@ -187,6 +189,14 @@ fn install(
     if stop.load(Ordering::SeqCst) {
         return false;
     }
+    // Saved before anything changes, so a Pickaxe killed during the install
+    // or the swap finds the swap at its next start: judged with a fresh
+    // health window when installed.json names the new build, dropped when
+    // it does not. No store is aside yet.
+    if let Some(open) = state.swap.as_mut() {
+        open.aside = false;
+    }
+    let _ = state.save(&ctx.home);
     let new = match release::install_verified(&ctx.home, release, verified, ctx.feed.as_ref()) {
         Ok(new) => new,
         Err(error) => {
@@ -207,6 +217,12 @@ fn install(
         if set_aside && std::fs::symlink_metadata(&ctx.store).is_ok() {
             autoupdate::store_aside(&ctx.store)?;
             moved = true;
+            // A rollback after a restart puts this store back.
+            let mut saved = state.clone();
+            if let Some(open) = saved.swap.as_mut() {
+                open.aside = true;
+            }
+            let _ = saved.save(&ctx.home);
         }
         Ok(())
     });
@@ -217,6 +233,17 @@ fn install(
             if let Some(open) = state.swap.as_mut() {
                 open.aside = moved;
             }
+        }
+        // Stopped during the swap: the slot started nothing, and no build
+        // failed. installed.json names the running build again; the swap
+        // saved above is dropped at the next start, or judged there when
+        // the new build already ran.
+        Err(_) if stop.load(Ordering::SeqCst) => {
+            if moved {
+                let _ = autoupdate::store_restore(&ctx.store);
+            }
+            let _ = release::rollback(&ctx.home);
+            return false;
         }
         // The slot started the running build again; its store and
         // installed.json go back to it too.
@@ -255,7 +282,17 @@ fn went_back(ctx: &Context, swap: &Swap, moved: bool, error: &str) -> String {
 /// Goes back to the build before `swap`'s new one, which did not answer,
 /// with its store when it went aside. When that fails, the status says why.
 fn roll_back(ctx: &Context, state: &mut UpdateState, swap: &Swap, restore_store: bool) {
-    let back = release::rollback(&ctx.home).and_then(|previous| {
+    // installed.json steps back only while it names the new build; changed
+    // meanwhile (a rollback or an install by hand), what it names now runs.
+    let previous = match release::installed(&ctx.home) {
+        Ok(Some(installed)) if Build::of_installed(&installed).same(&swap.to) => {
+            release::rollback(&ctx.home)
+        }
+        Ok(Some(installed)) => Ok(installed),
+        Ok(None) => Err("installed.json is missing".to_owned()),
+        Err(error) => Err(error),
+    };
+    let back = previous.and_then(|previous| {
         ctx.target.replace(previous, &mut || {
             if restore_store {
                 autoupdate::store_restore(&ctx.store)
@@ -306,9 +343,10 @@ pub struct Worker {
 
 impl Worker {
     /// Starts the thread. A swap left open is judged at once with a fresh
-    /// health window (or dropped, when an install by hand or at start
-    /// replaced its build); otherwise the first check comes after `every`,
-    /// since P2Pool was checked as it started.
+    /// health window (or dropped, when an install by hand replaced its
+    /// build); otherwise the first check comes as soon as P2Pool first
+    /// answers its API (the start offers a newer release but installs none
+    /// over a running build), then every `every`.
     pub fn start(ctx: Context, every: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (wake, woken) = mpsc::channel();
@@ -347,11 +385,17 @@ impl Drop for Worker {
 
 fn run(ctx: &Context, every: Duration, stop: &AtomicBool, woken: &Receiver<()>) {
     let mut state = resumed(&ctx.home, unix_now());
-    let mut wait = if state.swap.is_some() {
-        Duration::ZERO
-    } else {
-        every
-    };
+    if state.swap.is_none() {
+        while !ctx.target.api_answered() {
+            if !matches!(
+                woken.recv_timeout(HEALTH_POLL),
+                Err(RecvTimeoutError::Timeout)
+            ) {
+                return;
+            }
+        }
+    }
+    let mut wait = Duration::ZERO;
     while let Err(RecvTimeoutError::Timeout) = woken.recv_timeout(wait) {
         let (next, after) = tick_every(ctx, state, unix_now(), every, stop);
         let Some(after) = after else {
@@ -373,6 +417,10 @@ fn resumed(home: &Path, now: u64) -> UpdateState {
         _ => false,
     };
     if superseded {
+        // A store it set aside goes after a day, as after a healthy update.
+        if state.swap.as_ref().is_some_and(|swap| swap.aside) {
+            state.aside_since.get_or_insert(now);
+        }
         state.swap = None;
         let _ = state.save(home);
     }
@@ -424,7 +472,11 @@ pub fn start_live(
 ) -> Result<Live, String> {
     let (home, store) = (plan.home.clone(), plan.store_path());
     let slot = Slot::start(plan, installed, api_port)?;
-    let report = Arc::new(Mutex::new(Report::default()));
+    // The sentence about the last update, kept across restarts.
+    let report = Arc::new(Mutex::new(Report {
+        last_update: UpdateState::load(&home).last_update,
+        ..Report::default()
+    }));
     let worker = updates.map(|updates| {
         let ctx = Context {
             home,
@@ -816,12 +868,16 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&s.home).unwrap();
     }
 
-    // What: the first tick and the worker's first wait.
-    // Why: P2Pool was checked as it started, so the worker must not ask
-    // GitHub again at once; and it must stop at once when dropped.
-    // Look here if: the feed saw a request, or dropping took seconds.
+    // What: a tick's wait after a check, and when the worker's first
+    // check comes: once P2Pool first answers, not before, then every ten
+    // minutes; dropping it stops it at once.
+    // Why: the start installs nothing over a running build, so the worker
+    // checks as soon as P2Pool serves; a new build can only be judged
+    // against one that serves.
+    // Look here if: the worker checks while P2Pool is down, waits ten
+    // minutes for its first check, or dropping takes seconds.
     #[test]
-    fn a_check_at_start_is_not_repeated_before_ten_minutes() {
+    fn the_first_check_comes_once_p2pool_answers_then_every_ten_minutes() {
         let s = setup("worker-first", |feed| feed);
         let feed = Arc::new(unsigned_feed("v0.0.1", &s.old));
         let ctx = context(&s.home, s.target.clone(), feed.clone());
@@ -829,15 +885,31 @@ pub(crate) mod tests {
         assert_eq!(wait, Some(Duration::from_secs(600)));
         assert!(s.target.replaced().is_empty());
         let asked = feed.requests().len();
+        s.target.answered.store(false, Ordering::SeqCst);
         let worker = Worker::start(
             context(&s.home, s.target.clone(), feed.clone()),
             CHECK_EVERY,
         );
         std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            feed.requests().len(),
+            asked,
+            "no check before P2Pool answers"
+        );
+        s.target.answered.store(true, Ordering::SeqCst);
+        let until = Instant::now() + HEALTH_POLL * 2;
+        while feed.requests().len() == asked && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            feed.requests().len() > asked,
+            "checked once P2Pool answered"
+        );
+        let checked = feed.requests().len();
         let began = Instant::now();
         drop(worker);
         assert!(began.elapsed() < Duration::from_secs(1));
-        assert_eq!(feed.requests().len(), asked);
+        assert_eq!(feed.requests().len(), checked, "one check, not a loop");
         std::fs::remove_dir_all(&s.home).unwrap();
     }
 
@@ -1033,9 +1105,14 @@ pub(crate) mod tests {
             sha256: "bb".repeat(32),
         });
         replaced.save(&s.home).unwrap();
+        // Its store set aside goes a day later, as after a healthy update.
+        let dropped = UpdateState {
+            aside_since: Some(5000),
+            ..UpdateState::default()
+        };
         let state = resumed(&s.home, 5000);
-        assert_eq!(state, UpdateState::default());
-        assert_eq!(UpdateState::load(&s.home), UpdateState::default());
+        assert_eq!(state, dropped);
+        assert_eq!(UpdateState::load(&s.home), dropped);
         // The same tag rebuilt is another build too.
         let rebuilt = open(Build {
             tag: "v0.0.1".into(),
@@ -1100,7 +1177,15 @@ pub(crate) mod tests {
         assert!(s.target.replaced().is_empty());
         assert_eq!(release::installed(&s.home).unwrap().unwrap().tag, "v0.0.1");
         assert_eq!(s.target.installed(), s.running);
-        assert!(!s.home.join("update-state.json").exists());
+        // The swap saved before the install names a build installed.json
+        // does not: the next start drops it and marks nothing failed.
+        let saved = UpdateState::load(&s.home);
+        assert_eq!(
+            saved.swap.as_ref().map(|swap| swap.to.tag.as_str()),
+            Some("v0.0.2")
+        );
+        let next = resumed(&s.home, 2000);
+        assert_eq!((next.swap, next.failed), (None, None));
         assert_eq!(report(&ctx), Report::default());
         assert_ne!(std::fs::read(s.home.join("installed.json")).unwrap(), b"");
         assert_eq!(
