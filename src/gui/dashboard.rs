@@ -586,7 +586,9 @@ fn tokens(ui: &mut egui::Ui, board: &Board, link: &Link) {
                         if token.runtime
                             && ui
                                 .add_enabled(can, egui::Button::new("Reconnect"))
-                                .on_hover_text("Reconnect this token's server")
+                                .on_hover_text(
+                                    "Reconnect through the next server; a server you added stays first",
+                                )
                                 .clicked()
                         {
                             link.send(Control::Reconnect { index });
