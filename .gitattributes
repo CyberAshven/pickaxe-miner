@@ -17,3 +17,7 @@ tools/test_farm_os_packages.py text eol=lf
 
 # The supply-chain scanner runs under bash on every OS, Git Bash included.
 .agents/skills/**/*.sh text eol=lf
+
+# Signed release files kept byte for byte: a line-end change breaks their
+# signature and checksums.
+src/p2pool/testdata/** -text
