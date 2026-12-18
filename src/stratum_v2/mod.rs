@@ -55,8 +55,11 @@ mod reference;
 mod roles;
 #[cfg(feature = "stratum-v2")]
 pub mod server;
+// The always-on P2Pool service a node starts.
 #[cfg(all(test, feature = "stratum-v2"))]
 mod server_tests;
+#[cfg(feature = "stratum-v2")]
+pub mod service;
 mod status;
 #[cfg(feature = "stratum-v2")]
 pub mod sv1;

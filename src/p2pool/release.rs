@@ -1,25 +1,25 @@
 //! P2Pool's releases: the newest one for this platform, its
 //! download checked against the SHA-256 published beside it, unpacked into
 //! its own version folder, with the previous version kept to roll back to.
-//! A release that also publishes a minisign-signed `SHA256SUMS` is held to
-//! Pickaxe's own rule (`crate::update::trust`) once a P2Pool key is compiled
-//! in: its signature must verify and its archive match the signed checksum.
-//! Until then P2Pool installs on its published SHA-256 alone, as unsigned.
-use super::http;
+//! A release that also publishes a signed `SHA256SUMS` (a minisign
+//! signature or P2Pool's keyless Sigstore bundle) is held to Pickaxe's own
+//! rule (`crate::update::trust`): its signature must verify and its archive
+//! match the signed checksum. The signed set must carry `release.json`
+//! (store format, minimum Pickaxe). Every download goes through a `Feed`.
+use super::feed::{Feed, FeedError, GitHub};
+use crate::update::trust::{Trust, Unsigned};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// The BCH P2Pool fork whose releases Pickaxe installs.
 pub const REPOSITORY: &str = "CyberAshven/BitcoinCash-p2poolv2";
 /// Every release, newest first: `releases/latest` skips pre-releases, and
 /// P2Pool has published only pre-releases so far.
-const RELEASES: &str =
+pub(crate) const RELEASES: &str =
     "https://api.github.com/repos/CyberAshven/BitcoinCash-p2poolv2/releases?per_page=30";
 /// The largest archive Pickaxe downloads.
 const ARCHIVE_LIMIT: usize = 256 << 20;
-const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The node binary inside a release archive.
 pub const BINARY: &str = if cfg!(windows) {
@@ -62,16 +62,33 @@ pub struct Release {
     /// The SHA-256 GitHub itself records for the archive (its `digest`),
     /// a second source besides the published `.sha256` file.
     pub digest: Option<[u8; 32]>,
-    /// The release's `SHA256SUMS` and its minisign signature, when it
-    /// publishes both (boxed: rarely there, and `Release` rides in enums).
-    pub signed_sums: Option<Box<(String, String)>>,
+    /// The release's checksum file with the signature files found beside it
+    /// (boxed: rarely there, and `Release` rides in enums).
+    pub signed_sums: Option<Box<SignedSums>>,
+}
+
+/// A release's checksum file and what signs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedSums {
+    pub sums_url: String,
+    /// The minisign signature of the checksum file, when published.
+    pub minisig_url: Option<String>,
+    /// The keyless Sigstore bundle of the checksum file, when published.
+    pub bundle_url: Option<String>,
+    /// `release.json` (store format, minimum Pickaxe), when published.
+    pub release_json_url: Option<String>,
 }
 
 impl Release {
-    /// Whether this release can count as signed: it publishes a signed
-    /// checksum file and Pickaxe has a key for P2Pool's releases.
+    /// Whether this release can count as signed: it publishes a checksum
+    /// file with a minisign signature and Pickaxe has a P2Pool key, or with
+    /// a Sigstore bundle and Pickaxe has P2Pool's workflow policy.
     pub fn may_be_signed(&self) -> bool {
-        self.signed_sums.is_some() && !crate::update::trust::P2POOL_TRUSTED_KEYS.is_empty()
+        use crate::update::trust::{P2POOL_SIGSTORE, P2POOL_TRUSTED_KEYS};
+        self.signed_sums.as_deref().is_some_and(|signed| {
+            (signed.minisig_url.is_some() && !P2POOL_TRUSTED_KEYS.is_empty())
+                || (signed.bundle_url.is_some() && P2POOL_SIGSTORE.is_some())
+        })
     }
 
     /// Its tag and, when GitHub gives the archive's digest, the build: a
@@ -121,10 +138,18 @@ pub fn newest(releases: &serde_json::Value, asset: &str) -> Option<Release> {
         .filter(|release| !release["draft"].as_bool().unwrap_or(false))
         .filter_map(|release| {
             let signed_sums = crate::update::trust::SUMS_NAMES.iter().find_map(|name| {
-                Some(Box::new((
-                    download(release, name)?,
-                    download(release, &crate::update::trust::signature_name(name))?,
-                )))
+                let sums_url = download(release, name)?;
+                let minisig_url = download(release, &crate::update::trust::signature_name(name));
+                let bundle_url = download(release, &crate::update::trust::bundle_name(name));
+                if minisig_url.is_none() && bundle_url.is_none() {
+                    return None;
+                }
+                Some(Box::new(SignedSums {
+                    sums_url,
+                    minisig_url,
+                    bundle_url,
+                    release_json_url: download(release, "release.json"),
+                }))
             });
             Some(Release {
                 tag: release["tag_name"].as_str()?.to_owned(),
@@ -142,7 +167,6 @@ pub fn newest(releases: &serde_json::Value, asset: &str) -> Option<Release> {
 
 /// The installed P2Pool, as `installed.json` records it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Installed {
     pub tag: String,
     pub binary: PathBuf,
@@ -153,6 +177,9 @@ pub struct Installed {
     /// true, so older Pickaxe versions still read the record).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signed: bool,
+    /// The store format its signed `release.json` named, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_format: Option<u32>,
     /// The version before it, kept to roll back to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<Box<Installed>>,
@@ -222,16 +249,24 @@ pub fn compare(installed: Option<&Installed>, newest: Release) -> Check {
     }
 }
 
-/// Reads P2Pool's release list and compares it with the installed version.
+/// Reads P2Pool's release list from GitHub and compares it with the
+/// installed version.
 pub fn check(home: &Path) -> Result<Check, String> {
-    let asset = platform_asset()?;
-    let list = http::get(RELEASES, "application/vnd.github+json", 4 << 20, TIMEOUT)?
-        .ok("P2Pool's release list")?;
-    let list: serde_json::Value =
-        serde_json::from_slice(&list).map_err(|error| format!("P2Pool's release list: {error}"))?;
-    let mut newest = newest(&list, asset)
-        .ok_or_else(|| format!("no release of {REPOSITORY} has {asset} and its .sha256"))?;
-    let installed = installed(home)?;
+    check_with(home, &GitHub).map_err(String::from)
+}
+
+/// `check` through `feed`.
+pub fn check_with(home: &Path, feed: &dyn Feed) -> Result<Check, FeedError> {
+    let asset = platform_asset().map_err(FeedError::Failed)?;
+    let list = feed.get(RELEASES, "application/vnd.github+json", 4 << 20)?;
+    let list: serde_json::Value = serde_json::from_slice(&list)
+        .map_err(|error| FeedError::Failed(format!("P2Pool's release list: {error}")))?;
+    let mut newest = newest(&list, asset).ok_or_else(|| {
+        FeedError::Failed(format!(
+            "no release of {REPOSITORY} has {asset} and its .sha256"
+        ))
+    })?;
+    let installed = installed(home).map_err(FeedError::Failed)?;
     // Without GitHub's digest, the published .sha256 tells whether the
     // installed tag was rebuilt.
     if newest.digest.is_none()
@@ -239,22 +274,50 @@ pub fn check(home: &Path) -> Result<Check, String> {
             .as_ref()
             .is_some_and(|current| current.tag == newest.tag)
     {
-        let published =
-            http::get(&newest.sha256_url, "*/*", 64 << 10, TIMEOUT)?.ok("the release's .sha256")?;
-        newest.digest = Some(parse_sha256(
-            &String::from_utf8_lossy(&published),
-            &newest.asset,
-        )?);
+        let published = feed.get(&newest.sha256_url, "*/*", 64 << 10)?;
+        newest.digest = Some(
+            parse_sha256(&String::from_utf8_lossy(&published), &newest.asset)
+                .map_err(FeedError::Failed)?,
+        );
     }
     Ok(compare(installed.as_ref(), newest))
 }
 
-/// Downloads `release`, checks it against its published SHA-256 (and the
-/// one GitHub records, when the release list gives it, and the signed
-/// checksum file, when it counts) and installs it.
+/// What `verify_with` established about a release before it installs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    pub trust: Trust,
+    /// The archive's SHA-256: the published `.sha256`, which equals the
+    /// signed checksum when the release is signed.
+    pub sha256: [u8; 32],
+    /// The signed `release.json`, when the signed set had one.
+    pub info: Option<ReleaseInfo>,
+}
+
+/// What a release's `release.json` says; unknown keys are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReleaseInfo {
+    pub tag: String,
+    pub store_format: u32,
+    #[serde(default)]
+    pub min_pickaxe: Option<String>,
+}
+
+/// Downloads `release` from GitHub, checks it (see `verify_with`) and
+/// installs it.
 pub fn install(home: &Path, release: &Release) -> Result<Installed, String> {
-    let published =
-        http::get(&release.sha256_url, "*/*", 64 << 10, TIMEOUT)?.ok("the release's .sha256")?;
+    let verified = verify_with(release, &GitHub)?;
+    install_verified(home, release, &verified, &GitHub)
+}
+
+/// Checks `release` without installing it: its published SHA-256 against
+/// the one GitHub records (when the release list gives it) and, when the
+/// release can count as signed, its signature over the checksum file, the
+/// archive's entry in it, and `release.json`. A signature that is present
+/// but does not verify is an error, so such a release never installs.
+pub fn verify_with(release: &Release, feed: &dyn Feed) -> Result<Verified, String> {
+    use crate::update::trust;
+    let published = feed.get(&release.sha256_url, "*/*", 64 << 10)?;
     let expected = parse_sha256(&String::from_utf8_lossy(&published), &release.asset)?;
     if release.digest.is_some_and(|digest| digest != expected) {
         return Err(format!(
@@ -263,58 +326,163 @@ pub fn install(home: &Path, release: &Release) -> Result<Installed, String> {
         ));
     }
     let signed = match release.signed_sums.as_deref() {
-        Some((sums_url, signature_url)) if release.may_be_signed() => {
-            let sums = http::get(sums_url, "*/*", 64 << 10, TIMEOUT)?.ok("SHA256SUMS")?;
-            let signature =
-                http::get(signature_url, "*/*", 4 << 10, TIMEOUT)?.ok("SHA256SUMS.minisig")?;
-            signed_checksum(
-                &sums,
-                &String::from_utf8_lossy(&signature),
-                &release.asset,
-                crate::update::trust::P2POOL_TRUSTED_KEYS,
-            )?
+        Some(signed) if release.may_be_signed() => signed,
+        Some(_) => {
+            return Ok(Verified {
+                trust: Trust::Unsigned(Unsigned::NoKey),
+                sha256: expected,
+                info: None,
+            })
         }
-        _ => None,
+        None => {
+            return Ok(Verified {
+                trust: Trust::Unsigned(Unsigned::NoSignature),
+                sha256: expected,
+                info: None,
+            })
+        }
     };
-    if signed.is_some_and(|signed| signed != expected) {
+    let sums = feed.get(&signed.sums_url, "*/*", 64 << 10)?;
+    let minisig = signed
+        .minisig_url
+        .as_deref()
+        .map(|url| feed.get(url, "*/*", 4 << 10))
+        .transpose()?;
+    let bundle = signed
+        .bundle_url
+        .as_deref()
+        .map(|url| feed.get(url, "*/*", 256 << 10))
+        .transpose()?;
+    let minisig = minisig.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    let bundle = bundle.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    let trust = trust::verify_release(
+        &sums,
+        minisig.as_deref(),
+        bundle.as_deref(),
+        &release.tag,
+        trust::P2POOL_TRUSTED_KEYS,
+        trust::P2POOL_SIGSTORE.as_ref(),
+    );
+    judge(release, &sums, trust, expected, feed)
+}
+
+/// What `trust` (the verdict on the checksum file `sums`) means for
+/// `release`, whose published SHA-256 is `expected`: signed, its entry in
+/// the signed sums must be `expected` and the signed set must carry this
+/// release's `release.json` (P2Pool publishes one with every signed set, so
+/// a set without it is refused rather than installed with an unknown store
+/// format); no key to check with counts as unsigned; any other verdict is
+/// an error.
+fn judge(
+    release: &Release,
+    sums: &[u8],
+    trust: Trust,
+    expected: [u8; 32],
+    feed: &dyn Feed,
+) -> Result<Verified, String> {
+    match trust {
+        Trust::Signed { .. } | Trust::SignedSigstore { .. } => {
+            let text = std::str::from_utf8(sums)
+                .map_err(|_| "SHA256SUMS is not text; nothing was installed".to_owned())?;
+            let entry = crate::update::trust::sums_entry(text, &release.asset)
+                .map_err(|error| format!("{error}; nothing was installed"))?;
+            if entry != expected {
+                return Err(format!(
+                    "{}: its .sha256 file and the signed SHA256SUMS disagree; nothing was installed",
+                    release.asset
+                ));
+            }
+            let info = signed_info(release, text, feed)?.ok_or_else(|| {
+                "the signed SHA256SUMS lists no release.json; nothing was installed".to_owned()
+            })?;
+            Ok(Verified {
+                trust,
+                sha256: expected,
+                info: Some(info),
+            })
+        }
+        Trust::Unsigned(Unsigned::NoKey) => Ok(Verified {
+            trust,
+            sha256: expected,
+            info: None,
+        }),
+        Trust::Unsigned(why) => Err(format!(
+            "{}: {}; nothing was installed",
+            release.asset,
+            why.why()
+        )),
+    }
+}
+
+/// The `release.json` of a release whose checksum file (`sums`) is signed:
+/// `None` when the signed set does not list it. Listed, it must be the very
+/// file the signature covers and name this release's tag.
+fn signed_info(
+    release: &Release,
+    sums: &str,
+    feed: &dyn Feed,
+) -> Result<Option<ReleaseInfo>, String> {
+    const NAME: &str = "release.json";
+    let listed = match crate::update::trust::sums_entry(sums, NAME) {
+        Ok(listed) => listed,
+        Err(error) if error.contains(&format!("names no {NAME}")) => return Ok(None),
+        Err(error) => return Err(format!("{error}; nothing was installed")),
+    };
+    let url = release
+        .signed_sums
+        .as_deref()
+        .and_then(|signed| signed.release_json_url.as_deref())
+        .ok_or_else(|| {
+            format!(
+                "the signed checksums list {NAME} but the release has none; nothing was installed"
+            )
+        })?;
+    let bytes = feed.get(url, "*/*", 64 << 10)?;
+    if sha256(&bytes) != listed {
         return Err(format!(
-            "{}: its .sha256 file and the signed SHA256SUMS disagree; nothing was installed",
-            release.asset
+            "{NAME} is not the file the signed SHA256SUMS lists; nothing was installed"
         ));
     }
-    let archive = http::get(
+    let info: ReleaseInfo = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("{NAME}: {error}; nothing was installed"))?;
+    if info.tag != release.tag {
+        return Err(format!(
+            "{NAME} is for {}, not {}: the signed set does not belong to this release; \
+             nothing was installed",
+            info.tag, release.tag
+        ));
+    }
+    Ok(Some(info))
+}
+
+/// Downloads `release`'s archive, installs it if it is the file `verified`
+/// vouches for, and records whether it is signed and its store format.
+pub fn install_verified(
+    home: &Path,
+    release: &Release,
+    verified: &Verified,
+    feed: &dyn Feed,
+) -> Result<Installed, String> {
+    let archive = feed.get(
         &release.asset_url,
         "application/octet-stream",
         ARCHIVE_LIMIT,
-        TIMEOUT,
-    )?
-    .ok(&release.asset)?;
-    let mut installed = install_archive(home, &release.tag, &release.asset, &archive, expected)?;
-    if signed.is_some() {
-        installed.signed = true;
+    )?;
+    let mut installed = install_archive(
+        home,
+        &release.tag,
+        &release.asset,
+        &archive,
+        verified.sha256,
+    )?;
+    let signed = verified.trust.is_signed();
+    let store_format = verified.info.as_ref().map(|info| info.store_format);
+    if signed || store_format.is_some() {
+        installed.signed = signed;
+        installed.store_format = store_format;
         save(home, &installed)?;
     }
     Ok(installed)
-}
-
-/// The archive's SHA-256 from a signed checksum file: `None` when no key
-/// is compiled in for P2Pool (it then counts as unsigned); an error when
-/// the signature does not verify, so such a release is never installed.
-pub(crate) fn signed_checksum(
-    sums: &[u8],
-    signature: &str,
-    asset: &str,
-    keys: &[&str],
-) -> Result<Option<[u8; 32]>, String> {
-    use crate::update::trust::{self, Trust};
-    match trust::verify(sums, Some(signature), keys) {
-        Trust::Signed { .. } | Trust::SignedSigstore { .. } => {
-            let sums = std::str::from_utf8(sums).map_err(|_| "SHA256SUMS is not text")?;
-            trust::sums_entry(sums, asset).map(Some)
-        }
-        Trust::Unsigned(trust::Unsigned::NoKey) => Ok(None),
-        Trust::Unsigned(why) => Err(format!("{asset}: {}; nothing was installed", why.why())),
-    }
 }
 
 /// The SHA-256 a `.sha256` file publishes: `HEX`, `HEX  NAME` or
@@ -405,6 +573,7 @@ pub fn install_archive(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs()),
         signed: false,
+        store_format: None,
         previous,
     };
     save(home, &record)?;
@@ -506,6 +675,13 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
+    /// False where P2Pool publishes no archive for this platform (Windows
+    /// ARM64, macOS x86_64). Tests that check for, download or install a
+    /// release return early there: the code they test cannot run.
+    pub(crate) fn p2pool_ships_here() -> bool {
+        asset_name().is_some()
+    }
+
     fn asset(name: &str) -> serde_json::Value {
         json!({ "name": name, "browser_download_url": format!("https://example.test/{name}") })
     }
@@ -547,6 +723,7 @@ pub(crate) mod tests {
             sha256: "CD".repeat(32),
             installed_at: 0,
             signed: false,
+            store_format: None,
             previous: None,
         };
         assert_eq!(
@@ -592,8 +769,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_signed_checksum_file_is_used_only_with_a_key_and_must_verify() {
-        use crate::update::trust::tests::{KEY, SIGNATURE, SIGNED};
+    fn a_minisign_signature_counts_only_with_a_key_in_the_build() {
         let zip = "p2poolv2_node-x86_64-pc-windows-msvc.zip";
         let list = json!([{ "tag_name": "v0.0.3", "published_at": "2026-12-01T00:00:00Z",
             "assets": [asset(zip), asset(&format!("{zip}.sha256")),
@@ -601,23 +777,48 @@ pub(crate) mod tests {
         let release = newest(&list, zip).unwrap();
         assert_eq!(
             release.signed_sums.as_deref(),
-            Some(&(
-                "https://example.test/SHA256SUMS".into(),
-                "https://example.test/SHA256SUMS.minisig".into()
-            ))
+            Some(&SignedSums {
+                sums_url: "https://example.test/SHA256SUMS".into(),
+                minisig_url: Some("https://example.test/SHA256SUMS.minisig".into()),
+                bundle_url: None,
+                release_json_url: None,
+            })
         );
-        // No P2Pool key in this build: the checksum-only behaviour stays.
+        // No P2Pool minisign key in this build: this one is not signed.
         assert!(!release.may_be_signed());
-        assert_eq!(signed_checksum(b"anything", SIGNATURE, zip, &[]), Ok(None));
-        // With a key, a signature that does not verify installs nothing.
-        assert!(signed_checksum(b"other sums", SIGNATURE, zip, &[KEY])
-            .unwrap_err()
-            .contains("nothing was installed"));
-        // A verified file must name the archive (this one, the signed test
-        // vector, names none).
-        assert!(signed_checksum(SIGNED, SIGNATURE, zip, &[KEY])
-            .unwrap_err()
-            .contains("names no"));
+    }
+
+    #[test]
+    fn newest_finds_the_sigstore_bundle_and_release_json_beside_sha256sums() {
+        let zip = "p2poolv2_node-x86_64-pc-windows-msvc.zip";
+        let list = json!([{ "tag_name": "v0.0.3", "published_at": "2026-12-01T00:00:00Z",
+            "assets": [asset(zip), asset(&format!("{zip}.sha256")),
+                       asset("SHA256SUMS.txt"), asset("SHA256SUMS.txt.sigstore.json"),
+                       asset("release.json")] }]);
+        let release = newest(&list, zip).unwrap();
+        let signed = release.signed_sums.as_deref().unwrap();
+        assert_eq!(signed.sums_url, "https://example.test/SHA256SUMS.txt");
+        assert_eq!(
+            signed.bundle_url,
+            Some("https://example.test/SHA256SUMS.txt.sigstore.json".into())
+        );
+        assert_eq!(signed.minisig_url, None);
+        assert_eq!(
+            signed.release_json_url,
+            Some("https://example.test/release.json".into())
+        );
+        assert!(release.may_be_signed());
+    }
+
+    #[test]
+    fn a_sums_file_with_no_signature_beside_it_is_not_signed() {
+        let zip = "p2poolv2_node-x86_64-pc-windows-msvc.zip";
+        let list = json!([{ "tag_name": "v0.0.3", "published_at": "2026-12-01T00:00:00Z",
+            "assets": [asset(zip), asset(&format!("{zip}.sha256")),
+                       asset("SHA256SUMS.txt"), asset("release.json")] }]);
+        let release = newest(&list, zip).unwrap();
+        assert_eq!(release.signed_sums, None);
+        assert!(!release.may_be_signed());
     }
 
     #[test]
@@ -724,6 +925,406 @@ pub(crate) mod tests {
         assert_eq!(three.previous.as_deref().unwrap().binary, one.binary);
         let back = rollback(&home).unwrap();
         assert_eq!(std::fs::read(&back.binary).unwrap(), b"alpha build one");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    use super::super::feed::tests::FakeFeed;
+    use super::super::feed::FeedError;
+
+    const SUMS_URL: &str = "https://example.test/SHA256SUMS.txt";
+    const BUNDLE_URL: &str = "https://example.test/SHA256SUMS.txt.sigstore.json";
+    const RELEASE_JSON_URL: &str = "https://example.test/release.json";
+
+    pub(crate) fn feed_release(digest: Option<[u8; 32]>, signed: bool) -> Release {
+        let name = asset_name().unwrap_or("p2poolv2_node.tar.xz");
+        Release {
+            tag: "v0.0.2".into(),
+            published_at: String::new(),
+            prerelease: true,
+            asset: name.into(),
+            asset_url: format!("https://example.test/{name}"),
+            sha256_url: format!("https://example.test/{name}.sha256"),
+            digest,
+            signed_sums: signed.then(|| {
+                Box::new(SignedSums {
+                    sums_url: SUMS_URL.into(),
+                    minisig_url: None,
+                    bundle_url: Some(BUNDLE_URL.into()),
+                    release_json_url: Some(RELEASE_JSON_URL.into()),
+                })
+            }),
+        }
+    }
+
+    /// P2Pool's release v0.0.1-alpha as its signing workflow
+    /// (release-sign.yml) published it: the checksum file, its keyless
+    /// Sigstore bundle and release.json, byte for byte.
+    pub(crate) const REAL_TAG: &str = "v0.0.1-alpha";
+    pub(crate) const REAL_SUMS: &[u8] = include_bytes!("testdata/v0.0.1-alpha-SHA256SUMS.txt");
+    pub(crate) const REAL_BUNDLE: &[u8] =
+        include_bytes!("testdata/v0.0.1-alpha-SHA256SUMS.txt.sigstore.json");
+    pub(crate) const REAL_RELEASE_JSON: &[u8] =
+        include_bytes!("testdata/v0.0.1-alpha-release.json");
+    /// An archive the real checksum file lists.
+    const REAL_ASSET: &str = "p2poolv2_node-x86_64-unknown-linux-gnu.tar.xz";
+
+    /// The real release with its archive `asset`, at example URLs.
+    fn real_release(asset: &str) -> Release {
+        Release {
+            tag: REAL_TAG.into(),
+            asset: asset.into(),
+            asset_url: format!("https://example.test/{asset}"),
+            sha256_url: format!("https://example.test/{asset}.sha256"),
+            ..feed_release(None, true)
+        }
+    }
+
+    /// A feed with the real signed set (the checksum file as `sums`) and
+    /// the archive's `.sha256` taken from its line in the real sums.
+    fn real_feed(release: &Release, sums: &[u8]) -> FakeFeed {
+        let entry = crate::update::trust::sums_entry(
+            std::str::from_utf8(REAL_SUMS).unwrap(),
+            &release.asset,
+        )
+        .unwrap();
+        FakeFeed::new()
+            .with(
+                &release.sha256_url,
+                format!("{}  {}\n", hex::encode(entry), release.asset),
+            )
+            .with(SUMS_URL, sums)
+            .with(BUNDLE_URL, REAL_BUNDLE)
+            .with(RELEASE_JSON_URL, REAL_RELEASE_JSON)
+    }
+
+    // What: the real signed P2Pool release set verifies under P2Pool's
+    // pinned Sigstore policy, offline, and its release.json reads.
+    // Why: a fixture cannot fake a Sigstore bundle; this is the release
+    // every Pickaxe installs by itself.
+    // Look here if: P2POOL_SIGSTORE, the bundle check or release.json
+    // reading changes.
+    #[test]
+    fn the_real_p2pool_release_set_verifies_and_reads_release_json() {
+        let release = real_release(REAL_ASSET);
+        let feed = real_feed(&release, REAL_SUMS);
+        let verified = verify_with(&release, &feed).unwrap();
+        assert_eq!(
+            verified.trust,
+            Trust::SignedSigstore {
+                identity: "https://github.com/CyberAshven/BitcoinCash-p2poolv2/.github/workflows/release-sign.yml@refs/heads/main".into()
+            }
+        );
+        let info = verified.info.unwrap();
+        assert_eq!(info.tag, REAL_TAG);
+        let json: serde_json::Value = serde_json::from_slice(REAL_RELEASE_JSON).unwrap();
+        assert_eq!(
+            u64::from(info.store_format),
+            json["store_format"].as_u64().unwrap()
+        );
+        assert_eq!(info.min_pickaxe, None);
+    }
+
+    // What: one changed hex digit in another archive's line of the real
+    // checksum file breaks the signature, and nothing installs.
+    // Look here if: a tampered checksum file verifies.
+    #[test]
+    fn a_changed_byte_in_the_real_sums_file_is_refused() {
+        let release = real_release(REAL_ASSET);
+        let mut sums = REAL_SUMS.to_vec();
+        assert!(!std::str::from_utf8(&sums)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(REAL_ASSET));
+        sums[0] = if sums[0] == b'0' { b'1' } else { b'0' };
+        let feed = real_feed(&release, &sums);
+        let error = verify_with(&release, &feed).unwrap_err();
+        assert!(error.contains(Unsigned::BadSignature.why()), "{error}");
+        assert!(error.contains("nothing was installed"), "{error}");
+    }
+
+    #[test]
+    fn an_unsigned_release_verifies_on_its_published_sha256_and_reads_no_release_json() {
+        let release = feed_release(Some([0xab; 32]), false);
+        let feed = FakeFeed::new()
+            .with(
+                &release.sha256_url,
+                format!("{}  {}\n", "ab".repeat(32), release.asset),
+            )
+            .with(RELEASE_JSON_URL, r#"{"tag":"v0.0.2","store_format":14}"#);
+        let verified = verify_with(&release, &feed).unwrap();
+        assert_eq!(verified.trust, Trust::Unsigned(Unsigned::NoSignature));
+        assert_eq!(verified.sha256, [0xab; 32]);
+        assert_eq!(verified.info, None);
+        assert_eq!(feed.requests(), vec![release.sha256_url.clone()]);
+    }
+
+    #[test]
+    fn a_bundle_that_is_not_json_stops_the_install() {
+        let release = feed_release(None, true);
+        let feed = FakeFeed::new()
+            .with(&release.sha256_url, "ab".repeat(32))
+            .with(
+                SUMS_URL,
+                format!("{}  {}\n", "ab".repeat(32), release.asset),
+            )
+            .with(BUNDLE_URL, "this is not a bundle");
+        let error = verify_with(&release, &feed).unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+    }
+
+    #[test]
+    fn the_signed_verdict_must_match_the_published_sha256_and_the_signed_entry() {
+        let release = feed_release(None, true);
+        let sums = |hash: &str| format!("{hash}  {}\n", release.asset);
+        let signed = || Trust::SignedSigstore {
+            identity: "workflow".into(),
+        };
+        let judged = |trust: Trust, sums: String| {
+            judge(
+                &release,
+                sums.as_bytes(),
+                trust,
+                [0xab; 32],
+                &FakeFeed::new(),
+            )
+        };
+        let json = r#"{"tag":"v0.0.2","store_format":14}"#;
+        let listed = |sums: String| {
+            format!(
+                "{sums}{}  release.json\n",
+                hex::encode(sha256(json.as_bytes()))
+            )
+        };
+        let verified = judge(
+            &release,
+            listed(sums(&"ab".repeat(32))).as_bytes(),
+            signed(),
+            [0xab; 32],
+            &FakeFeed::new().with(RELEASE_JSON_URL, json),
+        )
+        .unwrap();
+        assert_eq!(verified.sha256, [0xab; 32]);
+        assert_eq!(verified.trust, signed());
+        assert_eq!(verified.info.unwrap().store_format, 14);
+        // A signed set without release.json.
+        let error = judged(signed(), sums(&"ab".repeat(32))).unwrap_err();
+        assert!(error.contains("lists no release.json"), "{error}");
+        // One byte off in the signed entry.
+        let error = judged(signed(), sums(&format!("{}ac", "ab".repeat(31)))).unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+        // The archive is not in the signed sums.
+        let error = judged(signed(), format!("{}  other.zip\n", "ab".repeat(32))).unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+        // Sums that are not text.
+        let error = judge(
+            &release,
+            &[0xff, 0xfe],
+            signed(),
+            [0xab; 32],
+            &FakeFeed::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+        // A bad signature installs nothing; no key to check with is unsigned.
+        let error = judged(
+            Trust::Unsigned(Unsigned::BadSignature),
+            sums(&"ab".repeat(32)),
+        )
+        .unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+        let verified = judged(Trust::Unsigned(Unsigned::NoKey), sums(&"00".repeat(32))).unwrap();
+        assert_eq!(verified.trust, Trust::Unsigned(Unsigned::NoKey));
+        assert_eq!(verified.info, None);
+    }
+
+    #[test]
+    fn the_signed_verdict_reads_release_json_through_the_feed() {
+        let release = feed_release(None, true);
+        let json = r#"{"tag":"v0.0.2","store_format":14}"#;
+        let sums = format!(
+            "{}  {}\n{}  release.json\n",
+            "ab".repeat(32),
+            release.asset,
+            hex::encode(sha256(json.as_bytes()))
+        );
+        let feed = FakeFeed::new().with(RELEASE_JSON_URL, json);
+        let trust = Trust::SignedSigstore {
+            identity: "workflow".into(),
+        };
+        let verified = judge(&release, sums.as_bytes(), trust, [0xab; 32], &feed).unwrap();
+        assert_eq!(verified.info.unwrap().store_format, 14);
+    }
+
+    #[test]
+    fn sums_without_a_signature_beside_them_are_unsigned_and_never_fetched() {
+        let mut release = feed_release(None, true);
+        release.signed_sums.as_mut().unwrap().bundle_url = None;
+        assert!(!release.may_be_signed());
+        let feed = FakeFeed::new().with(&release.sha256_url, "ab".repeat(32));
+        let verified = verify_with(&release, &feed).unwrap();
+        assert_eq!(verified.trust, Trust::Unsigned(Unsigned::NoKey));
+        assert_eq!(verified.sha256, [0xab; 32]);
+        assert_eq!(feed.requests(), vec![release.sha256_url.clone()]);
+    }
+
+    #[test]
+    fn the_sha256_file_and_githubs_digest_disagreeing_stops_the_install() {
+        let release = feed_release(Some([0xcd; 32]), false);
+        let feed = FakeFeed::new().with(&release.sha256_url, "ab".repeat(32));
+        let error = verify_with(&release, &feed).unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_download_is_an_error_naming_the_cause() {
+        let release = feed_release(None, false);
+        let feed =
+            FakeFeed::new().with_error(&release.sha256_url, FeedError::Failed("proxy down".into()));
+        let error = verify_with(&release, &feed).unwrap_err();
+        assert!(error.contains("proxy down"), "{error}");
+    }
+
+    #[test]
+    fn the_signed_set_must_carry_this_releases_release_json() {
+        let release = feed_release(None, true);
+        let good = r#"{"tag":"v0.0.2","store_format":14,"min_pickaxe":"0.0.9","extra":1}"#;
+        let sums = |json: &str| {
+            format!(
+                "{}  {}\n{}  release.json\n",
+                "ab".repeat(32),
+                release.asset,
+                hex::encode(sha256(json.as_bytes()))
+            )
+        };
+        let read = |json: &str, listed: &str| {
+            let feed = FakeFeed::new().with(RELEASE_JSON_URL, json);
+            signed_info(&release, &sums(listed), &feed)
+        };
+        let info = read(good, good).unwrap().unwrap();
+        assert_eq!(info.tag, "v0.0.2");
+        assert_eq!(info.store_format, 14);
+        assert_eq!(info.min_pickaxe.as_deref(), Some("0.0.9"));
+        // A release.json that is not the signed one.
+        let error = read(good, "{}").unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+        // A signed release.json of another release.
+        let other = r#"{"tag":"v0.0.1","store_format":14}"#;
+        let error = read(other, other).unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+        // Not listed in the signed sums: no info, no error.
+        let feed = FakeFeed::new();
+        let plain = format!("{}  {}\n", "ab".repeat(32), release.asset);
+        assert_eq!(signed_info(&release, &plain, &feed), Ok(None));
+        assert!(feed.requests().is_empty());
+    }
+
+    #[test]
+    fn install_verified_records_signed_and_the_store_format() {
+        let home = super::super::test_dir("verified");
+        let release = feed_release(None, true);
+        let bytes = archive(&[(BINARY, b"node signed")]);
+        let feed = FakeFeed::new().with(&release.asset_url, bytes.clone());
+        let verified = Verified {
+            trust: Trust::SignedSigstore {
+                identity: "workflow".into(),
+            },
+            sha256: sha256(&bytes),
+            info: Some(ReleaseInfo {
+                tag: "v0.0.2".into(),
+                store_format: 14,
+                min_pickaxe: None,
+            }),
+        };
+        let installed = install_verified(&home, &release, &verified, &feed).unwrap();
+        assert!(installed.signed);
+        assert_eq!(installed.store_format, Some(14));
+        assert_eq!(super::installed(&home).unwrap().unwrap(), installed);
+        // A download that is not the verified archive installs nothing more.
+        let feed = FakeFeed::new().with(&release.asset_url, "swapped");
+        let error = install_verified(&home, &release, &verified, &feed).unwrap_err();
+        assert!(error.contains("nothing was installed"), "{error}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn an_unsigned_install_records_no_signature_and_no_store_format() {
+        let home = super::super::test_dir("unsigned-install");
+        let release = feed_release(None, false);
+        let bytes = archive(&[(BINARY, b"node")]);
+        let feed = FakeFeed::new().with(&release.asset_url, bytes.clone());
+        let verified = Verified {
+            trust: Trust::Unsigned(Unsigned::NoSignature),
+            sha256: sha256(&bytes),
+            info: None,
+        };
+        let installed = install_verified(&home, &release, &verified, &feed).unwrap();
+        assert!(!installed.signed);
+        assert_eq!(installed.store_format, None);
+        let text = std::fs::read_to_string(home.join("installed.json")).unwrap();
+        assert!(
+            !text.contains("store_format") && !text.contains("\"signed\""),
+            "{text}"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn an_older_installed_json_without_store_format_still_reads() {
+        let old = r#"{"tag":"v1","binary":"/x/p2poolv2","sha256":"ab","installed_at":3}"#;
+        let record: Installed = serde_json::from_str(old).unwrap();
+        assert_eq!(record.store_format, None);
+        let newer = r#"{"tag":"v1","binary":"/x","sha256":"ab","installed_at":3,"future":true}"#;
+        assert!(serde_json::from_str::<Installed>(newer).is_ok());
+    }
+
+    #[test]
+    fn check_with_reads_the_list_and_fetches_the_sha256_for_a_rebuilt_tag() {
+        if !p2pool_ships_here() {
+            return;
+        }
+        let home = super::super::test_dir("check-with");
+        let name = asset_name().unwrap_or("p2poolv2_node.tar.xz");
+        let list = json!([{ "tag_name": "v0.0.1-alpha", "published_at": "2026-12-01T00:00:00Z",
+            "assets": [asset(name), asset(&format!("{name}.sha256"))] }]);
+        let sha_url = format!("https://example.test/{name}.sha256");
+        let feed = FakeFeed::new()
+            .with(RELEASES, list.to_string())
+            .with(&sha_url, "cd".repeat(32));
+        // Nothing installed: available, and the .sha256 is not read.
+        assert!(matches!(
+            check_with(&home, &feed).unwrap(),
+            Check::Available { current: None, .. }
+        ));
+        assert_eq!(feed.requests(), vec![RELEASES.to_string()]);
+        // The same tag installed with another build: available again.
+        save(
+            &home,
+            &Installed {
+                tag: "v0.0.1-alpha".into(),
+                binary: "x".into(),
+                sha256: "ab".repeat(32),
+                installed_at: 0,
+                signed: false,
+                store_format: None,
+                previous: None,
+            },
+        )
+        .unwrap();
+        match check_with(&home, &feed).unwrap() {
+            Check::Available { release, .. } => assert_eq!(release.digest, Some([0xcd; 32])),
+            other => panic!("{other:?}"),
+        }
+        // A rate limit comes through as one.
+        let limited = FakeFeed::new().with_error(
+            RELEASES,
+            FeedError::RateLimited(std::time::Duration::from_secs(90)),
+        );
+        assert_eq!(
+            check_with(&home, &limited).unwrap_err(),
+            FeedError::RateLimited(std::time::Duration::from_secs(90))
+        );
         std::fs::remove_dir_all(home).unwrap();
     }
 

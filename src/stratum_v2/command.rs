@@ -38,6 +38,19 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// Set by the P2Pool service (`service::run`), whose stdout carries only
+/// its own status lines: the server then writes its start line to stderr
+/// and its status only to the status file.
+static STDOUT_FOR_STATUS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn keep_stdout_for_status() {
+    STDOUT_FOR_STATUS.store(true, Ordering::Relaxed);
+}
+
+fn stdout_kept_for_status() -> bool {
+    STDOUT_FOR_STATUS.load(Ordering::Relaxed)
+}
+
 /// Runs a `stratum-v2` command. `profile` names the setup profile a server
 /// started from (a donation changed on its Advanced page is
 /// saved there too). A server shows in the view `view::show_servers_in`
@@ -625,9 +638,9 @@ fn serve(
     let pool_address = (!pools.is_empty()).then(|| match &own_p2pool {
         Some(own) if pool_mode => format!(
             "your P2Pool ({}; each miner under their own address)",
-            own.tag
+            own.tag()
         ),
-        Some(own) => format!("your P2Pool node ({})", own.tag),
+        Some(own) => format!("your P2Pool node ({})", own.tag()),
         None => pools
             .iter()
             .map(|pool| pool.address.as_str())
@@ -928,7 +941,11 @@ fn serve(
             if let Some(host) = &host_shown {
                 started["host_fee"] = serde_json::json!(host.to_string());
             }
-            println!("{started}");
+            if stdout_kept_for_status() {
+                eprintln!("{started}");
+            } else {
+                println!("{started}");
+            }
         }
         let mut device_offset = 0usize;
         let mut setting_error = None;
@@ -1361,7 +1378,9 @@ fn serve(
                 }
                 thread::sleep(VIEW_INTERVAL);
             } else {
-                println!("{status}");
+                if !stdout_kept_for_status() {
+                    println!("{status}");
+                }
                 thread::sleep(Duration::from_secs(1));
             }
         }
@@ -1410,6 +1429,8 @@ fn serve(
 fn check_pool_flags(action: &StratumV2Command) -> Result<(), String> {
     let StratumV2Command::Serve {
         own_p2pool,
+        service,
+        sv1_listen,
         public,
         fallback_pool,
         pool_fee_mode,
@@ -1422,6 +1443,14 @@ fn check_pool_flags(action: &StratumV2Command) -> Result<(), String> {
     else {
         return Ok(());
     };
+    // The service takes its ports from the saved ASIC setup.
+    if *own_p2pool && sv1_listen.is_none() && !service {
+        return Err(
+            "--own-p2pool needs --sv1-listen, where SV1 devices connect (such as \
+             0.0.0.0:3333)"
+                .into(),
+        );
+    }
     if pool_tag.is_some() && !upstream.is_empty() && job_declaration.is_none() {
         return Err(
             "--pool-tag with --upstream needs --job-declaration: without it the pool builds \
@@ -2925,7 +2954,7 @@ fn unix_now() -> u64 {
 
 /// Where the server saves its status for `stratum-v2 watch`: beside the
 /// config, like the authority key and the block journal.
-fn status_path(config_path: &Path) -> PathBuf {
+pub(crate) fn status_path(config_path: &Path) -> PathBuf {
     config_path.with_extension("sv2-status.json")
 }
 
@@ -4132,6 +4161,26 @@ mod tests {
             Some(crate::cli::Commands::StratumV2 { command }) => command,
             _ => panic!("not a stratum-v2 command"),
         }
+    }
+
+    // What: --own-p2pool without --sv1-listen is refused, except for the
+    // service, which takes its ports from the saved ASIC setup.
+    // Look here if: the service's command line or check_pool_flags change.
+    #[test]
+    fn own_p2pool_without_sv1_listen_is_refused_unless_service() {
+        let parse = |args: &[&str]| match <crate::cli::Cli as clap::Parser>::try_parse_from(
+            ["pickaxe", "stratum-v2", "serve"].iter().chain(args),
+        )
+        .unwrap()
+        .command
+        {
+            Some(crate::cli::Commands::StratumV2 { command }) => command,
+            _ => panic!("not a stratum-v2 command"),
+        };
+        let error = check_pool_flags(&parse(&["--own-p2pool"])).unwrap_err();
+        assert!(error.contains("--sv1-listen"), "{error}");
+        check_pool_flags(&parse(&["--own-p2pool", "--service"])).unwrap();
+        check_pool_flags(&parse(&["--own-p2pool", "--sv1-listen", "0.0.0.0:3333"])).unwrap();
     }
 
     // The operator's settings and what P2Pool cannot do
