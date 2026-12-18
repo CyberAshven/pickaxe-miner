@@ -675,6 +675,13 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
+    /// False where P2Pool publishes no archive for this platform (Windows
+    /// ARM64, macOS x86_64). Tests that check for, download or install a
+    /// release return early there: the code they test cannot run.
+    pub(crate) fn p2pool_ships_here() -> bool {
+        asset_name().is_some()
+    }
+
     fn asset(name: &str) -> serde_json::Value {
         json!({ "name": name, "browser_download_url": format!("https://example.test/{name}") })
     }
@@ -1274,6 +1281,9 @@ pub(crate) mod tests {
 
     #[test]
     fn check_with_reads_the_list_and_fetches_the_sha256_for_a_rebuilt_tag() {
+        if !p2pool_ships_here() {
+            return;
+        }
         let home = super::super::test_dir("check-with");
         let name = asset_name().unwrap_or("p2poolv2_node.tar.xz");
         let list = json!([{ "tag_name": "v0.0.1-alpha", "published_at": "2026-12-01T00:00:00Z",

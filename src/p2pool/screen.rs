@@ -814,6 +814,9 @@ pub(crate) mod tests {
 
     #[test]
     fn prepare_leaves_an_unsigned_newer_release_on_offer_with_auto_update_on() {
+        if !crate::p2pool::release::tests::p2pool_ships_here() {
+            return;
+        }
         let home = crate::p2pool::test_dir("prepare-unsigned");
         let name = release::asset_name().unwrap_or("p2poolv2_node.tar.xz");
         let old = archive(&[(release::BINARY, b"node one")]);
@@ -934,6 +937,9 @@ pub(crate) mod tests {
 
     #[test]
     fn prepare_refuses_to_install_an_unsigned_first_p2pool_by_itself() {
+        if !crate::p2pool::release::tests::p2pool_ships_here() {
+            return;
+        }
         let home = crate::p2pool::test_dir("prepare-first");
         let new = archive(&[(release::BINARY, b"node two")]);
         let feed = unsigned_feed("v0.0.2", &new);

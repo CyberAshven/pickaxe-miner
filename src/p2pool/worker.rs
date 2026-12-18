@@ -670,6 +670,9 @@ pub(crate) mod tests {
     // Look here if: replace runs before installed.json names the new tag.
     #[test]
     fn a_signed_release_is_downloaded_beside_the_running_one_then_swapped() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
         let s = setup("worker-swap", |feed| feed);
         let (state, wait) = tick(&s.ctx, UpdateState::default(), 1000);
         let replaced = s.target.replaced();
@@ -708,6 +711,9 @@ pub(crate) mod tests {
     // Look here if: replace was called or installed.json changed.
     #[test]
     fn a_failed_download_leaves_the_running_version_untouched() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
         let s = setup("worker-dropped", |feed| {
             feed.with_error(
                 &url(asset()),
@@ -746,6 +752,9 @@ pub(crate) mod tests {
     // Look here if: the rollback fires at 119 s, or the store is missing.
     #[test]
     fn no_answer_rolls_back_to_the_previous_version_and_restores_the_store() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
         let s = setup("worker-rollback", |feed| feed);
         let store = s.ctx.store.clone();
         std::fs::create_dir_all(&store).unwrap();
@@ -803,6 +812,9 @@ pub(crate) mod tests {
     // Look here if: the store stays aside or installed.json names v0.0.2.
     #[test]
     fn a_new_build_the_slot_cannot_start_leaves_the_running_one_and_its_store() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
         let s = setup("worker-replace-fails", |feed| feed);
         let store = s.ctx.store.clone();
         std::fs::create_dir_all(&store).unwrap();
@@ -843,6 +855,9 @@ pub(crate) mod tests {
     // Look here if: the feed saw a request.
     #[test]
     fn turning_auto_update_off_stops_the_next_check() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
         let s = setup("worker-off", |feed| feed);
         Settings {
             auto_update: false,
@@ -878,6 +893,9 @@ pub(crate) mod tests {
     // minutes for its first check, or dropping takes seconds.
     #[test]
     fn the_first_check_comes_once_p2pool_answers_then_every_ten_minutes() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
         let s = setup("worker-first", |feed| feed);
         let feed = Arc::new(unsigned_feed("v0.0.1", &s.old));
         let ctx = context(&s.home, s.target.clone(), feed.clone());
@@ -954,6 +972,9 @@ pub(crate) mod tests {
     // Look here if: the report says rolled back, or the reason is missing.
     #[test]
     fn a_rollback_that_cannot_run_says_why() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
         let s = setup("worker-rollback-fails", |feed| feed);
         let (state, _) = tick(&s.ctx, UpdateState::default(), 1000);
         s.target.answered.store(false, Ordering::SeqCst);
@@ -1036,6 +1057,9 @@ pub(crate) mod tests {
     // Look here if: the archive was fetched or replace was called.
     #[test]
     fn nothing_installs_when_the_check_or_the_signature_fails_or_pickaxe_is_too_old() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
         let s = setup("worker-refused", |feed| feed);
         let offline = Arc::new(FakeFeed::new());
         let ctx = context(&s.home, s.target.clone(), offline);
@@ -1065,6 +1089,9 @@ pub(crate) mod tests {
     // Look here if: the feed saw a request while nothing answered.
     #[test]
     fn nothing_is_checked_while_the_running_p2pool_does_not_answer() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
         let s = setup("worker-not-serving", |feed| feed);
         s.target.answered.store(false, Ordering::SeqCst);
         let (state, wait) = tick(&s.ctx, UpdateState::default(), 1000);
@@ -1155,6 +1182,9 @@ pub(crate) mod tests {
     // installed.json names v0.0.2.
     #[test]
     fn a_stopped_worker_starts_no_install_and_no_swap() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
         let s = setup("worker-stopped", |feed| feed);
         let before = std::fs::read(s.home.join("installed.json")).unwrap();
         let stopped = AtomicBool::new(true);
@@ -1201,6 +1231,9 @@ pub(crate) mod tests {
     // Look here if: the drop takes the feed's whole delay.
     #[test]
     fn dropping_the_worker_does_not_wait_for_a_hanging_check() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
         let s = setup("worker-hang", |feed| feed);
         let feed = Arc::new(HookFeed {
             inner: s.feed.clone(),
@@ -1227,6 +1260,9 @@ pub(crate) mod tests {
     // Look here if: the wait is shorter than the interval.
     #[test]
     fn a_rate_limit_waits_as_asked_but_never_less_than_the_interval() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
         let s = setup("worker-limited", |feed| feed);
         for (asked, waits) in [(3600, 3600), (601, 601), (599, 600), (60, 600)] {
             let feed = Arc::new(FakeFeed::new().with_error(
