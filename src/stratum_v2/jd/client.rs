@@ -2637,8 +2637,8 @@ mod tests {
             previous_hash: [3; 32],
             value: 1_000,
             head: vec![0x01, 0x65],
-            // 400 bytes of two-byte characters.
-            operator_name: "é".repeat(200),
+            // 300 printable ASCII characters around one that is not.
+            operator_name: format!("{}é{}", "a".repeat(200), "b".repeat(100)),
             node_subversion: String::new(),
             extranonce: 16,
             min_time: 1_700_000_000,
@@ -2649,7 +2649,7 @@ mod tests {
         let name = RequestPayoutOutputs::decode(sent.payload())
             .unwrap()
             .operator_name;
-        assert_eq!(name, "é".repeat(127));
+        assert_eq!(name, format!("{}{}", "a".repeat(200), "b".repeat(55)));
         assert_eq!(
             work.receive(&mut error(7, STALE_PAYOUT_OUTPUTS), 1),
             Ok(Some(false))
