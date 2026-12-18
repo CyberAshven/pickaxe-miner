@@ -238,7 +238,7 @@ pub fn run(cfg: &RuntimeConfig, config_path: &Path, saved: Option<&SavedConfig>)
     let waiting = update::at_start(config_path, false);
     let home = crate::p2pool::home(config_path);
     if let Some(holder) = owner::busy(&home) {
-        eprintln!("{}", owner::TakeError::Busy(holder).message());
+        log(owner::TakeError::Busy(holder).message());
         return ServiceExit::Busy;
     }
     let action = service_action(
@@ -258,9 +258,10 @@ pub fn run(cfg: &RuntimeConfig, config_path: &Path, saved: Option<&SavedConfig>)
             .name("pickaxe-service-stdin".into())
             .spawn(move || {
                 read_to_end(std::io::stdin().lock());
-                eprintln!("stdin closed: stopping");
+                // Stop first: a node that died closed stderr too.
                 stopping.store(true, Ordering::SeqCst);
                 crate::session_control::request_stop();
+                log("stdin closed: stopping");
             });
     }
     let updater = update::start_every(config_path, true, waiting, update::SERVICE_CHECK_EVERY);
@@ -270,9 +271,9 @@ pub fn run(cfg: &RuntimeConfig, config_path: &Path, saved: Option<&SavedConfig>)
         ready_at_start && update::blocked(config_path).is_some(),
     );
     if !may_restart {
-        eprintln!(
+        log(
             "the installed Pickaxe update did not take this program's place at the start; \
-             it is tried again at the next start"
+             it is tried again at the next start",
         );
     }
     let updated = Arc::new(AtomicBool::new(false));
@@ -305,6 +306,18 @@ pub fn run(cfg: &RuntimeConfig, config_path: &Path, saved: Option<&SavedConfig>)
         Err(_) if owner::busy(&home).is_some() => ServiceExit::Busy,
         Err(error) => ServiceExit::Failed(error),
     }
+}
+
+/// One line on stderr. A closed stderr (the node died) is ignored rather
+/// than a panic, so the service still stops when its stdin closes.
+fn log(line: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// Whether a stop was asked for: stdin closed, an update restart, or a
+/// signal (SIGTERM, Ctrl+C) that reached the running server.
+fn stop_asked(stopping: &AtomicBool) -> bool {
+    stopping.load(Ordering::SeqCst) || crate::session_control::stop_signalled()
 }
 
 /// Reads until the end of input or an error, which both mean the node
@@ -347,7 +360,7 @@ impl Watch {
             let status = self.status(&pickaxe);
             if shown.as_ref() != Some(&status) || printed.elapsed() >= STATUS_EVERY {
                 if let Some(event) = event(shown.as_ref(), &status) {
-                    eprintln!("{event}");
+                    log(event);
                 }
                 let mut stdout = std::io::stdout().lock();
                 let _ = writeln!(stdout, "{}", status_line(&status));
@@ -365,14 +378,16 @@ impl Watch {
                 return;
             }
             if let Some(updater) = self.restart {
+                // A service already stopping exits as asked, never 75.
                 if !self.updated.load(Ordering::SeqCst)
+                    && !stop_asked(&self.stopping)
                     && updater.is_ready()
                     && looked.is_none_or(|at| at.elapsed() >= BLOCKED_EVERY)
                 {
                     looked = Some(Instant::now());
                     let blocked = update::blocked(&self.config_path);
                     if exit_for_update(true, blocked.as_deref()) {
-                        eprintln!("a new Pickaxe is installed: restarting into it");
+                        log("a new Pickaxe is installed: restarting into it");
                         self.updated.store(true, Ordering::SeqCst);
                         self.stopping.store(true, Ordering::SeqCst);
                         crate::session_control::request_stop();
@@ -400,7 +415,7 @@ impl Watch {
             pickaxe: pickaxe.to_owned(),
             p2pool,
             signed,
-            state: state_of(own.as_ref(), self.stopping.load(Ordering::SeqCst)),
+            state: state_of(own.as_ref(), stop_asked(&self.stopping)),
             auto_update,
             last_update: match &own {
                 Some(own) => own.report.last_update.clone(),

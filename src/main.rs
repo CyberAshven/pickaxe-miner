@@ -1415,8 +1415,11 @@ fn should_relaunch(
 }
 
 /// Exits after an error, keeping a console opened just for the miner open.
+/// It waits for Enter only when stdin is a terminal: a node that starts the
+/// service with a pipe (and a hidden console) gets its exit at once.
 fn exit_after_error(code: i32) -> ! {
-    if console_closes_on_exit() {
+    use std::io::IsTerminal;
+    if console_closes_on_exit() && std::io::stdin().is_terminal() {
         eprintln!();
         eprintln!("Press Enter to close.");
         let mut line = String::new();
