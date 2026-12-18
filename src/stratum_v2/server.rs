@@ -497,7 +497,8 @@ fn with_tokens(
 
 // Only the first solved block on a parent can win; later solutions on the same
 // parent would only compete with it. Chipnet allows difficulty-1 blocks after
-// a 20-minute gap, and then every share is a solution: an Avalon Nano sends
+// a gap of twice the block interval (2 minutes since one-minute blocks), and
+// then every share is a solution: an Avalon Nano sends
 // about 930 a second. Saving each one filled the 64-block journal within a
 // fraction of a second, and a refused save stops the server. Keep one per
 // parent, for the most recent parents only.
@@ -960,7 +961,7 @@ pub fn run_with(
             } else {
                 true
             };
-            // Chipnet's 20-minute point refreshes too (see
+            // Chipnet's minimum-difficulty point refreshes too (see
             // `min_difficulty_due`).
             let wall = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1212,16 +1213,18 @@ impl RetrySchedule {
     }
 }
 
-/// How often, and for how long past Chipnet's 20-minute point,
+/// How often, and for how long past Chipnet's minimum-difficulty point,
 /// the node thread asks again while its template keeps normal bits.
 const MIN_DIFFICULTY_RETRY: Duration = Duration::from_secs(1);
 const MIN_DIFFICULTY_WINDOW: u64 = 15;
 
 // The minimum-difficulty refresh
 // What: on Chipnet, once the server's clock passes the current template's
-// parent time plus 1200 seconds while the template is on normal bits, the
-// node thread refreshes at once, and again each second while the template
-// stays on normal bits, for at most 15 seconds; then the usual refresh
+// parent time plus its minimum-difficulty gap (`BchTemplate::stale_from`:
+// 1200 s for a ten-minute block, 120 s for a one-minute one) while the
+// template is on normal bits, the node thread refreshes at once, and again
+// each second while the template stays on normal bits, for at most 15
+// seconds; then the usual refresh
 // every 15 seconds takes over. Mainnet templates have no parent time, so
 // nothing changes there.
 // Why: getblocktemplate recomputes the bits for the node's time, so the
@@ -1592,7 +1595,7 @@ fn offer(
     // Look here if: a pool refuses declarations for their rate, or devices
     // keep a template's job for over 15 seconds.
     // New bits on the same parent (Chipnet's limit at the
-    // 20-minute point) go at once too, as a new parent does.
+    // minimum-difficulty point) go at once too, as a new parent does.
     if offered.coalesce(&template, plan_serial, Instant::now()) {
         return;
     }
@@ -2186,7 +2189,7 @@ impl JobAvailability {
             // Look here if: devices keep one job on a parent while the pool
             // accepts newer ones, or shares wait in the uplink's cache.
             // New bits on the parent (Chipnet's limit at the
-            // 20-minute point) go at once too: the job devices have can no
+            // minimum-difficulty point) go at once too: the job devices have can no
             // longer make a block (see `BchTemplate::stale_bits`).
             if !job.template.is_p2pool()
                 && personal.is_some_and(|acknowledged| {
@@ -3232,7 +3235,7 @@ mod retry_tests {
         assert_eq!(offer(&mut alone, &mut plain, job(2, &template), None), 2);
     }
 
-    // What: the node thread refreshes for Chipnet's 20-minute point from the
+    // What: the node thread refreshes for Chipnet's minimum-difficulty point from the
     // parent's time plus 1201 s, once a second at most, for 15 seconds,
     // while the template is on normal bits; never for the limit's bits or a
     // template without the parent's time (mainnet), nor before the point.

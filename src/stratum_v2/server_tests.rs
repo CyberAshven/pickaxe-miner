@@ -184,8 +184,11 @@ impl NodeRpc for Rpc {
                 }
                 assert!(coinbase.input[0].witness.is_empty());
                 let size = consensus::serialize(coinbase).len();
-                // The commitment adds 53 bytes.
-                if token_outputs == 0 {
+                // The commitment adds 53 bytes. A public pool's coinbase is
+                // its template client's, which the test checks itself (up
+                // to max_coinbase_size).
+                if node.public {
+                } else if token_outputs == 0 {
                     assert!((100..=200).contains(&size));
                 } else {
                     assert!((153..=253).contains(&size), "{size}");
