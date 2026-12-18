@@ -605,7 +605,9 @@ fn the_p2pool_section_offers_its_own_update() {
     harness.get_by_label("Update P2Pool").click();
     harness.run_steps(2);
     harness
-        .get_by_label("Auto-update: install a newer P2Pool before it starts")
+        .get_by_label(
+            "Auto-update: install signed P2Pool releases by themselves, also while it runs",
+        )
         .click();
     harness.run_steps(2);
     drop(harness);
