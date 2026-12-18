@@ -4,7 +4,7 @@
 //! A release that also publishes a signed `SHA256SUMS` (a minisign
 //! signature or P2Pool's keyless Sigstore bundle) is held to Pickaxe's own
 //! rule (`crate::update::trust`): its signature must verify and its archive
-//! match the signed checksum. The signed set can carry `release.json`
+//! match the signed checksum. The signed set must carry `release.json`
 //! (store format, minimum Pickaxe). Every download goes through a `Feed`.
 use super::feed::{Feed, FeedError, GitHub};
 use crate::update::trust::{Trust, Unsigned};
@@ -368,8 +368,11 @@ pub fn verify_with(release: &Release, feed: &dyn Feed) -> Result<Verified, Strin
 
 /// What `trust` (the verdict on the checksum file `sums`) means for
 /// `release`, whose published SHA-256 is `expected`: signed, its entry in
-/// the signed sums must be `expected`; no key to check with counts as
-/// unsigned; any other verdict is an error.
+/// the signed sums must be `expected` and the signed set must carry this
+/// release's `release.json` (P2Pool publishes one with every signed set, so
+/// a set without it is refused rather than installed with an unknown store
+/// format); no key to check with counts as unsigned; any other verdict is
+/// an error.
 fn judge(
     release: &Release,
     sums: &[u8],
@@ -389,11 +392,13 @@ fn judge(
                     release.asset
                 ));
             }
-            let info = signed_info(release, text, feed)?;
+            let info = signed_info(release, text, feed)?.ok_or_else(|| {
+                "the signed SHA256SUMS lists no release.json; nothing was installed".to_owned()
+            })?;
             Ok(Verified {
                 trust,
                 sha256: expected,
-                info,
+                info: Some(info),
             })
         }
         Trust::Unsigned(Unsigned::NoKey) => Ok(Verified {
@@ -1078,10 +1083,27 @@ pub(crate) mod tests {
                 &FakeFeed::new(),
             )
         };
-        let verified = judged(signed(), sums(&"ab".repeat(32))).unwrap();
+        let json = r#"{"tag":"v0.0.2","store_format":14}"#;
+        let listed = |sums: String| {
+            format!(
+                "{sums}{}  release.json\n",
+                hex::encode(sha256(json.as_bytes()))
+            )
+        };
+        let verified = judge(
+            &release,
+            listed(sums(&"ab".repeat(32))).as_bytes(),
+            signed(),
+            [0xab; 32],
+            &FakeFeed::new().with(RELEASE_JSON_URL, json),
+        )
+        .unwrap();
         assert_eq!(verified.sha256, [0xab; 32]);
         assert_eq!(verified.trust, signed());
-        assert_eq!(verified.info, None);
+        assert_eq!(verified.info.unwrap().store_format, 14);
+        // A signed set without release.json.
+        let error = judged(signed(), sums(&"ab".repeat(32))).unwrap_err();
+        assert!(error.contains("lists no release.json"), "{error}");
         // One byte off in the signed entry.
         let error = judged(signed(), sums(&format!("{}ac", "ab".repeat(31)))).unwrap_err();
         assert!(error.contains("nothing was installed"), "{error}");
