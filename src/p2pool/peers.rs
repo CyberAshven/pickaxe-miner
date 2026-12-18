@@ -366,7 +366,39 @@ pub fn dial_list(
     )
 }
 
-fn dial_from(seeds: &[&str], user_peers: &[String], file: &Path, timeout: Duration) -> Vec<String> {
+/// The dial list of a Tor-only P2Pool: no connection is made from here, so
+/// nothing is checked and the known-peers file is not written. Your peers
+/// first, then the seeds and the saved learned peers, distinct, up to
+/// [`MAX_DIAL`] in all.
+pub fn dial_list_unchecked(
+    network: MiningNetwork,
+    user_peers: &[String],
+    standalone: bool,
+    home: &Path,
+) -> Vec<String> {
+    if standalone {
+        return Vec::new();
+    }
+    let (yours, _, _, candidates) = candidates(seeds(network), user_peers, &file(network, home));
+    let mut dial = yours;
+    let room = MAX_DIAL.saturating_sub(dial.len());
+    let rest: Vec<String> = candidates
+        .into_iter()
+        .filter(|address| !dial.contains(address))
+        .take(room)
+        .collect();
+    dial.extend(rest);
+    dial
+}
+
+/// Your peers, the configured list (yours, then seeds), the saved peers
+/// tidied against it, and every candidate to dial (configured, then the
+/// learned ones), each distinct.
+fn candidates(
+    seeds: &[&str],
+    user_peers: &[String],
+    file: &Path,
+) -> (Vec<String>, Vec<String>, Vec<Known>, Vec<String>) {
     let yours = distinct(user_peers.iter().map(String::as_str));
     let configured = distinct(
         yours
@@ -374,10 +406,8 @@ fn dial_from(seeds: &[&str], user_peers: &[String], file: &Path, timeout: Durati
             .map(String::as_str)
             .chain(seeds.iter().copied()),
     );
-    let now = unix_now();
-    let before = load(file);
-    let mut kept = before.clone();
-    tidy(&mut kept, &configured, now);
+    let mut kept = load(file);
+    tidy(&mut kept, &configured, unix_now());
     let candidates = distinct(
         configured
             .iter()
@@ -388,6 +418,13 @@ fn dial_from(seeds: &[&str], user_peers: &[String], file: &Path, timeout: Durati
             )
             .map(String::as_str),
     );
+    (yours, configured, kept, candidates)
+}
+
+fn dial_from(seeds: &[&str], user_peers: &[String], file: &Path, timeout: Duration) -> Vec<String> {
+    let now = unix_now();
+    let before = load(file);
+    let (yours, configured, mut kept, candidates) = candidates(seeds, user_peers, file);
     let answers = crawl(&candidates, timeout);
     for (address, answer) in candidates.iter().zip(&answers) {
         let Some(answer) = answer else {
@@ -596,18 +633,31 @@ mod tests {
         (listener, format!("/ip4/127.0.0.1/tcp/{port}"))
     }
 
+    // What: addresses on closed ports, each one different.
+    // Why: a port bound and then freed could be bound again by another test
+    // running at the same time, which then answered for the "silent" peer
+    // (the dial list grew, now and then). Ports below 1024 are never handed
+    // out for port 0, which every test binds, and binding them needs root on
+    // Linux and macOS; the ports of common services are skipped.
+    // Look here if: a test that dials closed peers finds one answering.
     fn closed() -> String {
-        open().1
+        use std::sync::atomic::{AtomicU16, Ordering};
+        const SERVICES: [u16; 37] = [
+            7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 49, 53, 67, 68, 69, 70, 79,
+            80, 88, 110, 111, 119, 123, 135, 137, 138, 139, 143, 161, 162, 179, 194,
+        ];
+        static NEXT: AtomicU16 = AtomicU16::new(1);
+        loop {
+            let port = NEXT.fetch_add(1, Ordering::Relaxed);
+            assert!(port < 1024, "the tests ran out of closed ports");
+            if !SERVICES.contains(&port) {
+                return format!("/ip4/127.0.0.1/tcp/{port}");
+            }
+        }
     }
 
-    // What: `count` addresses on closed ports, all different.
-    // Why: a port freed by `closed()` can be handed out again by the next
-    // bind, and the dial list drops a repeated address, so a test comparing
-    // lists failed now and then. Every listener stays open until all are bound.
-    // Look here if: a test that dials several closed peers fails with one missing.
     fn closed_ports(count: usize) -> Vec<String> {
-        let held: Vec<_> = (0..count).map(|_| open()).collect();
-        held.into_iter().map(|(_, address)| address).collect()
+        (0..count).map(|_| closed()).collect()
     }
 
     fn learned(address: &str, reached: u64) -> Known {

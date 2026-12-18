@@ -43,6 +43,17 @@ pub struct Proxy {
     remote_names: bool,
 }
 
+impl Proxy {
+    /// `host:port`, with an IPv6 host in brackets.
+    pub fn address(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
 /// The proxy `value` names; `None` when it is unset or empty.
 pub fn proxy_from(value: Option<&str>) -> Result<Option<Proxy>, String> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -791,6 +802,14 @@ pub(crate) mod tests {
             .unwrap_err()
             .contains("larger than 5"));
         assert!(parse_response(b"SSH-2.0\r\n\r\n", 5).is_err());
+    }
+
+    #[test]
+    fn a_proxy_address_keeps_ipv6_brackets() {
+        let address = |value| proxy_from(Some(value)).unwrap().unwrap().address();
+        assert_eq!(address("socks5h://[::1]:9050"), "[::1]:9050");
+        assert_eq!(address("socks5://tor.lan:9150"), "tor.lan:9150");
+        assert_eq!(address("socks5h://127.0.0.1:9050"), "127.0.0.1:9050");
     }
 
     #[test]

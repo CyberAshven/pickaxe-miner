@@ -103,6 +103,15 @@ pub fn install_stop(stop: &Arc<AtomicBool>) -> Result<(), String> {
     Ok(())
 }
 
+/// Asks the session to stop as Ctrl+C does: a session not bound yet stops
+/// as soon as it binds its stop flag. Nothing happens before `install_stop`
+/// first ran (the P2Pool service installs it at its start).
+pub fn request_stop() {
+    if let Some(Ok(target)) = STOP.get() {
+        handle_signal(target);
+    }
+}
+
 /// Whether Ctrl+C reached the handler for the session being started: a
 /// request carried across the handoff, or the stop flag bound now. A start
 /// that waits on the network (a claim waiting for a block) checks it before

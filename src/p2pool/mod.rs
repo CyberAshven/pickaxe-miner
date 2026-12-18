@@ -7,14 +7,19 @@
 /// The HTTP client P2Pool's releases and API use; Pickaxe's own updates
 /// (`crate::update`) share it, so it lives at the crate's top.
 pub use crate::http;
+pub mod autoupdate;
+pub mod feed;
 #[cfg(feature = "stratum-v2")]
 pub mod jd;
 pub mod launch;
 pub mod own;
+pub mod owner;
 pub mod peers;
 pub mod release;
 pub mod screen;
+pub mod slot;
 pub mod view;
+pub mod worker;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

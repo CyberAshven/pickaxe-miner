@@ -375,7 +375,7 @@ pub fn p2pool_section(ui: &mut egui::Ui, view: &P2poolView) -> Vec<Action> {
     if ui
         .checkbox(
             &mut auto,
-            "Auto-update: install a newer P2Pool before it starts",
+            "Auto-update: install signed P2Pool releases by themselves, also while it runs",
         )
         .changed()
     {

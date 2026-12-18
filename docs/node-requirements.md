@@ -193,3 +193,65 @@ payout only fills a first profile, and the miner can change it in the setup.
 click mines at once; with no profile yet, the setup opens for the miner to
 choose the mode. `a_nodes_mine_button_hands_the_window_its_node` in
 `src/main.rs` pins this command line.
+
+### The always-on P2Pool service
+
+A node can also run P2Pool for as long as the node runs, without the window.
+BCHN Dirty's "Run P2Pool" starts the same `pickaxe-gui` this way:
+
+```
+pickaxe-gui stratum-v2 serve --own-p2pool --service \
+  --network mainnet|chipnet --node-rpc http://127.0.0.1:RPCPORT \
+  --node-zmq tcp://127.0.0.1:PORT|off --source node [--address PAYOUT]
+```
+
+- **Environment:** the node's login as above (`PICKAXE_NODE_RPC_COOKIE`, or
+  `PICKAXE_NODE_RPC_USER` and `PICKAXE_NODE_RPC_PASSWORD`), `PICKAXE_PROXY`,
+  and `PICKAXE_HOST_ADDRESS` and `PICKAXE_HOST_FEE` when set. For a Tor-only
+  node also `PICKAXE_P2POOL_ONLYNET=onion`, `PICKAXE_TOR_CONTROL=HOST:PORT`
+  and, when the node has one, `PICKAXE_TOR_PASSWORD`
+  ([P2Pool](p2pool.md#finding-other-p2pool-servers), "Tor-only").
+- **The server:** the saved ASIC setup's ports (SV1 3333 and SV2 3336 on
+  every interface when none is saved) and fallback pools, so devices keep
+  the address the window gave them. A saved ASIC pool with its own P2Pool
+  stays a public pool with its fee, fee address and name; any other setup
+  runs your own P2Pool for your devices. Without `--address` the configured
+  payout address is used.
+- **One owner:** the service holds `p2pool/owner.lock`. When another
+  Pickaxe already runs P2Pool in that folder, it exits with 73 at once. The
+  window started while the service runs shows the service instead of
+  starting a second server.
+- **Status:** one line `pickaxe-status <json>` on stdout on every change,
+  and at least every 60 seconds; the same JSON is saved as
+  `p2pool/service-status.json`. Nothing else goes to stdout; log lines go
+  to stderr, one per event.
+
+  ```json
+  {"pickaxe":"0.0.9","p2pool":"v0.0.2-alpha","signed":true,"state":"running","auto_update":true,"last_update":"Updated P2Pool v0.0.1-alpha to v0.0.2-alpha"}
+  ```
+
+  `state` is `starting`, `running`, `updating`, `rolled-back` or
+  `stopping`. `p2pool` is `null` until P2Pool is installed. `auto_update`
+  is true when both `pickaxe p2pool set --auto-update` and
+  `pickaxe update set --auto-update` are on.
+- **Updates:** P2Pool updates in the background as "Live updates" in
+  [P2Pool](p2pool.md#live-updates) says. Pickaxe checks for itself every 10
+  minutes ([updates](updates.md#started-by-a-node)); once a new version is
+  installed and nothing blocks it (the window or a miner open, or a claim
+  pending), the service exits with 75.
+- **Stopping:** the service stops when the pipe on its stdin closes, or on
+  SIGTERM or Ctrl+C. Only a pipe is watched: started with stdin on a
+  terminal, `/dev/null` or a file (systemd, Start9, a shell), it runs until
+  a signal stops it. It gives P2Pool 10 seconds after SIGTERM, so a node
+  that waits 15 seconds before a kill leaves no P2Pool behind. On Linux,
+  P2Pool also gets SIGTERM if Pickaxe is killed.
+- **Exit codes:** 0 stopped on request, 73 another Pickaxe owns P2Pool, 75
+  restart now into the new Pickaxe, any other (1) failed. BCHN Dirty
+  restarts it after a failure with a growing pause, at once after 75, and
+  not after 73.
+- **No terminal:** started from a desktop with stdin and stdout on pipes,
+  it never reopens in a terminal window.
+
+`cli_parses_the_c2_service_command_line` in `src/cli.rs` pins this command
+line, and the tests in `src/stratum_v2/service.rs` pin the status, the exit
+codes and the stdin rule.
