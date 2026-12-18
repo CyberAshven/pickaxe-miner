@@ -47,7 +47,10 @@ k-nuth/kth#867).
 ## Interfaces
 
 The node URL's scheme picks the interface. Nothing else is set: the setup's
-search finds each of these by itself.
+search checks the usual fixed ports and finds each of these by itself; a node
+on a custom port (such as a bchd with a custom `grpclisten`) needs its URL
+entered manually (`bchd.conf` supplies the fallback port only after discovery
+reaches a usual port).
 
 | URL | Interface | Node |
 |---|---|---|
@@ -79,7 +82,14 @@ Pickaxe follows Knuth's rules for its interfaces:
 - Mining needs JSON-RPC on every node. Block templates and block
   submission are not in bchd's gRPC or Knuth's gRPC and Cap'n Proto, so
   ASIC mining uses `getblocktemplate` and `submitblock` over JSON-RPC (on
-  bchd through `#rpc=`).
+  bchd through `#rpc=`). A bchd on this computer gets `#rpc=` from its
+  `bchd.conf`; another computer's needs it from you, because bchd sets its
+  two listeners independently and the port below its gRPC one is not
+  necessarily its JSON-RPC one.
+- A search is not a login. The setup probes an address only to see what
+  answers. Until you confirm a bchd certificate's fingerprint, a probe sends
+  no password or token from the environment; it does read `bchd.conf` for
+  local logins, which cannot leave this computer.
 
 ### bchd with nothing to set up
 
@@ -90,8 +100,16 @@ accepts.
   (`~/.bchd` on Linux, `~/Library/Application Support/Bchd` on macOS,
   `%LOCALAPPDATA%\Bchd` on Windows) for each connection and accepts that
   certificate. It reads `rpcuser`, `rpcpass` and `grpcauthtoken` from
-  `bchd.conf` there, for bchd's ports only (JSON-RPC 8334, 18334 and 48334,
-  gRPC 8335, 18335 and 48335).
+  `bchd.conf` there, checked per transport (`rpclisten` for JSON-RPC,
+  `grpclisten` for gRPC) and sent only over TLS verified strictly against that
+  local `rpc.cert` pin (not over plain HTTP or system-CA fallback): a transport
+  it names listens only where it says, and one it does not name keeps bchd's
+  defaults (JSON-RPC 8334, 18334 and 48334, gRPC 8335, 18335 and 48335). A
+  listener that is not in `bchd.conf` is therefore not assumed to be bchd's:
+  the login would reach whatever holds that port. If `bchd.conf` is there but
+  cannot be read, no JSON-RPC port is assumed and the gRPC URL carries no
+  `#rpc=`: the certificate on disk says which bchd answered, not which ports it
+  listens on.
 - bchd on another computer: the setup's search reads the certificate bchd
   shows and saves its SHA-256 in the URL,
   `grpcs://192.168.1.20:8335#cert-sha256=HEX&rpc=8334`, and shows it.
@@ -118,7 +136,7 @@ Pickaxe, CashTokens included. "—" is a call the interface does not answer.
 | `getblock` | `GetRawBlock`, decoded by Pickaxe | `GetBlock`, decoded by Pickaxe | `getBlock`, decoded by Pickaxe |
 | `getrawtransaction` | `GetRawTransaction` | a mempool transaction by its txid; a confirmed one from the block the caller names (Knuth keeps no transaction index, k-nuth/kth#904) | a mempool transaction by its txid; a confirmed one from the block the caller names (Knuth keeps no transaction index, k-nuth/kth#904) |
 | `gettxout` | `GetUnspentOutput` | — | — |
-| `getrawmempool` | `GetMempool` with its transactions, linked by Pickaxe | — | — |
+| `getrawmempool` | `GetMempool` with its transactions, linked by Pickaxe (bchd v0.22.2 omits arrival times) | — | — |
 | `getmempoolinfo` | — | — | — |
 | `sendrawtransaction` | `SubmitTransaction` | — | — |
 | `getnetworkinfo` | — | — | — |

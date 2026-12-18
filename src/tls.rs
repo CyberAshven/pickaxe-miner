@@ -239,18 +239,71 @@ pub fn peek_certificate(host: &str, port: u16, timeout: Duration) -> Result<Vec<
         .dangerous()
         .with_custom_certificate_verifier(capture.clone())
         .with_no_client_auth();
-    let stream = (host, port)
+    struct DeadlineStream {
+        sock: TcpStream,
+        deadline: std::time::Instant,
+    }
+    impl DeadlineStream {
+        fn remaining(&self) -> std::io::Result<Duration> {
+            let remaining = self
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "certificate discovery timed out",
+                ));
+            }
+            Ok(remaining)
+        }
+    }
+    impl std::io::Read for DeadlineStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let remaining = self.remaining()?;
+            self.sock.set_read_timeout(Some(remaining))?;
+            self.sock.read(buf)
+        }
+    }
+    impl std::io::Write for DeadlineStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let remaining = self.remaining()?;
+            self.sock.set_write_timeout(Some(remaining))?;
+            self.sock.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let remaining = self.remaining()?;
+            self.sock.set_write_timeout(Some(remaining))?;
+            self.sock.flush()
+        }
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut connected = None;
+    for address in (host, port)
         .to_socket_addrs()
         .map_err(|error| format!("connect: {error}"))?
-        .find_map(|address| TcpStream::connect_timeout(&address, timeout).ok())
-        .ok_or_else(|| format!("connect: nothing answers at {host}:{port}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if let Ok(stream) = TcpStream::connect_timeout(&address, remaining) {
+            connected = Some(stream);
+            break;
+        }
+    }
+    let stream = connected.ok_or_else(|| format!("connect: nothing answers at {host}:{port}"))?;
     let name = rustls::pki_types::ServerName::try_from(host.to_owned())
         .map_err(|_| format!("tls: {host} is not a server name"))?;
     let connection = rustls::ClientConnection::new(Arc::new(config), name)
         .map_err(|error| format!("tls setup: {error}"))?;
-    let mut tls = rustls::StreamOwned::new(connection, stream);
+    let mut tls = rustls::StreamOwned::new(
+        connection,
+        DeadlineStream {
+            sock: stream,
+            deadline,
+        },
+    );
     while tls.conn.is_handshaking() {
         if tls.conn.complete_io(&mut tls.sock).is_err() {
             break;
@@ -394,6 +447,44 @@ mod tests {
         let (open, system) = verifier(false);
         assert!(check(&open, &other).is_ok());
         assert!(system.0.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn peek_certificate_enforces_one_absolute_deadline_across_fragmented_reads() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // A slow peer that sends a valid TLS record header, then trickles one
+        // payload byte every 40 ms so every individual read finishes well
+        // inside the 150 ms budget while the whole handshake exceeds it.
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 512];
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.read(&mut hello);
+            // Handshake record (0x16), TLS 1.2 (0x03 0x03), length 200 bytes.
+            if stream.write_all(&[0x16, 0x03, 0x03, 0x00, 200]).is_err() {
+                return;
+            }
+            for _ in 0..25 {
+                std::thread::sleep(Duration::from_millis(40));
+                if stream.write_all(&[0x02]).is_err() {
+                    break;
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = peek_certificate("127.0.0.1", port, Duration::from_millis(150));
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_err(),
+            "expected fragmented handshake to fail at the single deadline"
+        );
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "fragmented handshake exceeded single deadline: {elapsed:?}"
+        );
+        let _ = server.join();
     }
 
     // What: the built-in Fulcrum servers of each network answer over rustls

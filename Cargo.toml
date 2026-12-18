@@ -1,6 +1,6 @@
 [package]
 name = "pickaxe_miner"
-version = "0.0.5"
+version = "0.0.8"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -34,8 +34,9 @@ stratum-v2 = ["dep:stratum-core", "dep:asic-rs", "dep:tokio"]
 # at runtime, so builds with it run on machines without one.
 opencl = []
 # The desktop window (`pickaxe gui`): the setup and mining dashboard drawn
-# with egui, on the same wgpu the portable engine uses.
-gui = ["dep:eframe", "dep:winit", "portable-wgpu"]
+# with egui. eframe draws it on its own wgpu 30, so that copy's backends come
+# with this feature; the portable engine keeps wgpu 31.
+gui = ["dep:eframe", "dep:winit", "dep:wgpu_30", "portable-wgpu"]
 # Development only: renders the window's screens to PNG files offscreen
 # (`cargo test --features gui-preview -- --ignored gui_preview`).
 gui-preview = ["gui", "dep:egui_kittest", "dep:image"]
@@ -122,11 +123,18 @@ futures = { version = "0.3", optional = true, default-features = false, features
 tokio-util = { version = "0.7", optional = true, features = ["compat"] }
 # bchd's rpc.cert (PEM) for its pinned certificate (src/node/bchd.rs).
 base64 = "0.22.1"
-# The desktop window. Its renderer shares the portable engine's wgpu 30 (with
-# its backends and the wgpu-hal patch below), so no second wgpu is built.
-# Screen readers (eframe's `accesskit`) wait for AccessKit's move off the
-# unmaintained zbus 5 crates that its Linux support needs (deny.toml).
+# The desktop window. Screen readers (eframe's `accesskit`) wait for
+# AccessKit's move off the unmaintained zbus 5 crates that its Linux support
+# needs (deny.toml). eframe 0.38's renderer (egui-wgpu) pins wgpu 30, which the
+# root's wgpu 31 no longer unifies with, so two wgpu crates are built: the
+# engine's 31, and 30 here for the window. `wgpu_30` below turns that copy's
+# native backends on; without them the window finds no adapter and does not
+# open (`gui::run`).
 eframe = { version = "0.38", optional = true, default-features = false, features = ["clipboard", "default_fonts", "wayland", "wgpu_no_default_features", "x11"] }
+# The window's wgpu, the copy egui-wgpu uses. Its features are this crate's
+# only way to enable those backends, because eframe asks for the copy without
+# any (wgpu_no_default_features). Same set as the engine's above.
+wgpu_30 = { package = "wgpu", version = "30.0.2", optional = true, default-features = false, features = ["std", "dx12", "vulkan", "metal", "webgpu", "wgsl"] }
 egui_kittest = { version = "0.38", optional = true, features = ["wgpu"] }
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 

@@ -4687,7 +4687,7 @@ dependencies = [
 
 [[package]]
 name = "pickaxe_miner"
-version = "0.0.5"
+version = "0.0.8"
 dependencies = [
  "asic-rs",
  "base64 0.22.1",
@@ -4738,6 +4738,7 @@ dependencies = [
  "tungstenite",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wgpu 30.0.2",
  "wgpu 31.0.1",
  "windows-sys 0.101.0",
  "winit",

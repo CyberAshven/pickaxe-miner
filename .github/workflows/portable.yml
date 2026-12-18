@@ -121,6 +121,11 @@ jobs:
           target/release/pickaxe_miner --help | grep -q gui
           cp target/release/pickaxe_miner target/release/pickaxe_gui
           mv target/release/pickaxe_cli target/release/pickaxe_miner
+      # What: opens the window on Metal and requires it to stay up for 15 s
+      # with no panic; the window itself is not looked up on macOS.
+      # Why: --version and --help pass even when the window cannot open (#186).
+      - name: Start the desktop GUI
+        run: python3 tools/gui_startup_check.py target/release/pickaxe_gui
       - name: Package command-line archive
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
