@@ -874,6 +874,75 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    // What: with auto-update on, the real signed release (v0.0.1-alpha)
+    // is installed by itself: verified, then downloaded. The archive here
+    // is not the one the signed sums name, so the download's SHA-256 check
+    // stops it and the installed version stays.
+    // Why: shows the signed path tries to install without being asked,
+    // and that a wrong download changes nothing.
+    // Look here if: signed P2Pool releases stop installing by themselves.
+    #[test]
+    fn prepare_tries_a_signed_release_by_itself() {
+        use crate::p2pool::release::tests::{REAL_BUNDLE, REAL_RELEASE_JSON, REAL_SUMS, REAL_TAG};
+        let sums = std::str::from_utf8(REAL_SUMS).unwrap();
+        // Only where P2Pool publishes this platform's archive.
+        let Some(name) = release::asset_name()
+            .filter(|name| crate::update::trust::sums_entry(sums, name).is_ok())
+        else {
+            return;
+        };
+        let home = crate::p2pool::test_dir("prepare-signed");
+        let old = archive(&[(release::BINARY, b"node one")]);
+        let current =
+            release::install_archive(&home, "v0.0.0", name, &old, release::sha256(&old)).unwrap();
+        let before = std::fs::read(home.join("installed.json")).unwrap();
+        let url = |file: &str| format!("https://example.test/{file}");
+        let asset =
+            |file: &str| serde_json::json!({ "name": file, "browser_download_url": url(file) });
+        let list = serde_json::json!([{
+            "tag_name": REAL_TAG, "published_at": "2026-12-11T13:37:47Z", "prerelease": true,
+            "assets": [asset(name), asset(&format!("{name}.sha256")),
+                       asset("SHA256SUMS.txt"), asset("SHA256SUMS.txt.sigstore.json"),
+                       asset("release.json")]
+        }]);
+        let entry = crate::update::trust::sums_entry(sums, name).unwrap();
+        let feed = FakeFeed::new()
+            .with(release::RELEASES, list.to_string())
+            .with(
+                &url(&format!("{name}.sha256")),
+                format!("{}  {name}\n", hex::encode(entry)),
+            )
+            .with(&url("SHA256SUMS.txt"), REAL_SUMS)
+            .with(&url("SHA256SUMS.txt.sigstore.json"), REAL_BUNDLE)
+            .with(&url("release.json"), REAL_RELEASE_JSON)
+            .with(
+                &url(name),
+                archive(&[(release::BINARY, b"not the signed build")]),
+            );
+        let settings = Settings {
+            auto_update: true,
+            ..Settings::default()
+        };
+        let (installed, update) = prepare_with(&home, &settings, false, &feed).unwrap();
+        assert_eq!(installed, current);
+        match update {
+            Update::Failed(error) => {
+                assert!(error.starts_with(REAL_TAG), "{error}");
+                assert!(error.contains("SHA-256"), "{error}");
+                assert!(error.contains("nothing was installed"), "{error}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Verified first, then downloaded.
+        let requests = feed.requests();
+        let at = |file: &str| requests.iter().position(|request| *request == url(file));
+        let bundle = at("SHA256SUMS.txt.sigstore.json").expect("the bundle was read");
+        let download = at(name).expect("the archive was downloaded");
+        assert!(bundle < download, "{requests:?}");
+        assert_eq!(std::fs::read(home.join("installed.json")).unwrap(), before);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn prepare_refuses_to_install_an_unsigned_first_p2pool_by_itself() {
         let home = crate::p2pool::test_dir("prepare-first");

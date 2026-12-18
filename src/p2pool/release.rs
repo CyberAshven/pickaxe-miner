@@ -944,6 +944,94 @@ pub(crate) mod tests {
         }
     }
 
+    /// P2Pool's release v0.0.1-alpha as its signing workflow
+    /// (release-sign.yml) published it: the checksum file, its keyless
+    /// Sigstore bundle and release.json, byte for byte.
+    pub(crate) const REAL_TAG: &str = "v0.0.1-alpha";
+    pub(crate) const REAL_SUMS: &[u8] = include_bytes!("testdata/v0.0.1-alpha-SHA256SUMS.txt");
+    pub(crate) const REAL_BUNDLE: &[u8] =
+        include_bytes!("testdata/v0.0.1-alpha-SHA256SUMS.txt.sigstore.json");
+    pub(crate) const REAL_RELEASE_JSON: &[u8] =
+        include_bytes!("testdata/v0.0.1-alpha-release.json");
+    /// An archive the real checksum file lists.
+    const REAL_ASSET: &str = "p2poolv2_node-x86_64-unknown-linux-gnu.tar.xz";
+
+    /// The real release with its archive `asset`, at example URLs.
+    fn real_release(asset: &str) -> Release {
+        Release {
+            tag: REAL_TAG.into(),
+            asset: asset.into(),
+            asset_url: format!("https://example.test/{asset}"),
+            sha256_url: format!("https://example.test/{asset}.sha256"),
+            ..feed_release(None, true)
+        }
+    }
+
+    /// A feed with the real signed set (the checksum file as `sums`) and
+    /// the archive's `.sha256` taken from its line in the real sums.
+    fn real_feed(release: &Release, sums: &[u8]) -> FakeFeed {
+        let entry = crate::update::trust::sums_entry(
+            std::str::from_utf8(REAL_SUMS).unwrap(),
+            &release.asset,
+        )
+        .unwrap();
+        FakeFeed::new()
+            .with(
+                &release.sha256_url,
+                format!("{}  {}\n", hex::encode(entry), release.asset),
+            )
+            .with(SUMS_URL, sums)
+            .with(BUNDLE_URL, REAL_BUNDLE)
+            .with(RELEASE_JSON_URL, REAL_RELEASE_JSON)
+    }
+
+    // What: the real signed P2Pool release set verifies under P2Pool's
+    // pinned Sigstore policy, offline, and its release.json reads.
+    // Why: a fixture cannot fake a Sigstore bundle; this is the release
+    // every Pickaxe installs by itself.
+    // Look here if: P2POOL_SIGSTORE, the bundle check or release.json
+    // reading changes.
+    #[test]
+    fn the_real_p2pool_release_set_verifies_and_reads_release_json() {
+        let release = real_release(REAL_ASSET);
+        let feed = real_feed(&release, REAL_SUMS);
+        let verified = verify_with(&release, &feed).unwrap();
+        assert_eq!(
+            verified.trust,
+            Trust::SignedSigstore {
+                identity: "https://github.com/CyberAshven/BitcoinCash-p2poolv2/.github/workflows/release-sign.yml@refs/heads/main".into()
+            }
+        );
+        let info = verified.info.unwrap();
+        assert_eq!(info.tag, REAL_TAG);
+        let json: serde_json::Value = serde_json::from_slice(REAL_RELEASE_JSON).unwrap();
+        assert_eq!(
+            u64::from(info.store_format),
+            json["store_format"].as_u64().unwrap()
+        );
+        assert_eq!(info.min_pickaxe, None);
+    }
+
+    // What: one changed hex digit in another archive's line of the real
+    // checksum file breaks the signature, and nothing installs.
+    // Look here if: a tampered checksum file verifies.
+    #[test]
+    fn a_changed_byte_in_the_real_sums_file_is_refused() {
+        let release = real_release(REAL_ASSET);
+        let mut sums = REAL_SUMS.to_vec();
+        assert!(!std::str::from_utf8(&sums)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(REAL_ASSET));
+        sums[0] = if sums[0] == b'0' { b'1' } else { b'0' };
+        let feed = real_feed(&release, &sums);
+        let error = verify_with(&release, &feed).unwrap_err();
+        assert!(error.contains(Unsigned::BadSignature.why()), "{error}");
+        assert!(error.contains("nothing was installed"), "{error}");
+    }
+
     #[test]
     fn an_unsigned_release_verifies_on_its_published_sha256_and_reads_no_release_json() {
         let release = feed_release(Some([0xab; 32]), false);
