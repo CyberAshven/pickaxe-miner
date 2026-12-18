@@ -332,6 +332,10 @@ impl Received {
         if self.due != Some(message.template_id) {
             return Err("RequestTransactionData.Transactions for another template");
         }
+        // CHIP-2026-12 "Chunking Rules" rule 1: a page is never empty.
+        if message.transactions.is_empty() {
+            return Err("an empty RequestTransactionData.Transactions");
+        }
         self.incoming
             .get_or_insert_default()
             .added
@@ -405,6 +409,12 @@ impl Received {
     /// Template `id`'s transactions, once its push finished.
     pub fn pushed(&self, id: u64) -> Option<&Pushed> {
         self.base.as_ref().filter(|base| base.id == id)
+    }
+
+    /// Whether template `id`'s push has started (a Kept or a page arrived)
+    /// or finished.
+    pub fn started(&self, id: u64) -> bool {
+        (self.due == Some(id) && self.incoming.is_some()) || self.pushed(id).is_some()
     }
 }
 

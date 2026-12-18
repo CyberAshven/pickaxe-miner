@@ -3,20 +3,22 @@
 //! blocks it is sent with `bitcoin::Block`; this is not live chain proof.
 
 use super::super::{
+    chunks,
     extensions::{
         ExtensionMessage, RequestExtensions, RequestTransactionDataKept,
-        RequestTransactionDataTransactions, LARGE_TEMPLATES, PAYOUT_OUTPUTS,
-        REQUEST_TRANSACTION_DATA_KEPT, REQUEST_TRANSACTION_DATA_TRANSACTIONS,
+        RequestTransactionDataTransactions, SubmitSolutionCoinbaseTx, TemplateLimits,
+        LARGE_TEMPLATES, MERGE_DISCLOSURE, PAYOUT_OUTPUTS, REQUEST_TRANSACTION_DATA_KEPT,
+        REQUEST_TRANSACTION_DATA_TRANSACTIONS, SUBMIT_SOLUTION_COINBASE_TX, TEMPLATE_LIMITS,
     },
     journal::TestDirectory,
     server::{ServerStats, TemplateServerStats},
     server_tests::{pool_node, Running},
-    template::{compact_target, double_sha256, fold, Hash},
+    template::{compact_target, double_sha256, fold, Bounds, Hash},
     template_tests::transaction,
     transport::{Limits, Receiver, Sender, Session},
     wire::{encoded, extension_frame},
 };
-use super::convert::tests::sri_coinbase;
+use super::convert::tests::{padded_coinbase, sri_coinbase};
 use super::large::Received;
 use serde_json::{json, Value};
 use std::{
@@ -44,7 +46,7 @@ use stratum_core::{
     },
 };
 
-/// What a client keeps of a NewTemplate.
+/// What a client keeps of a NewTemplate, its TemplateLimits and its push.
 #[derive(Clone)]
 struct Template {
     id: u64,
@@ -53,6 +55,14 @@ struct Template {
     prefix: Vec<u8>,
     value: u64,
     path: Vec<Hash>,
+    /// Its TemplateLimits, which comes after the NewTemplate (and its
+    /// SetNewPrevHash) and before any of its transaction data.
+    limits: TemplateLimits,
+    /// The frames of its push, up to and with the core Success: each
+    /// frame's extension type, message type and payload.
+    frames: Vec<(u16, u8, Vec<u8>)>,
+    /// The transactions the push rebuilt, checked against `path`.
+    transactions: Vec<Vec<u8>>,
 }
 
 /// What a client keeps of a SetNewPrevHash.
@@ -77,6 +87,8 @@ struct Solved {
 struct Client {
     sender: Sender,
     receiver: Receiver,
+    /// The pushes read so far, the base of the next delta.
+    received: Received,
 }
 
 impl Client {
@@ -88,11 +100,16 @@ impl Client {
         )
         .unwrap()
         .split();
-        Self { sender, receiver }
+        Self {
+            sender,
+            receiver,
+            received: Received::default(),
+        }
     }
 
-    /// A client whose setup the server accepted.
-    fn setup(server: &Running) -> Self {
+    /// A client whose setup the server accepted, with no extension asked
+    /// for yet.
+    fn setup_only(server: &Running) -> Self {
         let mut client = Self::connect(server, Limits::TDP_CLIENT);
         client.send_setup(Protocol::TemplateDistributionProtocol, 2, 2, 0);
         let frame = client.receive();
@@ -100,6 +117,24 @@ impl Client {
             frame.header().msg_type(),
             common::MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS
         );
+        client
+    }
+
+    /// A client whose setup the server accepted and which was granted
+    /// 0x4C54 right after it (CHIP "Serving Bitcoin Cash" rule 3); it then
+    /// sends frames up to the full U24 payload.
+    fn setup(server: &Running) -> Self {
+        let mut client = Self::setup_only(server);
+        let mut reply = client.negotiate(1, &[LARGE_TEMPLATES]);
+        assert_eq!(
+            (reply.header().ext_type(), reply.header().msg_type()),
+            (
+                EXTENSION_TYPE_EXTENSIONS_NEGOTIATION,
+                MESSAGE_TYPE_REQUEST_EXTENSIONS_SUCCESS
+            )
+        );
+        assert_eq!(reply.payload().to_vec(), [1, 0, 1, 0, 0x54, 0x4c]);
+        client.sender.set_limits(Limits::JD);
         client
     }
 
@@ -155,6 +190,21 @@ impl Client {
             .unwrap();
     }
 
+    /// A SubmitSolution.CoinbaseTx chunk (0x4C54 0x08) for `template_id`,
+    /// written by hand so an empty chunk, which the encoder refuses, can be
+    /// sent too.
+    fn send_chunk(&mut self, template_id: u64, chunk: &[u8]) {
+        let mut payload = template_id.to_le_bytes().to_vec();
+        payload.extend_from_slice(&(chunk.len() as u32).to_le_bytes()[..3]);
+        payload.extend_from_slice(chunk);
+        self.send_extension(
+            LARGE_TEMPLATES,
+            SUBMIT_SOLUTION_COINBASE_TX,
+            false,
+            &payload,
+        );
+    }
+
     fn receive(&mut self) -> SerializedFrame {
         self.receive_within(Duration::from_secs(5))
     }
@@ -185,30 +235,7 @@ impl Client {
     }
 
     fn template(&mut self) -> Template {
-        self.template_within(Duration::from_secs(5))
-    }
-
-    fn template_within(&mut self, wait: Duration) -> Template {
-        let mut frame = self.receive_within(wait);
-        assert_eq!(frame.header().msg_type(), MESSAGE_TYPE_NEW_TEMPLATE);
-        let message: NewTemplate = binary_sv2::from_bytes(frame.payload()).unwrap();
-        assert_eq!(message.coinbase_tx_version, 2);
-        assert_eq!(message.coinbase_tx_input_sequence, u32::MAX);
-        assert_eq!(message.coinbase_tx_outputs_count, 0);
-        assert!(message.coinbase_tx_outputs.as_ref().is_empty());
-        assert_eq!(message.coinbase_tx_locktime, 0);
-        Template {
-            id: message.template_id,
-            future: message.future_template,
-            version: message.version,
-            prefix: message.coinbase_prefix.as_ref().to_vec(),
-            value: message.coinbase_tx_value_remaining,
-            path: message
-                .merkle_path
-                .iter()
-                .map(|hash| hash.as_ref().try_into().unwrap())
-                .collect(),
-        }
+        self.announced(Duration::from_secs(5)).0
     }
 
     /// A future template and the SetNewPrevHash that activates it.
@@ -218,18 +245,83 @@ impl Client {
 
     /// The same, waiting up to `wait` for the template.
     fn future_template_within(&mut self, wait: Duration) -> (Template, Parent) {
-        let template = self.template_within(wait);
+        let (template, parent) = self.announced(wait);
         assert!(template.future);
+        (template, parent.unwrap())
+    }
+
+    /// The next template as a client of 0x4C54 reads it: the NewTemplate,
+    /// its SetNewPrevHash when it is a future one, its TemplateLimits
+    /// (CHIP "0x09 TemplateLimits" rule 1: after those, before any
+    /// transaction data) and its push.
+    fn announced(&mut self, wait: Duration) -> (Template, Option<Parent>) {
+        let mut frame = self.receive_within(wait);
+        assert_eq!(
+            (frame.header().ext_type(), frame.header().msg_type()),
+            (0, MESSAGE_TYPE_NEW_TEMPLATE)
+        );
+        let message: NewTemplate = binary_sv2::from_bytes(frame.payload()).unwrap();
+        assert_eq!(message.coinbase_tx_version, 2);
+        assert_eq!(message.coinbase_tx_input_sequence, u32::MAX);
+        assert_eq!(message.coinbase_tx_outputs_count, 0);
+        assert!(message.coinbase_tx_outputs.as_ref().is_empty());
+        assert_eq!(message.coinbase_tx_locktime, 0);
+        let (id, future, version) = (
+            message.template_id,
+            message.future_template,
+            message.version,
+        );
+        let prefix = message.coinbase_prefix.as_ref().to_vec();
+        let value = message.coinbase_tx_value_remaining;
+        let path: Vec<Hash> = message
+            .merkle_path
+            .iter()
+            .map(|hash| hash.as_ref().try_into().unwrap())
+            .collect();
+        let parent = if future {
+            let mut frame = self.receive();
+            assert_eq!(frame.header().msg_type(), MESSAGE_TYPE_SET_NEW_PREV_HASH);
+            let message: SetNewPrevHash = binary_sv2::from_bytes(frame.payload()).unwrap();
+            assert_eq!(message.template_id, id);
+            let target: Hash = message.target.as_ref().try_into().unwrap();
+            assert_eq!(target, compact_target(message.n_bits).unwrap());
+            Some(Parent {
+                previous: message.prev_hash.as_ref().try_into().unwrap(),
+                time: message.ntime_start,
+                bits: message.n_bits,
+            })
+        } else {
+            None
+        };
         let mut frame = self.receive();
-        assert_eq!(frame.header().msg_type(), MESSAGE_TYPE_SET_NEW_PREV_HASH);
-        let message: SetNewPrevHash = binary_sv2::from_bytes(frame.payload()).unwrap();
-        assert_eq!(message.template_id, template.id);
-        let target: Hash = message.target.as_ref().try_into().unwrap();
-        assert_eq!(target, compact_target(message.n_bits).unwrap());
-        let parent = Parent {
-            previous: message.prev_hash.as_ref().try_into().unwrap(),
-            time: message.ntime_start,
-            bits: message.n_bits,
+        assert_eq!(
+            (frame.header().ext_type(), frame.header().msg_type()),
+            (LARGE_TEMPLATES, TEMPLATE_LIMITS),
+            "TemplateLimits before any transaction data"
+        );
+        let limits = TemplateLimits::decode(frame.payload()).unwrap();
+        assert_eq!(limits.template_id, id);
+        limits.check().unwrap();
+        self.received.announced(id);
+        let frames = self.push(id, &path);
+        let transactions = self
+            .received
+            .pushed(id)
+            .unwrap()
+            .transactions
+            .iter()
+            .map(|tx| tx.to_vec())
+            .collect();
+        let template = Template {
+            id,
+            future,
+            version,
+            prefix,
+            value,
+            path,
+            limits,
+            frames,
+            transactions,
         };
         (template, parent)
     }
@@ -242,6 +334,25 @@ impl Client {
                 ntime: solved.time,
                 nonce: solved.nonce,
                 coinbase_tx: solved.sent.as_slice().try_into().unwrap(),
+            },
+            MESSAGE_TYPE_SUBMIT_SOLUTION,
+        );
+    }
+
+    /// The same as Pickaxe's template client sends it: the coinbase in
+    /// 0x08 chunks when it is over 65,535 bytes, the rest in SubmitSolution.
+    fn submit_chunked(&mut self, solved: &Solved) {
+        let (chunks, tail) = chunks::split(&solved.sent, SubmitSolutionCoinbaseTx::HEAD);
+        for chunk in chunks {
+            self.send_chunk(solved.id, chunk);
+        }
+        self.send(
+            SubmitSolution {
+                template_id: solved.id,
+                version: solved.version,
+                ntime: solved.time,
+                nonce: solved.nonce,
+                coinbase_tx: tail.try_into().unwrap(),
             },
             MESSAGE_TYPE_SUBMIT_SOLUTION,
         );
@@ -263,11 +374,10 @@ impl Client {
         self.receive()
     }
 
-    /// The push of `template`, frame by frame up
-    /// to the core Success, read by `received` (which checks the list
-    /// against the template's merkle path): each frame's extension type,
-    /// message type and payload.
-    fn push(&mut self, received: &mut Received, template: &Template) -> Vec<(u16, u8, Vec<u8>)> {
+    /// The push of template `id`, frame by frame up to the core Success,
+    /// read by `received` (which checks the list against `path`): each
+    /// frame's extension type, message type and payload.
+    fn push(&mut self, id: u64, path: &[Hash]) -> Vec<(u16, u8, Vec<u8>)> {
         let mut frames = Vec::new();
         loop {
             let mut frame = self.receive();
@@ -279,22 +389,21 @@ impl Client {
             );
             match (parts.0, parts.1) {
                 (LARGE_TEMPLATES, REQUEST_TRANSACTION_DATA_KEPT) => {
-                    received.kept(&parts.2).unwrap()
+                    self.received.kept(&parts.2).unwrap()
                 }
                 (LARGE_TEMPLATES, REQUEST_TRANSACTION_DATA_TRANSACTIONS) => {
-                    received.page(&parts.2).unwrap()
+                    self.received.page(&parts.2).unwrap()
                 }
                 (0, MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_SUCCESS) => {
                     let data: RequestTransactionDataSuccess =
                         binary_sv2::from_bytes(frame.payload()).unwrap();
+                    assert_eq!(data.template_id, id);
                     let last = data
                         .transaction_list
                         .iter()
                         .map(|tx| Arc::from(tx.as_ref()))
                         .collect();
-                    received
-                        .finish(data.template_id, last, &template.path)
-                        .unwrap();
+                    self.received.finish(id, last, path).unwrap();
                     frames.push(parts);
                     return frames;
                 }
@@ -708,11 +817,11 @@ fn template_clients_are_capped_at_eight() {
     Client::setup(&server);
 }
 
-// What: a client frame over 64 KiB (more than the largest solution) closes
-// the session.
+// What: before 0x4C54 is granted, a client frame over 64 KiB (more than
+// the largest core solution) closes the session.
 // Look here if: Limits::TDP_SERVER changes.
 #[test]
-fn client_frames_over_64_kib_close_the_session() {
+fn client_frames_over_64_kib_close_the_session_before_the_grant() {
     let server = Running::templates(pool_node(), Arc::new(TestDirectory::new()));
     let mut client = Client::connect(&server, Limits::DEVICE);
     client.send_setup(Protocol::TemplateDistributionProtocol, 2, 2, 0);
@@ -723,18 +832,18 @@ fn client_frames_over_64_kib_close_the_session() {
     assert!(client.closed_within(Duration::from_secs(5)));
 }
 
-// What: a RequestExtensions right after setup (request 7 for 0x0002 and
-// 0x5052, in the spec's layout) is answered with RequestExtensions.Error:
+// What: NEG-03. A RequestExtensions right after setup without 0x4C54
+// (request 7 for 0x0002 and 0x5052) is answered with RequestExtensions.Error:
 // extension type 0x0001 without the channel bit, the same request id, both
-// extensions unsupported and none required. The session then serves
-// templates and transaction data as usual, and nothing follows a template
-// unasked. #### BCH large templates: a request without 0x4C54 leaves the
-// session standard.
+// requested extensions unsupported and 0x4C54 required. No template follows
+// and the session closes; a constraints message first, with no
+// RequestExtensions, gets the same error under request id 0.
+// Why: CHIP "Serving Bitcoin Cash" rule 1.
 // Look here if: tdp::server::extension or the setup steps change.
 #[test]
-fn request_extensions_is_answered_with_its_error_and_templates_follow() {
+fn a_client_without_0x4c54_is_refused_with_it_required_and_closed() {
     let server = Running::templates(pool_node(), Arc::new(TestDirectory::new()));
-    let mut client = Client::setup(&server);
+    let mut client = Client::setup_only(&server);
     client.send_extension(
         EXTENSION_TYPE_EXTENSIONS_NEGOTIATION,
         MESSAGE_TYPE_REQUEST_EXTENSIONS,
@@ -749,31 +858,45 @@ fn request_extensions_is_answered_with_its_error_and_templates_follow() {
             MESSAGE_TYPE_REQUEST_EXTENSIONS_ERROR
         )
     );
-    // request_id | unsupported_extensions: 2 x U16 | required_extensions: 0.
+    // request_id | unsupported_extensions: 2 x U16 | required_extensions:
+    // 1 x U16.
     assert_eq!(
         reply.payload().to_vec(),
-        [7, 0, 2, 0, 2, 0, 0x52, 0x50, 0, 0]
+        [7, 0, 2, 0, 2, 0, 0x52, 0x50, 1, 0, 0x54, 0x4c]
     );
     client.constraints(122);
-    let (template, _) = client.future_template();
-    assert!(client.quiet(Duration::from_millis(500)));
-    assert!(client.request(template.id).is_ok());
+    assert!(client.closed_within(Duration::from_secs(3)));
+    let mut first = Client::setup_only(&server);
+    first.constraints(122);
+    let mut reply = first.receive();
+    assert_eq!(
+        (reply.header().ext_type(), reply.header().msg_type()),
+        (
+            EXTENSION_TYPE_EXTENSIONS_NEGOTIATION,
+            MESSAGE_TYPE_REQUEST_EXTENSIONS_ERROR
+        )
+    );
+    assert_eq!(reply.payload().to_vec(), [0, 0, 0, 0, 1, 0, 0x54, 0x4c]);
+    assert!(first.closed_within(Duration::from_secs(3)));
+    server.wait(|stats| counts(stats).sent == 0);
 }
 
 // What: RequestExtensions for 0x0002, 0x4C54 and 0x5052 (request 2) is
 // answered with RequestExtensions.Success listing only 0x4C54. Each
-// template's NewTemplate and SetNewPrevHash are then followed, unasked, by
-// its transactions (three fit the core Success alone), which rebuild its
+// template's NewTemplate and SetNewPrevHash are then followed by its
+// TemplateLimits (the template's 64,000,000-byte size limit, 1,000,000-byte
+// transactions and coinbase, 65-byte smallest transaction) and, unasked,
+// by its transactions (three fit the core Success alone), which rebuild its
 // merkle path; RequestTransactionData is still answered; a 0x4C54 message
-// from the client then closes the session.
+// only a provider sends then closes the session.
 // Look here if: tdp::server::extension or the session's pushes change.
 #[test]
-fn large_templates_are_granted_and_each_template_is_pushed() {
+fn large_templates_are_granted_and_each_template_is_pushed_after_its_limits() {
     let node = pool_node();
     let (txs, bytes) = sorted(1..=3);
     node.lock().unwrap().transactions = txs;
     let server = Running::templates(node, Arc::new(TestDirectory::new()));
-    let mut client = Client::setup(&server);
+    let mut client = Client::setup_only(&server);
     let mut reply = client.negotiate(2, &[0x0002, LARGE_TEMPLATES, PAYOUT_OUTPUTS]);
     assert_eq!(
         (reply.header().ext_type(), reply.header().msg_type()),
@@ -786,13 +909,18 @@ fn large_templates_are_granted_and_each_template_is_pushed() {
     assert_eq!(reply.payload().to_vec(), [2, 0, 1, 0, 0x54, 0x4c]);
     client.constraints(122);
     let (template, _) = client.future_template();
-    let mut received = Received::default();
-    received.announced(template.id);
-    let frames = client.push(&mut received, &template);
-    assert_eq!(frames.len(), 1, "one Success");
-    let pushed = received.pushed(template.id).unwrap();
-    let pushed: Vec<Vec<u8>> = pushed.transactions.iter().map(|tx| tx.to_vec()).collect();
-    assert_eq!(pushed, bytes);
+    assert_eq!(
+        template.limits,
+        TemplateLimits {
+            template_id: template.id,
+            block_size_limit: 64_000_000,
+            max_tx_size: 1_000_000,
+            max_coinbase_size: 1_000_000,
+            min_tx_size: 65,
+        }
+    );
+    assert_eq!(template.frames.len(), 1, "one Success");
+    assert_eq!(template.transactions, bytes);
     assert!(client.quiet(Duration::from_millis(300)));
     assert_eq!(client.request(template.id), Ok(bytes));
     client.send_extension(
@@ -824,19 +952,14 @@ fn a_negotiating_client_gets_a_delta_after_a_new_parent() {
     }
     let server = Running::templates(node.clone(), Arc::new(TestDirectory::new()));
     let mut client = Client::setup(&server);
-    client.negotiate(1, &[LARGE_TEMPLATES]);
     client.constraints(122);
     let (template, parent) = client.future_template();
-    let mut received = Received::default();
-    received.announced(template.id);
-    client.push(&mut received, &template);
+    assert_eq!(template.transactions, first);
     node.lock().unwrap().transactions = second_txs;
     client.submit(&solve(&template, &parent, 1, false, None));
     let (next, _) = client.future_template();
-    received.announced(next.id);
-    let frames = client.push(&mut received, &next);
-    assert_eq!(frames.len(), 2, "Kept, then the Success");
-    let kept = RequestTransactionDataKept::decode(&frames[0].2).unwrap();
+    assert_eq!(next.frames.len(), 2, "Kept, then the Success");
+    let kept = RequestTransactionDataKept::decode(&next.frames[0].2).unwrap();
     assert_eq!(
         (kept.template_id, kept.base_template_id, kept.kept.len()),
         (next.id, template.id, 2)
@@ -845,17 +968,10 @@ fn a_negotiating_client_gets_a_delta_after_a_new_parent() {
         let bit = kept.kept[index / 8] >> (index % 8) & 1 == 1;
         assert_eq!(bit, second.contains(tx), "{index}");
     }
-    let mut success = frames[1].2.clone();
+    let mut success = next.frames[1].2.clone();
     let data: RequestTransactionDataSuccess = binary_sv2::from_bytes(&mut success).unwrap();
     assert_eq!(data.transaction_list.iter().count(), 2);
-    let pushed: Vec<Vec<u8>> = received
-        .pushed(next.id)
-        .unwrap()
-        .transactions
-        .iter()
-        .map(|tx| tx.to_vec())
-        .collect();
-    assert_eq!(pushed, second);
+    assert_eq!(next.transactions, second);
     assert_eq!(client.request(next.id), Ok(second));
 }
 
@@ -882,15 +998,16 @@ fn request_extensions_after_the_constraints_closes_the_session() {
     assert!(client.closed_within(Duration::from_secs(3)));
 }
 
-// What: frames of extensions this provider does not know, with and without
-// the channel bit, before the constraints and after, get no reply and leave
-// the session serving; a client's RequestExtensions.Success is one of them.
+// What: frames of extensions this provider does not know (0x4001), with
+// and without the channel bit, before the negotiation and after the
+// constraints, get no reply and leave the session serving; a client's
+// RequestExtensions.Success is one of them.
 // Look here if: tdp::server::extension changes.
 #[test]
 fn frames_of_unknown_extensions_are_ignored() {
     let server = Running::templates(pool_node(), Arc::new(TestDirectory::new()));
-    let mut client = Client::setup(&server);
-    client.send_extension(0x4c54, 0x00, false, &[1, 2, 3]);
+    let mut client = Client::setup_only(&server);
+    client.send_extension(0x4001, 0x00, false, &[1, 2, 3]);
     client.send_extension(0x4001, 0x01, true, &[0; 8]);
     client.send_extension(
         EXTENSION_TYPE_EXTENSIONS_NEGOTIATION,
@@ -898,10 +1015,52 @@ fn frames_of_unknown_extensions_are_ignored() {
         false,
         &[7, 0, 0, 0],
     );
+    let mut reply = client.negotiate(1, &[LARGE_TEMPLATES]);
+    assert_eq!(
+        reply.header().msg_type(),
+        MESSAGE_TYPE_REQUEST_EXTENSIONS_SUCCESS
+    );
+    assert_eq!(reply.payload().to_vec(), [1, 0, 1, 0, 0x54, 0x4c]);
     client.constraints(122);
     let (template, _) = client.future_template();
-    client.send_extension(0x4c54, 0x02, false, &[]);
+    client.send_extension(0x4001, 0x02, false, &[]);
     assert!(client.request(template.id).is_ok());
+}
+
+// What: NEG-05. A frame of 0x4C54 before it is granted, and frames of
+// 0x5052 and 0x4D4D (with and without the channel bit), which this provider
+// never grants, close the session; so does a 0x4C54 message of Job
+// Declaration after the grant.
+// Why: CHIP "Handshake Rules" rule 5.
+// Look here if: tdp::server::extension or extensions::ungranted changes.
+#[test]
+fn frames_of_ungranted_bitcoin_cash_extensions_close_the_session() {
+    let server = Running::templates(pool_node(), Arc::new(TestDirectory::new()));
+    let mut early = Client::setup_only(&server);
+    early.send_extension(
+        LARGE_TEMPLATES,
+        SUBMIT_SOLUTION_COINBASE_TX,
+        false,
+        &[0; 12],
+    );
+    assert!(early.closed_within(Duration::from_secs(3)));
+    for (extension, channel) in [
+        (PAYOUT_OUTPUTS, false),
+        (MERGE_DISCLOSURE, false),
+        (MERGE_DISCLOSURE, true),
+        (LARGE_TEMPLATES, false),
+    ] {
+        let mut client = Client::setup(&server);
+        client.constraints(122);
+        client.future_template();
+        // 0x4C54 0x02 is ProvideMissingTransactions.Positions, a Job
+        // Declaration message.
+        client.send_extension(extension, 0x02, channel, &[0; 6]);
+        assert!(
+            client.closed_within(Duration::from_secs(3)),
+            "{extension:#x} {channel}"
+        );
+    }
 }
 
 // What: a RequestExtensions whose list is shorter than its count closes the
@@ -913,7 +1072,7 @@ fn a_malformed_request_extensions_closes_the_session() {
     let server = Running::templates(pool_node(), Arc::new(TestDirectory::new()));
     // Request 7 announces two extensions and carries one.
     let malformed: &[u8] = &[7, 0, 2, 0, 0x54, 0x4c];
-    let mut first = Client::setup(&server);
+    let mut first = Client::setup_only(&server);
     first.send_extension(
         EXTENSION_TYPE_EXTENSIONS_NEGOTIATION,
         MESSAGE_TYPE_REQUEST_EXTENSIONS,
@@ -952,9 +1111,10 @@ fn a_template_distribution_frame_with_the_channel_bit_closes_the_session() {
 }
 
 // What: Pickaxe's own template client against this server, over Noise: it
-// asks for 0x4C54, is granted it, and builds its template from the push,
-// which rebuilds the node's transactions and their merkle path.
-// Look here if: either end's negotiation or pushes change.
+// asks for 0x4C54, is granted it, takes the TemplateLimits as its
+// template's bounds and builds its template from the push, which rebuilds
+// the node's transactions and their merkle path.
+// Look here if: either end's negotiation, TemplateLimits or pushes change.
 #[test]
 fn pickaxes_template_client_takes_its_templates_pushed() {
     use super::super::provider::TemplateSource;
@@ -977,7 +1137,15 @@ fn pickaxes_template_client_takes_its_templates_pushed() {
         .map(|tx| tx.to_vec())
         .collect();
     assert_eq!(got, bytes);
-    assert!(source.large_templates());
+    assert_eq!(
+        template.bounds,
+        Bounds {
+            max_tx_size: 1_000_000,
+            max_coinbase_size: 1_000_000,
+            min_tx_size: 65,
+            block_size_limit: Some(64_000_000),
+        }
+    );
 }
 
 // What: a template of 20,000 transactions (1.2 MB, over one 1 MiB page) is
@@ -993,13 +1161,13 @@ fn a_template_over_one_page_is_pushed_and_answered_in_pages() {
     node.lock().unwrap().transactions = txs;
     let server = Running::templates(node, Arc::new(TestDirectory::new()));
     let mut client = Client::setup(&server);
-    client.negotiate(1, &[LARGE_TEMPLATES]);
     client.constraints(122);
     let (template, _) = client.future_template_within(Duration::from_secs(15));
-    let mut received = Received::default();
-    received.announced(template.id);
-    let frames = client.push(&mut received, &template);
-    let kinds: Vec<(u16, u8)> = frames.iter().map(|frame| (frame.0, frame.1)).collect();
+    let kinds: Vec<(u16, u8)> = template
+        .frames
+        .iter()
+        .map(|frame| (frame.0, frame.1))
+        .collect();
     assert_eq!(
         kinds,
         [
@@ -1007,14 +1175,7 @@ fn a_template_over_one_page_is_pushed_and_answered_in_pages() {
             (0, MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_SUCCESS)
         ]
     );
-    let pushed: Vec<Vec<u8>> = received
-        .pushed(template.id)
-        .unwrap()
-        .transactions
-        .iter()
-        .map(|tx| tx.to_vec())
-        .collect();
-    assert_eq!(pushed, bytes);
+    assert_eq!(template.transactions, bytes);
     client.send(
         RequestTransactionData {
             template_id: template.id,
@@ -1045,4 +1206,134 @@ fn a_template_over_one_page_is_pushed_and_answered_in_pages() {
     }
     assert_eq!(pages, 1);
     assert_eq!(answer, bytes);
+}
+
+/// A solution for `template` on `parent` whose coinbase is `size` bytes.
+fn solve_padded(template: &Template, parent: &Parent, size: usize) -> Solved {
+    let coinbase = padded_coinbase(&template.prefix, &[7; 16], template.value, size);
+    let mut solved = solve(template, parent, 7, false, None);
+    let root = fold(double_sha256(&coinbase), &template.path);
+    let mut bytes = solved.version.to_le_bytes().to_vec();
+    bytes.extend(parent.previous);
+    bytes.extend(root);
+    bytes.extend(parent.time.to_le_bytes());
+    bytes.extend(parent.bits.to_le_bytes());
+    bytes.extend(0u32.to_le_bytes());
+    let mut header: Header = consensus::deserialize(&bytes).unwrap();
+    solved.nonce = (0..10_000)
+        .find(|nonce| {
+            header.nonce = *nonce;
+            header.validate_pow(header.target()).is_ok()
+        })
+        .expect("the test target yields a CPU solution");
+    solved.sent = coinbase.clone();
+    solved.plain = coinbase;
+    solved
+}
+
+// What: CB-03 and CB-08. A winning coinbase of exactly the template's
+// max_coinbase_size (1,000,000 bytes) goes as one 0x08 chunk of every byte
+// (a frame past the 64 KiB a core solution needs) and a SubmitSolution
+// with an empty coinbase field; the provider rebuilds it byte for byte and
+// the node gets the block.
+// Why: CHIP "Chunking Rules" rules 2 and 6, "0x08 SubmitSolution.CoinbaseTx".
+// Look here if: Active::handle's chunk path or Sequences changes.
+#[test]
+fn a_coinbase_of_max_coinbase_size_in_chunks_is_rebuilt_and_relayed() {
+    let server = Running::templates(pool_node(), Arc::new(TestDirectory::new()));
+    let mut client = Client::setup(&server);
+    client.constraints(122);
+    let (template, parent) = client.future_template();
+    let solved = solve_padded(&template, &parent, 1_000_000);
+    let (chunks, tail) = chunks::split(&solved.sent, SubmitSolutionCoinbaseTx::HEAD);
+    assert_eq!(
+        (chunks.len(), chunks[0].len(), tail.len()),
+        (1, 1_000_000, 0)
+    );
+    client.submit_chunked(&solved);
+    server.wait(|stats| counts(stats).relay_accepted == 1);
+    let node = server.node.lock().unwrap();
+    let block: Block = consensus::deserialize(&hex::decode(&node.submitted[0]).unwrap()).unwrap();
+    assert!(block.check_merkle_root());
+    assert_eq!(consensus::serialize(&block.txdata[0]), solved.plain);
+}
+
+// What: CB-03 and CB-08 at one byte over: a 1,000,001-byte coinbase closes
+// the session, whether its chunk alone passes max_coinbase_size or the
+// SubmitSolution's tail takes it over; nothing reaches the node.
+// Why: CHIP "Chunking Rules" rule 6.
+// Look here if: Sequences::chunk or Sequences::end changes.
+#[test]
+fn a_coinbase_one_byte_over_max_coinbase_size_closes_the_session() {
+    let server = Running::templates(pool_node(), Arc::new(TestDirectory::new()));
+    let mut client = Client::setup(&server);
+    client.constraints(122);
+    let (template, parent) = client.future_template();
+    let solved = solve_padded(&template, &parent, 1_000_001);
+    client.submit_chunked(&solved);
+    assert!(client.closed_within(Duration::from_secs(3)));
+    let mut split = Client::setup(&server);
+    split.constraints(122);
+    split.future_template();
+    split.send_chunk(template.id, &solved.sent[..1_000_000]);
+    split.submit(&Solved {
+        sent: solved.sent[1_000_000..].to_vec(),
+        plain: Vec::new(),
+        ..solved
+    });
+    assert!(split.closed_within(Duration::from_secs(3)));
+    assert_eq!(server.node.lock().unwrap().submissions, 0);
+}
+
+// What: CB-10 and the other 0x08 receive bounds, each on its own session:
+// 17 one-byte chunks (the cap at max_coinbase_size 1,000,000) keep it open
+// and an 18th closes it; an empty chunk closes it; a chunk for a template
+// whose SubmitSolution already arrived closes it; four template ids open
+// at once keep it open and a fifth closes it. A session kept open still
+// answers RequestTransactionData.
+// Why: CHIP "Chunking Rules" rules 1, 5, 7 and 8 (0x08: 4 open template
+// ids).
+// Look here if: Sequences or OPEN_COINBASES changes.
+#[test]
+fn coinbase_chunks_past_the_receive_bounds_close_the_session() {
+    let server = Running::templates(pool_node(), Arc::new(TestDirectory::new()));
+    let open = || {
+        let mut client = Client::setup(&server);
+        client.constraints(122);
+        let (template, _) = client.future_template();
+        (client, template.id)
+    };
+    assert_eq!(chunks::chunk_cap(1_000_000), 17);
+    let (mut client, id) = open();
+    for _ in 0..17 {
+        client.send_chunk(id, &[1]);
+    }
+    assert!(client.request(id).is_ok());
+    client.send_chunk(id, &[1]);
+    assert!(client.closed_within(Duration::from_secs(3)));
+
+    let (mut client, id) = open();
+    client.send_chunk(id, &[]);
+    assert!(client.closed_within(Duration::from_secs(3)));
+
+    let (mut client, id) = open();
+    client.submit(&Solved {
+        id,
+        sent: vec![1],
+        plain: Vec::new(),
+        version: 0,
+        time: 0,
+        nonce: 0,
+    });
+    assert!(client.request(id).is_ok());
+    client.send_chunk(id, &[1]);
+    assert!(client.closed_within(Duration::from_secs(3)));
+
+    let (mut client, id) = open();
+    for other in 1..=4 {
+        client.send_chunk(id + other, &[1]);
+    }
+    assert!(client.request(id).is_ok());
+    client.send_chunk(id + 5, &[1]);
+    assert!(client.closed_within(Duration::from_secs(3)));
 }

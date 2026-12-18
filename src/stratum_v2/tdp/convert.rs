@@ -159,10 +159,10 @@ impl Assembled {
 /// The checks (D24)
 /// What: the coinbase script must begin with the height push sent, the
 /// version may differ only in the version-rolling bits, the header must
-/// meet the block target (and on Chipnet not be more than 20
-/// minutes after the parent on normal bits, nor at or before then on the
-/// limit's bits unless ASERT gives them), and the block must fit the
-/// size limit. A
+/// meet the block target (and on Chipnet not be past the
+/// minimum-difficulty point on normal bits, nor at or before it on the
+/// limit's bits unless ASERT gives them), the block must fit the size limit
+/// and the coinbase the maximum coinbase size. A
 /// solution failing one is still assembled, and the caller sends it to the
 /// node at a bounded rate instead of saving it.
 /// Why: the checks keep spam out of the relay journal, but a bug in them
@@ -170,7 +170,18 @@ impl Assembled {
 /// Look here if: a pool's block is counted "refused locally", or the node
 /// gets blocks Pickaxe's checks refused.
 pub fn assemble(template: &BchTemplate, solution: &SubmitSolution) -> Result<Assembled, String> {
-    let coinbase = strip_bip141(solution.coinbase_tx.as_ref())?;
+    assemble_with(template, solution, solution.coinbase_tx.as_ref())
+}
+
+/// `assemble` with the whole winning coinbase given apart: the
+/// SubmitSolution.CoinbaseTx chunks (0x4C54 0x08) followed by the
+/// solution's own `coinbase_tx`.
+pub fn assemble_with(
+    template: &BchTemplate,
+    solution: &SubmitSolution,
+    coinbase: &[u8],
+) -> Result<Assembled, String> {
+    let coinbase = strip_bip141(coinbase)?;
     let tx: Transaction =
         consensus::deserialize(&coinbase).map_err(|_| "malformed solution coinbase")?;
     if !tx.is_coinbase() || tx.input.len() != 1 {
@@ -200,6 +211,8 @@ pub fn assemble(template: &BchTemplate, solution: &SubmitSolution) -> Result<Ass
         Some("bad-diffbits")
     } else if coinbase.len() as u64 > template.coinbase_budget() {
         Some("block-size")
+    } else if coinbase.len() as u64 > template.bounds.max_coinbase_size {
+        Some("coinbase-size")
     } else {
         None
     };
@@ -285,6 +298,48 @@ pub(super) mod tests {
             bytes.extend([0; 32]);
         }
         bytes.extend(0u32.to_le_bytes());
+        bytes
+    }
+
+    /// A coinbase as `sri_coinbase` builds it, with a second, zero-value output
+    /// whose script fills it to exactly `size` bytes.
+    pub(in crate::stratum_v2::tdp) fn padded_coinbase(
+        prefix: &[u8],
+        extranonce: &[u8],
+        value: u64,
+        size: usize,
+    ) -> Vec<u8> {
+        let plain = sri_coinbase(prefix, extranonce, value, false);
+        // version | 1 input (outpoint, script length, script, sequence) | the
+        // output count.
+        let count_at = 4 + 1 + 36 + 1 + prefix.len() + extranonce.len() + 4;
+        assert_eq!(plain[count_at], 1);
+        let mut bytes = plain[..plain.len() - 4].to_vec();
+        bytes[count_at] = 2;
+        bytes.extend(0u64.to_le_bytes());
+        let room = size - bytes.len() - 4;
+        // The script's length as a canonical CompactSize.
+        let script = match room {
+            ..=0xfd => {
+                bytes.push((room - 1) as u8);
+                room - 1
+            }
+            0x100..=0x1_0002 => {
+                bytes.push(0xfd);
+                bytes.extend(((room - 3) as u16).to_le_bytes());
+                room - 3
+            }
+            0x1_0005.. => {
+                bytes.push(0xfe);
+                bytes.extend(((room - 5) as u32).to_le_bytes());
+                room - 5
+            }
+            _ => panic!("no canonical script length fills {room} bytes"),
+        };
+        bytes.push(0x6a);
+        bytes.resize(bytes.len() + script - 1, 0);
+        bytes.extend(0u32.to_le_bytes());
+        assert_eq!(bytes.len(), size);
         bytes
     }
 
