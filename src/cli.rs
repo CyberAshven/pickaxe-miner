@@ -512,8 +512,14 @@ pub enum StratumV2Command {
         /// updated and runs with --node-rpc, --node-zmq and --address (see
         /// docs/p2pool.md). SV1 devices connect to --sv1-listen. With
         /// --public it is a pool for other people: see --public.
-        #[arg(long, requires = "sv1_listen", conflicts_with = "upstream")]
+        #[arg(long, conflicts_with = "upstream")]
         own_p2pool: bool,
+        /// Run as the always-on P2Pool service a node starts (see
+        /// docs/node-requirements.md): no screen, the saved ASIC setup's
+        /// ports and pool, status lines on stdout, updates of P2Pool and
+        /// Pickaxe in the background, and a stop when stdin closes.
+        #[arg(long, requires = "own_p2pool")]
+        service: bool,
         /// Run a public pool: each miner's username is their own payout
         /// address (q or p, optionally with .worker) and the blocks they find
         /// pay them; the Pickaxe donation comes off first, then your fee.
@@ -1761,6 +1767,51 @@ mod tests {
             .check_p2pool_flags()
             .unwrap_err()
             .contains("--own-p2pool"));
+    }
+
+    // What: the command line a node starts the P2Pool service with
+    // (contracts C2) parses without --sv1-listen, and --service goes only
+    // with --own-p2pool.
+    // Why: the node passes no ports; the service takes them from the saved
+    // ASIC setup.
+    // Look here if: BCHN Dirty's service start fails to parse.
+    #[test]
+    fn cli_parses_the_c2_service_command_line() {
+        let cli = Cli::try_parse_from([
+            "pickaxe",
+            "stratum-v2",
+            "serve",
+            "--own-p2pool",
+            "--service",
+            "--network",
+            "chipnet",
+            "--node-rpc",
+            "http://127.0.0.1:48334",
+            "--node-zmq",
+            "off",
+            "--source",
+            "node",
+            "--address",
+            "bchtest:qqmd9unmhkpx4pkmr6fkrr8rm6y77vckjvqe8aey35",
+        ])
+        .unwrap();
+        cli.check_p2pool_flags().unwrap();
+        assert_eq!(cli.network.as_deref(), Some("chipnet"));
+        let Some(Commands::StratumV2 {
+            command:
+                StratumV2Command::Serve {
+                    own_p2pool: true,
+                    service,
+                    sv1_listen,
+                    ..
+                },
+        }) = cli.command
+        else {
+            panic!("serve options missing")
+        };
+        assert!(service);
+        assert_eq!(sv1_listen, None);
+        assert!(Cli::try_parse_from(["pickaxe", "stratum-v2", "serve", "--service"]).is_err());
     }
 
     #[test]

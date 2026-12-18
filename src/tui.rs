@@ -350,6 +350,7 @@ pub fn asic_serve_command(
         upstream,
         upstream_key: Vec::new(),
         own_p2pool,
+        service: false,
         public,
         pool_fee,
         pool_fee_mode,

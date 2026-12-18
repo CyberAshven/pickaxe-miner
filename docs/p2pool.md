@@ -186,6 +186,16 @@ The secrets reach P2Pool as `P2POOL_STRATUM__SV2_AUTHORITY_SECRET_KEY`,
 and the key path with `__` between levels, as P2Pool's loader reads them.
 (P2Pool's sample config names `P2POOL__STRATUM__...`, which it ignores.)
 
+## The node's service
+
+`stratum-v2 serve --own-p2pool --service` runs P2Pool with the ASIC server
+and no screen, for as long as the node that started it runs (see
+[What Pickaxe needs from a BCH node](node-requirements.md#the-always-on-p2pool-service)).
+It holds `p2pool/owner.lock`, so the window, `pickaxe p2pool run` and a
+second service never run a second P2Pool from the same folder; it saves its
+status in `p2pool/service-status.json`, which the window shows while the
+service runs.
+
 ## Finding other P2Pool servers
 
 The owner's names: a **Non-custodial Pool** is a P2Pool running alone on its

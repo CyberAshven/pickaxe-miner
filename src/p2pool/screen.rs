@@ -315,7 +315,7 @@ pub(crate) fn prepare_with(
     let checked = release::check_with(home, feed);
     match (current, checked) {
         (None, Ok(Check::Available { release, .. })) => {
-            println!(
+            eprintln!(
                 "Installing P2Pool {} from {}…",
                 release.tag,
                 release::REPOSITORY
@@ -339,7 +339,7 @@ pub(crate) fn prepare_with(
         (Some(current), Ok(Check::Available { release, .. }))
             if settings.auto_update && !no_update =>
         {
-            println!(
+            eprintln!(
                 "Updating P2Pool {} to {}…",
                 current.label(),
                 release.label()

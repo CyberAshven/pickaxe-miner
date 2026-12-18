@@ -1394,7 +1394,9 @@ fn coordinators(addresses: &[String], keys: &[String]) -> Result<Vec<(String, St
 /// Whether a start from a Linux desktop without a terminal
 /// reopens in one: never for a headless run (`--no-tui`, `--json`), a
 /// farm system's (`farm-os`), which may run without a terminal while the
-/// desktop is up, or the desktop window (`gui`), which needs none.
+/// desktop is up, the desktop window (`gui`), which needs none, or the
+/// P2Pool service a node starts with its stdin and stdout on pipes
+/// (`--service`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn should_relaunch(
     args: &[std::ffi::OsString],
@@ -1402,9 +1404,13 @@ fn should_relaunch(
     stdout_tty: bool,
     desktop: bool,
 ) -> bool {
-    let headless = args
-        .iter()
-        .any(|arg| arg == "--no-tui" || arg == "--json" || arg == "farm-os" || arg == "gui");
+    let headless = args.iter().any(|arg| {
+        arg == "--no-tui"
+            || arg == "--json"
+            || arg == "farm-os"
+            || arg == "gui"
+            || arg == "--service"
+    });
     !stdin_tty && !stdout_tty && desktop && !headless
 }
 
@@ -1904,6 +1910,16 @@ fn run_application(open_profiles: bool) {
                         exit_after_error(1);
                     }
                 }
+            }
+            // The always-on P2Pool service a node starts: its exit code
+            // tells the node what to do next (docs/node-requirements.md).
+            #[cfg(feature = "stratum-v2")]
+            cli::StratumV2Command::Serve { service: true, .. } => {
+                let exit = stratum_v2::service::run(&cfg, &config_path, saved_config.as_ref());
+                if let stratum_v2::service::ServiceExit::Failed(error) = &exit {
+                    eprintln!("error: {error}");
+                }
+                std::process::exit(exit.code());
             }
             action => {
                 #[cfg(feature = "stratum-v2")]
@@ -2589,6 +2605,26 @@ mod tests {
                 "{headless:?}"
             );
         }
+    }
+
+    // What: the P2Pool service a node starts from a desktop, with stdin and
+    // stdout on pipes, never reopens in a terminal.
+    // Why: a terminal window would pop up with the node, and the node would
+    // lose the service's status lines and its stdin.
+    // Look here if: a terminal opens when the node starts P2Pool.
+    #[test]
+    fn the_service_never_reopens_in_a_terminal() {
+        let args: Vec<std::ffi::OsString> = [
+            "pickaxe_miner",
+            "stratum-v2",
+            "serve",
+            "--own-p2pool",
+            "--service",
+        ]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        assert!(!should_relaunch(&args, false, false, true));
     }
 
     #[test]

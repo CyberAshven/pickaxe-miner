@@ -65,7 +65,7 @@ wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12"
 # windows-sys only defines it with that feature on. On 0.61 other crates
 # turned it on for us; nothing else uses 0.101, so Pickaxe asks for it.
 # Look here if: a windows-sys item is "unresolved" on Windows builds only.
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Performance", "Win32_System_Threading", "Wdk_Graphics_Direct3D"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Performance", "Win32_System_Threading", "Wdk_Graphics_Direct3D"] }
 
 [target.'cfg(unix)'.dependencies]
 # SIGTERM to the P2Pool child and the Linux parent-death signal.
