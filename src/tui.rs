@@ -9735,7 +9735,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         Line::from("- / [        decrease intensity 10%"),
         Line::from("arrows       adjust intensity 5%"),
         Line::from("Space / P    pause or resume"),
-        Line::from("R            reconnect the current source"),
+        Line::from("R            reconnect through the next server"),
         Line::from("S            settings"),
         Line::from("A            advanced settings"),
         Line::from("I            connection info: the command rigs run to join"),

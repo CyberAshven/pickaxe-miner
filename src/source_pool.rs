@@ -652,6 +652,13 @@ impl SourceCatalog {
         Ok(())
     }
 
+    /// Whether the miner added this source (a configured server or node),
+    /// rather than it coming from the built-in list.
+    pub(crate) fn is_user(&self, kind: SourceKind, endpoint: &str) -> bool {
+        self.find_index(kind, endpoint)
+            .is_some_and(|index| self.entries[index].provenance == SourceProvenance::User)
+    }
+
     /// Finds the catalog index of a source with the requested identity.
     fn find_index(&self, kind: SourceKind, endpoint: &str) -> Option<usize> {
         self.entries

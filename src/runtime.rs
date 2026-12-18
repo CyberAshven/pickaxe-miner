@@ -69,6 +69,12 @@ const CLAIM_RELAY_KEEPALIVE: Duration = Duration::from_secs(30);
 const RECONNECT_MIN: Duration = Duration::from_millis(400);
 const RECONNECT_MAX: Duration = Duration::from_secs(8);
 const REFRESH_RECONNECT_THRESHOLD: u8 = 3;
+/// What: the shortest time between two manual reconnects (Reconnect in the
+/// window, `R` or `/reconnect` in the terminal).
+/// Why: each accepted press drops the session and dials at once, so repeated
+/// presses must not become a stream of connections to someone's server.
+/// Look here if: Reconnect answers "reconnect again in N s".
+const MANUAL_RECONNECT_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefreshFailureKind {
@@ -546,6 +552,33 @@ impl NativePhotonEquivalenceProof {
 /// Converts elapsed time to the capability clock in milliseconds.
 fn source_capability_now_ms(epoch: Instant) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What: how long a manual reconnect must still wait, or `None` when it may
+/// dial now.
+/// Why: see [`MANUAL_RECONNECT_INTERVAL`].
+/// Look here if: a press is refused, or presses dial too often.
+fn manual_reconnect_wait(last: Option<Instant>, now: Instant) -> Option<Duration> {
+    let elapsed = now.saturating_duration_since(last?);
+    MANUAL_RECONNECT_INTERVAL
+        .checked_sub(elapsed)
+        .filter(|wait| !wait.is_zero())
+}
+
+/// What: where a manual reconnect goes. A public server is moved to the end,
+/// so the next eligible server is dialed first and the current one only if
+/// no other answers. A server the miner added (their own Fulcrum) stays
+/// first.
+/// Why: Reconnect used to dial the current server first, so a miner on a
+/// slow or stuck public server pressed it and stayed on the same server.
+/// Look here if: Reconnect stays on one public server, or leaves the
+/// miner's own server.
+fn manual_reconnect_preference(sources: &SourceCatalog, active: &str) -> ReconnectPreference {
+    if sources.is_user(SourceKind::Fulcrum, active) {
+        ReconnectPreference::PreferActive
+    } else {
+        ReconnectPreference::RotateAway
+    }
 }
 
 /// Filters configured Fulcrum endpoints by current source capability.
@@ -3567,6 +3600,7 @@ fn run_supervisor(
     let mut reconnect_backoff = RECONNECT_MIN;
     let mut next_reconnect = Instant::now();
     let mut reconnect_preference = ReconnectPreference::PreferActive;
+    let mut last_manual_reconnect: Option<Instant> = None;
     let mut next_state_refresh = Instant::now() + PHOTON_STATE_RECHECK;
     let mut next_notice_check = Instant::now();
     let mut last_state_refresh = Instant::now();
@@ -3731,11 +3765,19 @@ fn run_supervisor(
                     let _ = reply.send(result);
                 }
                 Ok(SupervisorCommand::Reconnect(reply)) => {
+                    let now = Instant::now();
                     let result = if pending_winners != 0 {
                         Err("reconnect unavailable while runtime work is pending".into())
+                    } else if let Some(wait) = manual_reconnect_wait(last_manual_reconnect, now) {
+                        Err(format!(
+                            "reconnect again in {} s",
+                            wait.as_millis().div_ceil(1000)
+                        ))
                     } else {
+                        last_manual_reconnect = Some(now);
                         session = None;
-                        reconnect_preference = ReconnectPreference::PreferActive;
+                        reconnect_preference =
+                            manual_reconnect_preference(&sources, &active_fulcrum_endpoint);
                         state = SupervisorState::Reconnecting;
                         last_error = None;
                         reconnect_backoff = RECONNECT_MIN;
@@ -7321,6 +7363,76 @@ mod tests {
         assert_eq!(
             failures.failure(RefreshFailureKind::Transport),
             RefreshFailureAction::ReconnectCurrent
+        );
+    }
+
+    #[test]
+    /// Checks that a manual reconnect may dial only once the interval has
+    /// passed: 1 ms early waits 1 ms, exactly on time and 1 ms late dial.
+    fn manual_reconnect_waits_the_interval_between_presses() {
+        let pressed = Instant::now();
+        assert_eq!(manual_reconnect_wait(None, pressed), None);
+        assert_eq!(
+            manual_reconnect_wait(Some(pressed), pressed),
+            Some(MANUAL_RECONNECT_INTERVAL)
+        );
+        let one_ms = Duration::from_millis(1);
+        assert_eq!(
+            manual_reconnect_wait(Some(pressed), pressed + MANUAL_RECONNECT_INTERVAL - one_ms),
+            Some(one_ms)
+        );
+        assert_eq!(
+            manual_reconnect_wait(Some(pressed), pressed + MANUAL_RECONNECT_INTERVAL),
+            None
+        );
+        assert_eq!(
+            manual_reconnect_wait(Some(pressed), pressed + MANUAL_RECONNECT_INTERVAL + one_ms),
+            None
+        );
+        // A clock that reads earlier than the press still waits, never panics.
+        let later = pressed + one_ms;
+        assert_eq!(
+            manual_reconnect_wait(Some(later), pressed),
+            Some(MANUAL_RECONNECT_INTERVAL)
+        );
+    }
+
+    #[test]
+    /// Checks that a manual reconnect leaves a public server for the next
+    /// one, on every rotation, and keeps it only as the last choice.
+    fn manual_reconnect_dials_the_next_public_server_first() {
+        let mut sources = SourceCatalog::mainnet();
+        let active = crate::protocol::FULCRUM_WSS_BOOTSTRAP[0];
+        sources
+            .record_success(SourceKind::Fulcrum, active, 0, 30)
+            .unwrap();
+        let preference = manual_reconnect_preference(&sources, active);
+        assert_eq!(preference, ReconnectPreference::RotateAway);
+        for rotation_key in 0..crate::protocol::FULCRUM_WSS_BOOTSTRAP.len() as u64 {
+            let endpoints =
+                eligible_fulcrum_endpoints(&sources, 0, rotation_key, Some(active), preference);
+            assert_eq!(endpoints.len(), AUTO_PROBE_LIMIT);
+            assert_ne!(endpoints[0], active, "rotation {rotation_key}");
+            assert_eq!(endpoints.last().map(String::as_str), Some(active));
+        }
+    }
+
+    #[test]
+    /// Checks that a manual reconnect keeps a server the miner added first,
+    /// and treats a node or unknown endpoint like a public server.
+    fn manual_reconnect_keeps_the_miners_own_server_first() {
+        let mut sources = SourceCatalog::mainnet();
+        let own = "wss://fulcrum.home.invalid:50004";
+        sources
+            .add_user(SourceKind::Fulcrum, own, "Configured Fulcrum")
+            .unwrap();
+        let preference = manual_reconnect_preference(&sources, own);
+        assert_eq!(preference, ReconnectPreference::PreferActive);
+        let endpoints = eligible_fulcrum_endpoints(&sources, 0, 0, Some(own), preference);
+        assert_eq!(endpoints.first().map(String::as_str), Some(own));
+        assert_eq!(
+            manual_reconnect_preference(&sources, "http://127.0.0.1:8332"),
+            ReconnectPreference::RotateAway
         );
     }
 
