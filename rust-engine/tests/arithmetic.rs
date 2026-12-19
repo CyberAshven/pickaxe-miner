@@ -441,23 +441,28 @@ fn t2_blocks_match_serialized_transactions_at_every_shift() {
                         u32::from_be_bytes(padded[at..at + 4].try_into().unwrap())
                     })
                 };
-                let blocks = unsafe {
-                    [
+                // Block 10 exists only when the layout has eleven blocks,
+                // as in the engine; its padding offsets assume it.
+                let mut blocks = unsafe {
+                    vec![
                         t2_block::block::<SHIFT, 7>(source.as_ptr(), baton, reward, j),
                         t2_block::block::<SHIFT, 8>(source.as_ptr(), baton, reward, j),
                         t2_block::block::<SHIFT, 9>(source.as_ptr(), baton, reward, j),
-                        t2_block::block::<SHIFT, 10>(source.as_ptr(), baton, reward, j),
                     ]
                 };
+                if t2_block::sha256_blocks(SHIFT) > 10 {
+                    blocks.push(unsafe {
+                        t2_block::block::<SHIFT, 10>(source.as_ptr(), baton, reward, j)
+                    });
+                }
+                assert_eq!(7 + blocks.len(), t2_block::sha256_blocks(SHIFT));
                 let mut state = sha256::INITIAL;
                 for block in padded[..448].chunks_exact(64) {
                     sha256::compress_bytes(&mut state, block.try_into().unwrap());
                 }
                 for (index, block) in blocks.iter().enumerate() {
-                    if 7 + index < t2_block::sha256_blocks(SHIFT) {
-                        assert_eq!(*block, expected(7 + index), "shift {SHIFT}, j {j}");
-                        sha256::compress(&mut state, *block);
-                    }
+                    assert_eq!(*block, expected(7 + index), "shift {SHIFT}, j {j}");
+                    sha256::compress(&mut state, *block);
                 }
                 let digest: [u8; 32] = Sha256::digest(Sha256::digest(&completed)).into();
                 assert_eq!(sha256::hash_state(state), digest, "shift {SHIFT}, j {j}");
