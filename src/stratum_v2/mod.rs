@@ -14,6 +14,9 @@ pub mod channel;
 pub mod command;
 #[cfg(feature = "stratum-v2")]
 pub mod device_api;
+// Chunked coinbase fields and paged transaction ids (0x4C54, 0x5052 0x07).
+#[cfg(feature = "stratum-v2")]
+pub mod chunks;
 // The SV2 extensions shared with the Knuth node: 0x0001, 0x0002, 0x5052 and
 // 0x4C54.
 #[cfg(feature = "stratum-v2")]

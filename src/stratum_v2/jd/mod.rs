@@ -42,15 +42,6 @@ pub const DECLARATIONS_PER_MINUTE: usize = 30;
 /// Transactions one DeclareMiningJob may list: SV2 counts them in 16 bits.
 /// BCH large templates (0x4C54) page the rest ahead of it.
 pub const MAX_DECLARED_TXS: usize = 65_535;
-/// Bytes of BCH's smallest transaction since Upgrade 9 (BCHN
-/// `MIN_TX_SIZE_UPGRADE9`): a block of `size_limit` bytes holds at most
-/// `size_limit / 65` of them, which bounds a declaration's list.
-pub const MIN_TX_SIZE: u64 = 65;
-/// Missing transactions the pool asks a client without BCH large templates
-/// for at once: its reply must carry all of them in one 16 MiB frame. A
-/// client with large templates may answer a prefix, so it is asked for up to
-/// 65,535 at once.
-pub const MISSING_PER_ROUND: usize = 2_048;
 /// How long a request for missing transactions waits for its reply.
 pub const PENDING_EXPIRY: Duration = Duration::from_secs(30);
 /// Declared transaction memory the pool allows at least: twice the 32 MB

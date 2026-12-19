@@ -728,6 +728,7 @@ fn provided_templates_are_checked_like_a_nodes() {
         transactions: bytes.clone(),
         merkle_path: &path,
         reserve: 122,
+        limits: None,
     };
     let template = BchTemplate::from_provided(base(&[3, 0x15, 0xf9, 0x04, 0xaa])).unwrap();
     assert_eq!(template.height, 325_909);
@@ -857,4 +858,28 @@ fn job_declaration_jobs_carry_the_commitment_and_the_pool_rule_accepts_them() {
     declared.extend(extranonce);
     declared.extend(&parts.suffix);
     assert_eq!(local.bytes, declared);
+}
+
+// What: on Chipnet the minimum-difficulty point follows the new block's
+// interval: 1200 s for block 332,450, the last ten-minute block, and 120 s
+// for every block from 332,451 on. A normal-bits header at the point is
+// valid and one second past it is not.
+// Why: Faster Blocks made BCHN's gap twice the new block's interval, so a
+// fixed 1200 s let devices mine 18 minutes of headers the node refuses as
+// bad-diffbits.
+// Look here if: a Chipnet block is refused as bad-diffbits, or the
+// minimum-difficulty job comes late.
+#[test]
+fn chipnet_minimum_difficulty_gap_follows_the_block_interval() {
+    let mut template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+    let parent = template.current_time;
+    template.parent_time = Some(parent);
+    for (height, gap) in [(332_450, 1_200), (332_451, 120), (332_452, 120)] {
+        template.height = height;
+        assert_eq!(template.min_difficulty_gap(), gap, "{height}");
+        assert!(!template.stale_bits(parent + gap - 1), "{height}");
+        assert!(!template.stale_bits(parent + gap), "{height}");
+        assert!(template.stale_bits(parent + gap + 1), "{height}");
+        assert_eq!(template.stale_from(), Some(parent + gap + 1), "{height}");
+    }
 }

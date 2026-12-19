@@ -1,16 +1,19 @@
 //! One Template Distribution client: SetupConnection, its coinbase output
 //! constraints, then this server's templates as the node worker publishes
 //! them, transaction data on request, and its solutions relayed to the node.
-//! A client that negotiates 0x4C54 is pushed each
-//! template's transactions (see `large`).
+//! A client must negotiate 0x4C54 first: it is then pushed each template's
+//! TemplateLimits and transactions (see `large`), and may send a coinbase
+//! over 65,535 bytes in SubmitSolution.CoinbaseTx chunks.
 
 use super::super::{
+    chunks::Sequences,
     extensions::{
-        negotiation_answer, ExtensionMessage, RequestExtensions, LARGE_TEMPLATES, NEGOTIATION,
-        REQUEST_EXTENSIONS,
+        negotiation_answer, requirement_refusal, ungranted, ExtensionMessage, RequestExtensions,
+        SubmitSolutionCoinbaseTx, LARGE_TEMPLATES, NEGOTIATION, REQUEST_EXTENSIONS,
+        SUBMIT_SOLUTION_COINBASE_TX,
     },
     server::{update_relay_stats, Relay, Shared},
-    template::{BchTemplate, Hash},
+    template::{BchTemplate, Hash, MAX_TX_SIZE},
     transport::{Limits, Receiver, Sender, Session},
     wire::encoded,
 };
@@ -47,6 +50,9 @@ const REQUESTS_PER_SECOND: usize = 4;
 const CONSTRAINTS_INTERVAL: Duration = Duration::from_secs(1);
 /// How often a solution Pickaxe's checks refused may still reach the node.
 const UNCHECKED_INTERVAL: Duration = Duration::from_secs(10);
+/// Open SubmitSolution.CoinbaseTx sequences per client: the active
+/// template and those competing for the tip (CHIP "Chunking Rules").
+const OPEN_COINBASES: usize = 4;
 
 struct Retained {
     id: u64,
@@ -68,9 +74,10 @@ struct Active {
     resend: Option<Instant>,
     last_constraints: Instant,
     requests: VecDeque<Instant>,
-    /// The pushes, once the client negotiated
-    /// 0x4C54.
-    large: Option<Pusher>,
+    /// The client's pushes (it negotiated 0x4C54).
+    large: Pusher,
+    /// SubmitSolution.CoinbaseTx chunks by template id.
+    coinbases: Sequences<u64>,
 }
 
 /// Serves one client until it leaves, breaks the protocol or the server
@@ -113,10 +120,21 @@ fn session_loop(
             return Ok(());
         };
         if !extension(&mut frame, sender, &mut large, true)? {
-            break constraints(&mut frame)?
-                .ok_or("template client sent no coinbase constraints")?;
+            let reserve =
+                constraints(&mut frame)?.ok_or("template client sent no coinbase constraints")?;
+            if !large {
+                // Constraints before 0x4C54 was negotiated: refused, and the
+                // refusal is final for this connection.
+                sender.send(requirement_refusal(0, &[], |_| false, LARGE_TEMPLATES)?)?;
+                return Err("template client did not negotiate 0x4C54".into());
+            }
+            break reserve;
         }
     };
+    // 0x4C54 peers take frames up to the full U24 payload each way (CHIP
+    // "Frame Size and Merkle Path Depth" rule 1): a coinbase chunk may fill
+    // one.
+    receiver.set_limits(Limits::JD);
     let mut active = Active {
         reserve,
         generation: None,
@@ -125,7 +143,8 @@ fn session_loop(
         resend: None,
         last_constraints: Instant::now(),
         requests: VecDeque::new(),
-        large: large.then(Pusher::default),
+        large: Pusher::default(),
+        coinbases: Sequences::new(Some(OPEN_COINBASES)),
     };
     while !shared.stop.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -258,19 +277,19 @@ fn constraints(frame: &mut SerializedFrame) -> Result<Option<u32>, String> {
 // error. #### BCH large templates: RequestExtensions (extension 0x0001,
 // message 0x00, channel bit clear) before the constraints grants 0x4C54
 // when it is asked for, answering RequestExtensions.Success listing only
-// it; one without it is answered with RequestExtensions.Error, every
-// requested extension unsupported and none required. The latest request
-// decides. A malformed request, or one after the constraints, closes the
-// session. Once 0x4C54 is granted its messages come only from the server,
-// so the client's close the session; any other extension's frame is
-// discarded.
-// Why: Knuth's provider answers so (template_provider.cpp:383-419), and SV2
-// requires frames of an unknown extension meant for this end to be
-// discarded and ignored. A negotiating client sends RequestExtensions right
-// after SetupConnection.Success and waits for the answer.
-// Look here if: a client that asks for extensions gets no templates, is
-// pushed data it did not negotiate, or an extension's frame closes a
-// template session.
+// it. One without it is refused with RequestExtensions.Error, every
+// requested extension unsupported and 0x4C54 required, and the session
+// ends. A malformed request, or one after the constraints, closes the
+// session. Once 0x4C54 is granted the client may send only its
+// SubmitSolution.CoinbaseTx (handled by `Active::handle`); any other of its
+// messages closes the session, and so does any frame of 0x4C54, 0x5052 or
+// 0x4D4D that was not granted. Any other extension's frame is discarded.
+// Why: CHIP-2026-12, "Serving Bitcoin Cash" rules 1 and 3 (a Template
+// Provider that serves transaction data requires 0x4C54; this one serves
+// nothing backward-compatibly) and "Handshake Rules" rule 5; SV2 requires
+// frames of an unknown extension meant for this end to be discarded.
+// Look here if: a client that asks for extensions gets no templates, or an
+// extension's frame closes a template session.
 /// Answers or discards an extension's frame: true when the frame was one.
 /// Before the constraints (`negotiating`) RequestExtensions is answered and
 /// decides `large`, the 0x4C54 grant.
@@ -296,13 +315,27 @@ fn extension(
             return Err("template client asked for extensions after its constraints".into());
         }
         *large = request.requested.contains(&LARGE_TEMPLATES);
+        if !*large {
+            sender.send(requirement_refusal(
+                request.request_id,
+                &request.requested,
+                |extension| extension == LARGE_TEMPLATES,
+                LARGE_TEMPLATES,
+            )?)?;
+            return Err("template client did not ask for 0x4C54".into());
+        }
         sender.send(negotiation_answer(&request, |extension| {
             extension == LARGE_TEMPLATES
         })?)?;
         return Ok(true);
     }
-    if *large && extension == LARGE_TEMPLATES {
-        return Err("template client sent a large templates message".into());
+    if ungranted(extension, |extension| {
+        *large && extension == LARGE_TEMPLATES
+    }) {
+        return Err("template client sent an extension frame it was not granted".into());
+    }
+    if extension == LARGE_TEMPLATES {
+        return Err("template client sent a large templates message only a provider sends".into());
     }
     Ok(true)
 }
@@ -337,12 +370,14 @@ impl Active {
         // SetNewPrevHash on the same parent goes out as a new parent does: a
         // future template and a SetNewPrevHash with the new bits, after which
         // the earlier templates are stale (answered for 10 seconds more).
-        // Why: on Chipnet the node switches to the limit's bits 20 minutes
-        // after the parent; SetNewPrevHash is the only Template Distribution
-        // message that carries bits, so a current template alone left
-        // clients mining blocks the node would refuse (bad-diffbits).
+        // Why: on Chipnet the node switches to the limit's bits twice the
+        // block interval after the parent (2 minutes for one-minute
+        // blocks); SetNewPrevHash is the only Template Distribution message
+        // that carries bits, so a current template alone left clients
+        // mining blocks the node would refuse (bad-diffbits).
         // Look here if: a template client keeps normal bits past Chipnet's
-        // 20-minute point, or gets a second SetNewPrevHash on one parent.
+        // minimum-difficulty point, or gets a second SetNewPrevHash on one
+        // parent.
         let tip = (template.previous_hash, template.bits);
         let future = self.parent != Some(tip);
         sender.send(convert::new_template(id, future, template)?)?;
@@ -362,34 +397,45 @@ impl Active {
         while self.retained.len() > MAX_RETAINED {
             self.retained.pop_front();
         }
-        // Its transactions follow, unasked.
-        if let Some(pusher) = self.large.as_mut() {
-            pusher.push(id, template);
-        }
+        // Its TemplateLimits, then its transactions, follow unasked (CHIP
+        // "0x09 TemplateLimits" rule 1: before any 0x03 or 0x04 of `id`).
+        sender.send(template.limits(id).frame()?)?;
+        self.large.push(id, template);
         shared.template_stats(|stats| stats.sent = stats.sent.saturating_add(1));
         Ok(())
+    }
+
+    /// The largest coinbase a solution on `template_id` may carry: its
+    /// template's, or the active one (the newest template sent) for a
+    /// template this server no longer holds (CHIP "Chunking Rules", 0x08).
+    /// Today's consensus value only before any template was sent.
+    fn max_coinbase_size(&self, template_id: u64) -> u64 {
+        self.retained
+            .iter()
+            .find(|old| old.id == template_id)
+            .or_else(|| self.retained.back())
+            .map_or(MAX_TX_SIZE, |old| {
+                old.template.limits(old.id).max_coinbase_size
+            })
     }
 
     /// An answer the client asked for is still
     /// to be sent.
     fn answering(&self) -> bool {
-        self.large.as_ref().is_some_and(Pusher::answering)
+        self.large.answering()
     }
 
     /// Transaction data is still to be sent.
     fn sending(&self) -> bool {
-        self.large.as_ref().is_some_and(Pusher::sending)
+        self.large.sending()
     }
 
     /// Sends the next frame of the transaction
     /// data under way, built now from a template the client can still
     /// name.
     fn send_data(&mut self, sender: &mut Sender) -> Result<(), String> {
-        let Some(pusher) = self.large.as_mut() else {
-            return Ok(());
-        };
         let retained = &self.retained;
-        let frame = pusher.next_frame(|id| {
+        let frame = self.large.next_frame(|id| {
             retained
                 .iter()
                 .find(|old| old.id == id)
@@ -409,8 +455,20 @@ impl Active {
         relay: &Relay,
     ) -> Result<(), String> {
         let header = frame.header();
-        let mut granted = self.large.is_some();
-        if extension(frame, sender, &mut granted, false)? {
+        // A coinbase chunk ahead of its SubmitSolution.
+        if header.ext_type_without_channel_msg() == LARGE_TEMPLATES
+            && !header.channel_msg()
+            && header.msg_type() == SUBMIT_SOLUTION_COINBASE_TX
+        {
+            let chunk = SubmitSolutionCoinbaseTx::decode(frame.payload())
+                .ok_or("malformed coinbase chunk")?;
+            let most = self.max_coinbase_size(chunk.template_id);
+            return self
+                .coinbases
+                .chunk(chunk.template_id, &chunk.chunk, most, 0)
+                .map_err(|error| format!("template client sent {error}"));
+        }
+        if extension(frame, sender, &mut true, false)? {
             return Ok(());
         }
         match header.msg_type() {
@@ -433,28 +491,19 @@ impl Active {
                     return Err("template client asked for transaction data too often".into());
                 }
                 self.requests.push_back(now);
-                let id = request.template_id;
-                // Answered with the whole list in
-                // pages after any push under way, never template-too-large.
-                if let Some(pusher) = self.large.as_mut() {
-                    return pusher.request(id);
-                }
-                let reply = match self.retained.iter().find(|old| old.id == id) {
-                    None => convert::transaction_data_error(id, "template-id-not-found")?,
-                    Some(old) if old.stale_since.is_some() => {
-                        convert::transaction_data_error(id, "stale-template-id")?
-                    }
-                    Some(old) => match convert::transaction_data(id, &old.template) {
-                        Ok(frame) => frame,
-                        Err(code) => convert::transaction_data_error(id, code)?,
-                    },
-                };
-                sender.send(reply)?;
+                // Answered with the whole list in pages after any push
+                // under way, never template-too-large.
+                return self.large.request(request.template_id);
             }
             MESSAGE_TYPE_SUBMIT_SOLUTION => {
                 let solution: SubmitSolution =
                     binary_sv2::from_bytes(frame.payload()).map_err(|_| "malformed solution")?;
-                self.solution(&solution, shared, relay)?;
+                let most = self.max_coinbase_size(solution.template_id);
+                let coinbase = self
+                    .coinbases
+                    .end(solution.template_id, solution.coinbase_tx.as_ref(), most)
+                    .map_err(|error| format!("template client sent {error}"))?;
+                self.solution(&solution, &coinbase, shared, relay)?;
             }
             _ => return Err("unexpected template distribution message".into()),
         }
@@ -473,6 +522,7 @@ impl Active {
     fn solution(
         &self,
         solution: &SubmitSolution,
+        coinbase: &[u8],
         shared: &Shared,
         relay: &Relay,
     ) -> Result<(), String> {
@@ -481,7 +531,12 @@ impl Active {
             .retained
             .iter()
             .find(|old| old.id == solution.template_id)
-            .map(|old| (old, convert::assemble(&old.template, solution)));
+            .map(|old| {
+                (
+                    old,
+                    convert::assemble_with(&old.template, solution, coinbase),
+                )
+            });
         let Some((retained, Ok(assembled))) = assembled else {
             shared.template_stats(|stats| stats.invalid = stats.invalid.saturating_add(1));
             return Ok(());
