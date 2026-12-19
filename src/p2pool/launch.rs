@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Ports of the P2Pool node Pickaxe runs, apart from P2Pool's defaults
-/// (3333, 3336, 6884, 46884) so it can sit beside a node run by hand and
-/// beside Pickaxe's own ASIC server. Stratum and the API listen on this
+/// (3336, 6884, 46884) so it can sit beside a node run by hand and beside
+/// Pickaxe's own ASIC server. Stratum V2 and the API listen on this
 /// computer only; Pickaxe's ASIC server is what devices connect to.
-pub const SV1_PORT: u16 = 3360;
+/// P2Pool has no Stratum V1 port: its config refuses `port`.
 pub const SV2_PORT: u16 = 3361;
 pub const P2P_PORT: u16 = 6860;
 pub const API_PORT: u16 = 46860;
@@ -369,7 +369,6 @@ pplns_ttl_days = 7
 
 [stratum]
 hostname = \"127.0.0.1\"
-port = {SV1_PORT}
 start_difficulty = 10000
 minimum_difficulty = 100
 bootstrap_address = {bootstrap}
@@ -1409,7 +1408,7 @@ mod tests {
             "listen_address = \"/ip4/0.0.0.0/tcp/6860\"",
             "dial_peers = []",
             "path = \"C:/Users/miner/Pickaxe/p2pool/store-chipnet-mini.db\"",
-            "hostname = \"127.0.0.1\"\nport = 3360",
+            "hostname = \"127.0.0.1\"\nstart_difficulty = 10000",
             "bootstrap_address = \"bchtest:qrzq5f9ltv70u4su7d40agd4nlnp8qlgqcma6x2tvp\"",
             "zmqpubhashblock = \"tcp://node.example:28332\"",
             "chain = \"bitcoin-cash\"",
@@ -1424,6 +1423,13 @@ mod tests {
             assert!(toml.contains(expected), "{expected}:\n{toml}");
         }
         assert!(!toml.contains("bch_share_chain"));
+        // P2Pool refuses a Stratum V1 `port` in [stratum] and will not start.
+        let stratum = toml.split("[stratum]").nth(1).unwrap();
+        let stratum = stratum.split("\n[").next().unwrap();
+        assert!(
+            !stratum.lines().any(|line| line.starts_with("port")),
+            "{stratum}"
+        );
         assert!(!toml.contains(&secret) && !toml.contains("s3cret") && !toml.contains("p2pool\""));
         let env = plan.environment().unwrap();
         assert!(env.contains(&("P2POOL_STRATUM__SV2_AUTHORITY_SECRET_KEY".into(), secret)));

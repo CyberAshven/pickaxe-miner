@@ -160,8 +160,9 @@ bchtest:...` writes `p2pool/<network>.toml` at each start:
   Pickaxe's own pool key is. P2Pool never makes keys; its public key goes in
   the file and the secret in the environment. Devices on this computer reach
   P2Pool at `stratum2+tcp://127.0.0.1:3361/<public key>`, shown on the screen.
-- **Ports:** Stratum V1 3360 and V2 3361 and the API 46860 on this computer
-  only; P2P 6860 on every interface (on this computer only when standalone).
+- **Ports:** Stratum V2 3361 and the API 46860 on this computer only (P2Pool
+  has no Stratum V1 port); P2P 6860 on every interface (on this computer
+  only when standalone).
   They differ from P2Pool's defaults so a node run by hand and Pickaxe's
   ASIC server can run beside it.
 - **Share chain:** Bitcoin Cash P2Pool uses a single share chain (post-fork
