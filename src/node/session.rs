@@ -50,7 +50,10 @@ pub(super) struct Request<L> {
     params: Value,
     login: L,
     spec: Spec,
-    timeout: Duration,
+    /// When the caller stops waiting, counted from the send: the worker skips
+    /// a request that expired in the queue and gives one it takes in time only
+    /// its remaining budget.
+    deadline: std::time::Instant,
     reply: mpsc::Sender<Result<Value, String>>,
 }
 
@@ -74,7 +77,7 @@ pub(super) fn call<S: Session>(
         params,
         login,
         spec,
-        timeout,
+        deadline: std::time::Instant::now() + timeout,
         reply,
     };
     let threads = threads.get_or_init(|| Mutex::new(HashMap::new()));
@@ -125,19 +128,41 @@ fn start<S: Session>(key: &str) -> tokio::sync::mpsc::UnboundedSender<Request<S:
         };
         let local = tokio::task::LocalSet::new();
         local.block_on(&runtime, async move {
-            let mut session: Option<(S::Login, S)> = None;
+            struct Live<S: Session> {
+                login: S::Login,
+                tls: Option<(Vec<[u8; 32]>, bool)>,
+                session: S,
+            }
+            let mut session: Option<Live<S>> = None;
             while let Some(request) = requests.recv().await {
-                let answer = tokio::time::timeout(request.timeout, async {
-                    let stale = session
-                        .as_ref()
-                        .is_none_or(|(login, _)| *login != request.login);
+                // A caller that gave up while this request waited must not
+                // have it sent afterwards (a queued transaction submission
+                // could still reach the node); one taken in time gets what is
+                // left of its budget, not a fresh one.
+                let remaining = request
+                    .deadline
+                    .saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    let _ = request
+                        .reply
+                        .send(Err("the node did not answer in time".into()));
+                    continue;
+                }
+                let answer = tokio::time::timeout(remaining, async {
+                    let stale = session.as_ref().is_none_or(|live| {
+                        live.login != request.login || live.tls != request.spec.tls
+                    });
                     if stale {
                         session = None;
                         let opened = S::open(&request.spec, &request.login).await?;
-                        session = Some((request.login.clone(), opened));
+                        session = Some(Live {
+                            login: request.login.clone(),
+                            tls: request.spec.tls.clone(),
+                            session: opened,
+                        });
                     }
-                    let (_, live) = session.as_mut().ok_or("no connection")?;
-                    live.call(&request.method, &request.params).await
+                    let live = session.as_mut().ok_or("no connection")?;
+                    live.session.call(&request.method, &request.params).await
                 })
                 .await
                 .unwrap_or_else(|_| Err("the node did not answer in time".into()));
@@ -169,4 +194,201 @@ fn answered(error: &str) -> bool {
     ]
     .iter()
     .any(|mark| error.contains(mark))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Every call that reached the node, so a skipped request is visible.
+    static CALLED: AtomicUsize = AtomicUsize::new(0);
+
+    /// A node that takes `spec.connect` to open and `spec.port` ms to answer.
+    static OPEN_STARTED: OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
+    static OPEN_RELEASE: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+
+    struct Slow {
+        call: Duration,
+    }
+
+    impl Session for Slow {
+        type Login = ();
+
+        async fn open(spec: &Spec, _: &()) -> Result<Self, String> {
+            if !spec.connect.is_zero() {
+                let (lock, ready) = OPEN_STARTED
+                    .get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                let mut rx = OPEN_RELEASE
+                    .get_or_init(|| tokio::sync::watch::channel(false).0)
+                    .subscribe();
+                {
+                    let mut started = lock.lock().unwrap();
+                    *started = true;
+                    ready.notify_all();
+                }
+                let _ = rx.wait_for(|released| *released).await;
+            }
+            Ok(Self {
+                call: Duration::from_millis(u64::from(spec.port)),
+            })
+        }
+
+        async fn call(&mut self, _method: &str, _params: &Value) -> Result<Value, String> {
+            CALLED.fetch_add(1, Ordering::SeqCst);
+            if !self.call.is_zero() {
+                tokio::time::sleep(self.call).await;
+            }
+            Ok(json!(null))
+        }
+    }
+
+    fn spec(open_ms: u64, call_ms: u16) -> Spec {
+        Spec {
+            host: "127.0.0.1".into(),
+            port: call_ms,
+            tls: None,
+            connect: Duration::from_millis(open_ms),
+        }
+    }
+
+    // What: a call whose caller gave up while it waited in the queue never
+    // reaches the node, while one taken in time runs and keeps its budget.
+    // Why: the worker used to start a fresh timeout on dequeue, so a
+    // transaction submission could still be sent after its caller reported a
+    // timeout (and had moved to the next endpoint).
+    // Look here if: a timed-out call still reaches the node.
+    #[test]
+    fn a_request_that_expired_in_the_queue_never_reaches_the_node() {
+        static THREADS: OnceLock<Threads<()>> = OnceLock::new();
+        let key = "session-test-expired".to_string();
+        let (lock, ready) =
+            OPEN_STARTED.get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = OPEN_RELEASE.get_or_init(|| tokio::sync::watch::channel(false).0);
+
+        // Holds the node's thread inside `Slow::open` until released.
+        let first = std::thread::spawn({
+            let key = key.clone();
+            move || {
+                call::<Slow>(
+                    &THREADS,
+                    key,
+                    spec(1, 0),
+                    (),
+                    "getblockcount",
+                    json!([]),
+                    Duration::from_secs(5),
+                )
+            }
+        });
+        {
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = ready.wait(started).unwrap();
+            }
+        }
+        // Queued behind `first`, and guaranteed to expire before `first` is released.
+        let second = call::<Slow>(
+            &THREADS,
+            key.clone(),
+            spec(0, 0),
+            (),
+            "sendrawtransaction",
+            json!([]),
+            Duration::from_millis(50),
+        );
+        assert!(second.is_err(), "{second:?}");
+        let _ = release.send(true);
+        assert!(first.join().unwrap().is_ok());
+        assert_eq!(
+            CALLED.load(Ordering::SeqCst),
+            1,
+            "the expired request reached the node"
+        );
+
+        // One taken in time still runs.
+        let third = call::<Slow>(
+            &THREADS,
+            key,
+            spec(0, 0),
+            (),
+            "getblockcount",
+            json!([]),
+            Duration::from_secs(2),
+        );
+        assert!(third.is_ok(), "{third:?}");
+        assert_eq!(CALLED.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_tls_pin_or_strictness_change_reopens_the_session() {
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
+        struct Counting;
+        impl Session for Counting {
+            type Login = ();
+            async fn open(_: &Spec, _: &()) -> Result<Self, String> {
+                OPENED.fetch_add(1, Ordering::SeqCst);
+                Ok(Self)
+            }
+            async fn call(&mut self, _: &str, _: &Value) -> Result<Value, String> {
+                Ok(json!(null))
+            }
+        }
+        static THREADS: OnceLock<Threads<()>> = OnceLock::new();
+        let key = "session-test-tls-reopen".to_string();
+        let make_spec = |pin: u8, only_pins: bool| Spec {
+            host: "127.0.0.1".into(),
+            port: 8335,
+            tls: Some((vec![[pin; 32]], only_pins)),
+            connect: Duration::from_secs(1),
+        };
+        call::<Counting>(
+            &THREADS,
+            key.clone(),
+            make_spec(1, false),
+            (),
+            "getblockcount",
+            json!([]),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(OPENED.load(Ordering::SeqCst), 1);
+        // Same pin and strictness reuses the live session.
+        call::<Counting>(
+            &THREADS,
+            key.clone(),
+            make_spec(1, false),
+            (),
+            "getblockcount",
+            json!([]),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(OPENED.load(Ordering::SeqCst), 1);
+        // Changing strictness (only_pins) forces a reconnect.
+        call::<Counting>(
+            &THREADS,
+            key.clone(),
+            make_spec(1, true),
+            (),
+            "getblockcount",
+            json!([]),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(OPENED.load(Ordering::SeqCst), 2);
+        // Changing the certificate pin forces a reconnect.
+        call::<Counting>(
+            &THREADS,
+            key,
+            make_spec(2, true),
+            (),
+            "getblockcount",
+            json!([]),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(OPENED.load(Ordering::SeqCst), 3);
+    }
 }

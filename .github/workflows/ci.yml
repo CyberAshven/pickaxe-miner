@@ -361,6 +361,12 @@ jobs:
           shellcheck packaging/farm-os/*/*.sh tools/farm-os/build.sh
           python -m unittest discover -s tools -p 'test_farm_os_packages.py' -v
 
+      # The release window start check (tools/gui_startup_check.py).
+      - name: Test the desktop GUI start check
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        shell: bash
+        run: python3 -m unittest discover -s tools -p 'test_gui_startup_check.py' -v
+
       - name: Format
         run: cargo fmt --all -- --check
 

@@ -454,7 +454,7 @@ mod tests {
 
     /// The fields of a serve command these tests look at.
     struct Served {
-        listen: std::net::SocketAddr,
+        listen: Option<std::net::SocketAddr>,
         sv1_listen: Option<std::net::SocketAddr>,
         own_p2pool: bool,
         public: bool,
@@ -504,7 +504,8 @@ mod tests {
             "fallback_pools": ["stratum2+tcp://a.example:3336/KEY"],
         }));
         let served = served(service_action(Some(&saved), Some(&SavedP2Pool::default())));
-        assert_eq!(served.listen, "0.0.0.0:3401".parse().unwrap());
+        // Your own P2Pool binds SV1 alone, as the window's server does.
+        assert_eq!(served.listen, None);
         assert_eq!(served.sv1_listen, Some("0.0.0.0:3400".parse().unwrap()));
         assert!(served.own_p2pool);
         assert!(!served.public);
@@ -512,9 +513,9 @@ mod tests {
     }
 
     #[test]
-    fn service_action_defaults_to_3333_and_3336_with_nothing_saved() {
+    fn service_action_defaults_to_sv1_3333_with_nothing_saved() {
         let served = served(service_action(None, None));
-        assert_eq!(served.listen, "0.0.0.0:3336".parse().unwrap());
+        assert_eq!(served.listen, None);
         assert_eq!(served.sv1_listen, Some("0.0.0.0:3333".parse().unwrap()));
         assert!(served.own_p2pool);
         assert!(!served.public);
@@ -538,7 +539,7 @@ mod tests {
             ..SavedP2Pool::default()
         };
         let pool = served(service_action(Some(&saved), Some(&p2pool)));
-        assert_eq!(pool.listen, "0.0.0.0:3336".parse().unwrap());
+        assert_eq!(pool.listen, Some("0.0.0.0:3336".parse().unwrap()));
         assert!(pool.own_p2pool && pool.public);
         assert_eq!(pool.pool_fee.map(u16::from), Some(250));
         assert_eq!(

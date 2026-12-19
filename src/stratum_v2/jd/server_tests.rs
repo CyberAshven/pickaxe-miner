@@ -144,9 +144,9 @@ fn full_session(
     (session, token, scripts)
 }
 
-/// `template_tests::transaction(nonce)`'s id and bytes.
-fn tx(nonce: u32) -> (Hash, Vec<u8>) {
-    let value = transaction(nonce);
+/// `template_tests::transaction(vout)`'s id and bytes.
+fn tx(vout: u32) -> (Hash, Vec<u8>) {
+    let value = transaction(vout);
     let mut id: Hash = hex::decode(value["txid"].as_str().unwrap())
         .unwrap()
         .try_into()
@@ -155,9 +155,9 @@ fn tx(nonce: u32) -> (Hash, Vec<u8>) {
     (id, hex::decode(value["data"].as_str().unwrap()).unwrap())
 }
 
-/// The ids of transactions `nonces`, in canonical order.
-fn ids(nonces: impl IntoIterator<Item = u32>) -> Vec<Hash> {
-    let mut ids: Vec<Hash> = nonces.into_iter().map(|nonce| tx(nonce).0).collect();
+/// The ids of transactions `vouts`, in canonical order.
+fn ids(vouts: impl IntoIterator<Item = u32>) -> Vec<Hash> {
+    let mut ids: Vec<Hash> = vouts.into_iter().map(|vout| tx(vout).0).collect();
     ids.sort_by(|a, b| a.iter().rev().cmp(b.iter().rev()));
     ids
 }
@@ -1457,8 +1457,8 @@ fn large_templates_are_paged_and_asked_for_by_u32_position() {
     let now = Instant::now();
     let (mut session, token, scripts) = full_session(&declarator, now);
     let txids = ids(1..=COUNT);
-    let nonces: HashMap<Hash, u32> = (1..=COUNT).map(|nonce| (tx(nonce).0, nonce)).collect();
-    let missing = [nonces[&txids[7]], nonces[&txids[65_536]]];
+    let vouts: HashMap<Hash, u32> = (1..=COUNT).map(|vout| (tx(vout).0, vout)).collect();
+    let missing = [vouts[&txids[7]], vouts[&txids[65_536]]];
     let mut raw = rpc_template();
     let mut txs: Vec<serde_json::Value> = (1..=COUNT)
         .filter(|nonce| !missing.contains(nonce))

@@ -2213,6 +2213,7 @@ fn sv1_firmware_mines_at_a_remote_sv2_pool_and_the_adapter_counts_its_verdicts()
         fixed_version: false,
         miners: None,
         serving: None,
+        primary: None,
         start_difficulty: None,
     };
     let upstreams = vec![pool_with([3; 32]), pool_with(pool.authority)];
@@ -2627,6 +2628,7 @@ fn solo_devices_move_to_the_fallback_pool_when_the_node_stops_and_return_when_it
             fixed_version: false,
             miners: None,
             serving: None,
+            primary: None,
             start_difficulty: None,
         },
     ];
@@ -2682,6 +2684,7 @@ fn at_a_remote_pool_the_donation_mines_on_its_own_channel_and_the_pool_accepts_i
         fixed_version: false,
         miners: None,
         serving: None,
+        primary: None,
         start_difficulty: None,
     }];
     let thread = {
@@ -2884,6 +2887,7 @@ fn a_typed_zero_donation_does_not_lower_a_pickaxe_pools_rate() {
         fixed_version: false,
         miners: None,
         serving: None,
+        primary: None,
         start_difficulty: None,
     }];
     let thread = {
@@ -2969,6 +2973,7 @@ fn the_adapters_donation_channel_mines_donation_work_at_a_pickaxe_pool() {
         fixed_version: false,
         miners: None,
         serving: None,
+        primary: None,
         start_difficulty: None,
     }];
     let thread = {
@@ -3134,6 +3139,7 @@ fn real_sv2_pool_sends_work_to_sv1_firmware() {
         fixed_version: false,
         miners: None,
         serving: None,
+        primary: None,
         start_difficulty: None,
     };
     let thread = {
@@ -3223,6 +3229,7 @@ fn a_device_whose_pools_all_fail_still_shows_the_reason() {
             fixed_version: false,
             miners: None,
             serving: None,
+            primary: None,
             start_difficulty: None,
         },
         super::sv1::Upstream {
@@ -3236,6 +3243,7 @@ fn a_device_whose_pools_all_fail_still_shows_the_reason() {
             fixed_version: false,
             miners: None,
             serving: None,
+            primary: None,
             start_difficulty: None,
         },
     ];

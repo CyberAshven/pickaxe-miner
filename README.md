@@ -21,7 +21,7 @@ Download it, then double-click **pickaxe-gui** for the window, or run
 **pickaxe** in a terminal.
 
 [Download the latest release](https://github.com/CyberAshven/pickaxe-miner/releases/latest)
- · **[Step-by-step guide with screenshots](docs/guide.md)** · [All guides](docs/README.md) · [Container guide](docs/container.md) · [Development and releases](docs/development.md)
+ · **[Step-by-step guide with screenshots](docs/guide.md)** · [All guides](docs/README.md) · [Container guide](docs/container.md) · [Development and releases](docs/development.md) · [GitLab mirror](https://gitlab.com/CyberAshven/gh-pickaxe-miner)
 
 This README describes the current branch. For a downloaded build, its release
 notes describe the features included in that package.
@@ -135,9 +135,11 @@ The ASIC server's workers page shows each device's own report, and Enter opens
 the highlighted row's Device panel, online or offline, with confirmed controls
 (restart, pause, resume, blink its light to find it, Avalon work levels) for
 most makes, through [asic-rs](https://github.com/256foundation/asic-rs).
-With `--upstream`, it sends SV1 devices to a remote Stratum V2 pool instead of
-your own node, with backup pools in order; there the pool builds the blocks,
-so the donation is that share of mining work at the pool. See [docs/stratum-v2.md](docs/stratum-v2.md).
+With `--upstream`, it sends your devices to a remote Stratum V2 pool instead of
+your own node: SV1 firmware through `--sv1-listen`, and SV2-native firmware
+through the optional SV2 door (`--listen`), both with backup pools in order;
+there the pool builds the blocks, so the donation is that share of mining work
+at the pool. See [docs/stratum-v2.md](docs/stratum-v2.md).
 
 ### For pool operators
 
@@ -175,7 +177,7 @@ Double-click `pickaxe-gui` for the window or run `pickaxe` in a terminal: both o
 | Mine on HiveOS, mmpOS or RaveOS | – | the release's custom-miner package for your system | [docs/farm-os.md](docs/farm-os.md) |
 | Let other people's GPU rigs mine through your computer | Run a pool, GPU rigs (a Public Solo Endpoint for GPU rigs) | `pickaxe mine --rigs-listen 0.0.0.0:3340 --rigs-only --rigs-public --rigs-fee 2 --address <yours>` | [docs/pool.md](docs/pool.md#a-public-solo-endpoint-for-gpu-rigs) |
 | Mine BCH solo with your ASICs | ASIC mining, Solo | `pickaxe stratum-v2 serve` (your BCH node) | [docs/stratum-v2.md](docs/stratum-v2.md) |
-| Point your ASICs at a pool | ASIC mining, Join a pool | `pickaxe stratum-v2 serve --sv1-listen 0.0.0.0:3333 --upstream stratum2+tcp://HOST:PORT/KEY` | [docs/stratum-v2.md](docs/stratum-v2.md) |
+| Point your ASICs at a pool | ASIC mining, Join a pool | `pickaxe stratum-v2 serve --sv1-listen 0.0.0.0:3333 --listen 0.0.0.0:3344 --upstream stratum2+tcp://HOST:PORT/KEY` | [docs/stratum-v2.md](docs/stratum-v2.md) |
 | Mine your ASICs at your own P2Pool v2 node | ASIC mining, Join a pool, P2Pool; Your templates: your node's | `pickaxe stratum-v2 serve --own-p2pool` | [docs/p2pool.md](docs/p2pool.md) |
 | Let others mine Solo through your server | Run a pool, ASIC, Public Solo Endpoint | `pickaxe stratum-v2 serve --public --pool-fee 2 --pool-tag /MyPool/` | [docs/pool.md](docs/pool.md) |
 | Run a Non-custodial Pool or P2Pool v2 | Run a pool, ASIC, Non-custodial Pool or P2Pool v2 | `pickaxe stratum-v2 serve --own-p2pool --public [--p2pool-standalone] --pool-fee 1` | [docs/pool.md](docs/pool.md#a-non-custodial-pool-or-p2pool-v2) |
@@ -334,7 +336,7 @@ Without `--no-tui`, the miner opens a short setup:
 2. **What to do**: GPU mining, ASIC mining, or run a pool for other miners.
 3. **Network**: Mainnet or Chipnet.
 4. **Token**: the GPU tokens for that network (with ELECTRIC and a Hash split between them, [docs/hash-split.md](docs/hash-split.md)), or for ASIC, "BCH + merge-mined CashTokens" or "ASIC-exclusive CashTokens (SAFA, ...)". Choosing BCH starts the BCH ASIC server, which builds blocks from your own BCH node (see [docs/stratum-v2.md](docs/stratum-v2.md)); the BCH node list finds Bitcoin Cash Node on the same computer, which needs no password. ASIC-exclusive tokens come later.
-5. **Settings + Start**: GPU, payout address, intensity, Fulcrum servers, BCH node and profile name on one page. GPU mining adds a Token row to change the token and a Mining row: solo, or join a GPU pool or farm with its coordinator's address and key (its Connection info shows them), as a rig; a farm's rigs can run HiveOS, mmpOS, RaveOS, SimpleMining OS and the like. ASIC mining adds a Mining row: **Solo** (your blocks pay you, from your node), or **Join a pool**: a normal SV2 pool's address and key, or P2Pool, either a P2Pool node to join or your own **P2Pool v2** node that Pickaxe runs with your BCH node ([docs/p2pool.md](docs/p2pool.md)). With ELECTRIC chosen, alone or in a hash split, the settings show its fee pot with a QR code to fund it and its balance as it comes in. Running a pool asks for the miners' hardware: **ASIC** asks for its mode (**Public Solo Endpoint**, **Non-custodial Pool** or **P2Pool v2**), your node, the fee and its address (a Public Solo Endpoint also where the fee comes from; the P2Pool modes P2Pool's own donation, fallback pools and, for P2Pool v2, your peers), then starts that server; **GPU rigs** (a Public Solo Endpoint for GPU rigs) asks for the token's servers, the fee (a share of each rig's mining time) and its address, then coordinates the pool's rigs ([docs/pool.md](docs/pool.md)). The Pool row of Join a pool takes the pool's address or its one-line `stratum2+tcp://HOST:PORT/KEY`, which fills the key.
+5. **Settings + Start**: GPU, payout address, intensity, Fulcrum servers, BCH node and profile name on one page. GPU mining adds a Token row to change the token and a Mining row: solo, or join a GPU pool or farm with its coordinator's address and key (its Connection info shows them), as a rig; a farm's rigs can run HiveOS, mmpOS, RaveOS, SimpleMining OS and the like. ASIC mining adds a Mining row: **Solo** (your blocks pay you, from your node), or **Join a pool**: a normal SV2 pool's address and key, or P2Pool, either a P2Pool node to join or your own **P2Pool v2** node that Pickaxe runs with your BCH node ([docs/p2pool.md](docs/p2pool.md)). With ELECTRIC chosen, alone or in a hash split, the settings show its fee pot with a QR code to fund it and its balance as it comes in. Running a pool asks for the miners' hardware: **ASIC** asks for its mode (**Public Solo Endpoint**, **Non-custodial Pool** or **P2Pool v2**), your node, the fee and its address (a Public Solo Endpoint also where the fee comes from; the P2Pool modes P2Pool's own donation, fallback pools and, for P2Pool v2, your peers), then starts that server; **GPU rigs** (a Public Solo Endpoint for GPU rigs) asks for the token's servers, the fee (a share of each rig's mining time) and its address, then coordinates the pool's rigs ([docs/pool.md](docs/pool.md)). The Pool row of Join a pool takes the pool's address or its one-line `stratum2+tcp://HOST:PORT/KEY`, which fills the key; its Advanced section also has an **SV2 door** (off by default), which lets SV2-native devices connect to this computer and mine at that pool, while the SV1 port's devices keep connecting as usual.
 
 Fulcrum servers and nodes you add are saved once per network in `config.sources.json`, next to `config.profiles.json`, and shared by every profile on that network. Servers you add that are not built in are tried first; built-in servers, including ones you also saved, are ranked by health. Servers and nodes saved inside older profiles move there automatically. Press `S` while mining to change the address or intensity, or to use another server for the session; `A` opens Advanced settings.
 
