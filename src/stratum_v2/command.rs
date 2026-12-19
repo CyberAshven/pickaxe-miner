@@ -543,8 +543,23 @@ fn serve(
             pool.serving = preferred.clone();
         }
     }
-    let listener = (serving || pool_mode)
-        .then(|| TcpListener::bind(listen))
+    // Back to the first --upstream: only where nothing else is preferred,
+    // so Job Declaration and your own P2Pool keep their own return.
+    if own_p2pool.is_none() && preferred.is_none() {
+        prefer_first_upstream(&mut pools);
+    }
+    // What: where the SV2 listener binds: an explicit --listen in any mode,
+    // else the 127.0.0.1:3336 default in node and pool modes only.
+    // Why: with --upstream an explicit --listen opens the SV2 door, but the
+    // default must never be auto-bound there — this computer can already
+    // run a node whose P2Pool owns 3336.
+    // Look here if: a mode binds 3336 without being asked to, or an
+    // explicit --listen is ignored.
+    let listen = listen.or_else(|| {
+        (serving || pool_mode).then(|| "127.0.0.1:3336".parse().expect("static address"))
+    });
+    let listener = listen
+        .map(TcpListener::bind)
         .transpose()
         .map_err(|_| "cannot bind mining listener")?;
     let bound = listener
@@ -573,7 +588,14 @@ fn serve(
         .map(TcpListener::local_addr)
         .transpose()
         .map_err(|_| "cannot read template listener")?;
-    let authority_secret = (serving || pool_mode)
+    // What: the SV2 Noise key devices' handshakes are verified against.
+    // Why: it exists exactly when an SV2 listener does — node and pool
+    // modes as before, plus an adapter's door opened with --upstream
+    // --listen (the first such run creates <config>.sv2-key, mode 0600).
+    // Look here if: a mode has an SV2 listener without a key, or creates a
+    // key with no listener to present it on.
+    let authority_secret = listener
+        .is_some()
         .then(|| load_authority(&config_path.with_extension("sv2-key")))
         .transpose()?;
     let public_key = authority_secret
@@ -782,8 +804,17 @@ fn serve(
         )),
         (None, None) => None,
     };
-    // The SV2 door takes the mining listener.
-    let (listener, door_listener) = if pool_mode {
+    // What: which loop takes the SV2 listener: the door wherever devices
+    // connect while this server mines somewhere else (a pool mode, or an
+    // --upstream adapter's door), the server wherever jobs come from this
+    // computer's own work.
+    // Why: with --upstream --listen the door is the SV2 side of the proxy:
+    // devices' handshakes end here and each login opens a channel to the
+    // pool, so the adapter shows SV2 rows too.
+    // Look here if: an --upstream --listen run starts no door, or a serving
+    // mode's server lost its listener to the door.
+    let door_on = listener.is_some() && (pool_mode || (!pools.is_empty() && !serving));
+    let (listener, door_listener) = if door_on {
         (None, listener)
     } else {
         (listener, None)
@@ -859,6 +890,7 @@ fn serve(
         }
         _ => None,
     };
+    let _primary_watch = super::sv1::watch_primary(&upstreams, stop.clone());
     let firmware = sv1_listener.map(|listener| {
         let stop = stop.clone();
         let stats = stats.clone();
@@ -1423,9 +1455,11 @@ fn serve(
 // fail over); with your own P2Pool, the fee only from the coinbase (P2Pool
 // pays it in each block) and no Job Declaration from miners (P2Pool builds
 // the jobs); the pool name with --upstream only with --job-declaration
-// (without it the pool builds the blocks and is told no name).
-// Look here if: a Pool-mode command is refused, or a Public Solo Endpoint
-// takes fallback pools.
+// (without it the pool builds the blocks and is told no name); --upstream
+// with at least one device port, since the adapter serves devices through
+// it and nothing else is bound there.
+// Look here if: a Pool-mode command is refused, a Public Solo Endpoint
+// takes fallback pools, or an --upstream command has no device port.
 fn check_pool_flags(action: &StratumV2Command) -> Result<(), String> {
     let StratumV2Command::Serve {
         own_p2pool,
@@ -1438,11 +1472,19 @@ fn check_pool_flags(action: &StratumV2Command) -> Result<(), String> {
         upstream,
         job_declaration,
         pool_tag,
+        listen,
         ..
     } = action
     else {
         return Ok(());
     };
+    if !upstream.is_empty() && listen.is_none() && sv1_listen.is_none() {
+        return Err(
+            "--upstream needs --listen (SV2 devices) or --sv1-listen (SV1 devices): \
+             neither was given"
+                .into(),
+        );
+    }
     // The service takes its ports from the saved ASIC setup.
     if *own_p2pool && sv1_listen.is_none() && !service {
         return Err(
@@ -1670,10 +1712,27 @@ fn pool_upstreams(
                 fixed_version: false,
                 miners: None,
                 serving: None,
+                primary: None,
                 start_difficulty,
             })
         })
         .collect()
+}
+
+/// The first of two or more --upstream pools is the one devices at the later
+/// ones come back to (`sv1::watch_primary`); one pool prefers none.
+fn prefer_first_upstream(pools: &mut [super::sv1::Upstream]) {
+    let [first, rest @ ..] = pools else {
+        return;
+    };
+    if rest.is_empty() {
+        return;
+    }
+    let primary = Arc::new(super::sv1::Preferred::default());
+    first.primary = Some(primary.clone());
+    for pool in rest {
+        pool.prefer = Some(primary.clone());
+    }
 }
 
 /// A pool's SV2 authority key from its published base58 form.
@@ -1712,6 +1771,7 @@ fn fallback_upstreams(
                 fixed_version: false,
                 miners: None,
                 serving: None,
+                primary: None,
                 // Solo mining's fallbacks are pools of last resort while
                 // the node is away: they keep the pool's own first
                 // difficulty, as they did before the start difficulty
@@ -4096,6 +4156,7 @@ mod tests {
             fixed_version: false,
             miners: None,
             serving: None,
+            primary: None,
             start_difficulty: None,
         };
         let share = pool("bchtest:qpayout,p2p=bchtest:qshare");
@@ -4144,15 +4205,17 @@ mod tests {
         assert!(serve_footer(Some("Downloading…"), true).starts_with("Tab  Overview · ↑/↓  Select"));
     }
 
-    /// A `stratum-v2 serve` command line.
+    /// A `stratum-v2 serve` command line: the devices' SV1 port, then
+    /// the arguments given.
     fn serve(extra: &[&str]) -> StratumV2Command {
-        let mut args = vec![
-            "pickaxe",
-            "stratum-v2",
-            "serve",
-            "--sv1-listen",
-            "127.0.0.1:0",
-        ];
+        let mut args = vec!["--sv1-listen", "127.0.0.1:0"];
+        args.extend_from_slice(extra);
+        serve_raw(&args)
+    }
+
+    /// A `stratum-v2 serve` command line with only the arguments given.
+    fn serve_raw(extra: &[&str]) -> StratumV2Command {
+        let mut args = vec!["pickaxe", "stratum-v2", "serve"];
         args.extend_from_slice(extra);
         match <crate::cli::Cli as clap::Parser>::try_parse_from(args)
             .unwrap()
@@ -4243,6 +4306,28 @@ mod tests {
             .unwrap_err()
             .contains("--job-declaration"));
         check_pool_flags(&serve(&[&at_pool[..], &["--job-declaration"]].concat())).unwrap();
+        // An adapter needs a device port: SV1 devices at --sv1-listen, SV2
+        // devices at --listen, and one of the two must be given. The
+        // `serve` helper passes --sv1-listen already, so these parse alone.
+        assert!(
+            check_pool_flags(&serve_raw(&["--upstream", "pool.example:3336"]))
+                .unwrap_err()
+                .contains("neither was given")
+        );
+        assert!(check_pool_flags(&serve_raw(&[
+            "--upstream",
+            "pool.example:3336",
+            "--listen",
+            "0.0.0.0:3344",
+        ]))
+        .is_ok());
+        assert!(check_pool_flags(&serve(&[
+            "--upstream",
+            "pool.example:3336",
+            "--listen",
+            "0.0.0.0:3344",
+        ]))
+        .is_ok());
         // The operator's settings, as P2Pool takes them.
         config.p2pool = config::SavedP2Pool {
             donation: Some("0.5".parse().unwrap()),
@@ -5226,6 +5311,20 @@ mod tests {
         assert!(pools
             .iter()
             .all(|pool| pool.start_difficulty == Some(200_000)));
+        // The first of two is the one devices come back to; one pool
+        // prefers none.
+        let mut both = pools.clone();
+        prefer_first_upstream(&mut both);
+        let primary = both[0].primary.clone().expect("the first is preferred");
+        assert!(both[0].prefer.is_none());
+        assert!(both[1].primary.is_none());
+        assert!(both[1]
+            .prefer
+            .as_ref()
+            .is_some_and(|prefer| Arc::ptr_eq(prefer, &primary)));
+        let mut alone = pools[..1].to_vec();
+        prefer_first_upstream(&mut alone);
+        assert!(alone[0].primary.is_none() && alone[0].prefer.is_none());
         assert!(pool_upstreams(
             &config,
             &["a.example:3336".into(), "b.example:3336".into()],
@@ -5883,9 +5982,9 @@ mod tests {
         }
     }
 
-    /// Pool mode with an SV1 listener on a loopback port the system picks:
-    /// no node and no device.
-    fn pool_serve() -> (StratumV2Command, RuntimeConfig) {
+    /// Pool mode with device listeners on loopback ports the system picks:
+    /// no node and no device; `extra` adds the flags under test.
+    fn pool_serve_with(extra: &[&str]) -> (StratumV2Command, RuntimeConfig) {
         let config = RuntimeConfig {
             network: crate::config::MiningNetwork::Chipnet,
             payout_address: crate::config::CHIPNET_DONATION_ADDRESS.into(),
@@ -5895,23 +5994,169 @@ mod tests {
         encoded.extend([7u8; 32]);
         let key = stratum_core::bitcoin::base58::encode_check(&encoded);
         let address = format!("stratum2+tcp://127.0.0.1:9/{key}");
-        let crate::cli::Cli {
-            command: Some(crate::cli::Commands::StratumV2 { command: action }),
-            ..
-        } = <crate::cli::Cli as clap::Parser>::try_parse_from([
+        let mut args = vec![
             "pickaxe",
             "stratum-v2",
             "serve",
             "--sv1-listen",
             "127.0.0.1:0",
             "--upstream",
-            &address,
-        ])
-        .unwrap()
+            address.as_str(),
+        ];
+        args.extend_from_slice(extra);
+        let crate::cli::Cli {
+            command: Some(crate::cli::Commands::StratumV2 { command: action }),
+            ..
+        } = <crate::cli::Cli as clap::Parser>::try_parse_from(args).unwrap()
         else {
             panic!("not a serve command")
         };
         (action, config)
+    }
+
+    /// Pool mode as the window starts it: the SV1 device port alone.
+    fn pool_serve() -> (StratumV2Command, RuntimeConfig) {
+        pool_serve_with(&[])
+    }
+
+    /// Run a pool-mode server until its first frame, then stop it, and
+    /// hand that frame back.
+    fn pool_frame(extra: &[&str]) -> crate::stratum_v2::view::ServerFrame {
+        let (action, config) = pool_serve_with(extra);
+        let dir = super::super::journal::TestDirectory::new();
+        let path = dir.0.join("chipnet.json");
+        let view = ScriptedView::default();
+        view.script.lock().unwrap().extend([
+            vec![ServerControl::ReadAddresses],
+            Vec::new(),
+            vec![ServerControl::Stop],
+        ]);
+        super::serve(action, &config, &path, false, false, None, Some(&view)).unwrap();
+        view.frames.into_inner().unwrap().remove(0)
+    }
+
+    // What: with --upstream, an explicit --listen opens the SV2 door —
+    // the started run names an SV2 device address and lists an SV2
+    // connect line carrying the authority key — while --upstream alone
+    // stays SV1 only and claims no SV2 address at all.
+    // Why: the adapter has no node and serves no work of its own, so a
+    // door is the only way an SV2 device mines through this computer; the
+    // default 3336 must stay unbound there, because this same computer
+    // can already run a node whose P2Pool owns that port.
+    // Look here if: an --upstream --listen run names no SV2 address, or a
+    // plain --upstream run names one.
+    #[test]
+    fn upstream_with_listen_names_the_sv2_door_and_alone_stays_sv1() {
+        let sv1_only = pool_frame(&[]);
+        assert!(
+            sv1_only
+                .devices_hint
+                .starts_with("Point devices at: SV1 stratum+tcp://127.0.0.1:"),
+            "{}",
+            sv1_only.devices_hint
+        );
+        assert!(
+            !sv1_only.devices_hint.contains("SV2"),
+            "{}",
+            sv1_only.devices_hint
+        );
+        assert!(sv1_only.connect.lines.iter().all(|line| !line.sv2));
+
+        let door = pool_frame(&["--listen", "127.0.0.1:0"]);
+        // The hint names the SV2 port bare (the URL with the authority key
+        // is on the Connection info page, checked next).
+        assert!(
+            door.devices_hint.contains("SV2 127.0.0.1:"),
+            "{}",
+            door.devices_hint
+        );
+        let sv2: Vec<_> = door.connect.lines.iter().filter(|line| line.sv2).collect();
+        assert!(!sv2.is_empty());
+        // The door's address carries the authority key, so a device (or
+        // another Pickaxe's Join a pool) can pin it.
+        assert!(
+            sv2.iter().all(|line| {
+                let Some((address, key)) = line
+                    .url
+                    .strip_prefix("stratum2+tcp://")
+                    .and_then(|rest| rest.split_once('/'))
+                else {
+                    return false;
+                };
+                address.starts_with("127.0.0.1:") && !key.is_empty()
+            }),
+            "{sv2:?}"
+        );
+    }
+
+    /// A view that knocks on the SV2 door the first frame reports, then
+    /// stops the server: the door is either accepting while the adapter
+    /// runs or it was never kept open.
+    struct DoorKnock {
+        frames: Mutex<Vec<ServerFrame>>,
+        port: std::sync::atomic::AtomicU16,
+        answered: AtomicBool,
+        ticks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ServerView for DoorKnock {
+        fn show(&self, frame: ServerFrame) {
+            // The door's port, out of the SV2 connect line's address.
+            let port = frame
+                .connect
+                .lines
+                .iter()
+                .find(|line| line.sv2)
+                .and_then(|line| line.url.strip_prefix("stratum2+tcp://"))
+                .and_then(|address| address.split('/').next())
+                .and_then(|address| address.rsplit(':').next())
+                .and_then(|port| port.parse().ok())
+                .unwrap_or(0);
+            self.port.store(port, Ordering::Relaxed);
+            self.frames.lock().unwrap().push(frame);
+        }
+
+        fn controls(&self) -> Vec<ServerControl> {
+            if self.ticks.fetch_add(1, Ordering::Relaxed) == 0 {
+                let port = self.port.load(Ordering::Relaxed);
+                self.answered.store(
+                    port != 0 && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+                    Ordering::Relaxed,
+                );
+                return Vec::new();
+            }
+            vec![ServerControl::Stop]
+        }
+    }
+
+    // What: the door an --upstream --listen run opens is listening while
+    // the adapter runs: a connection to the port the first frame reports
+    // is accepted.
+    // Why: the address in the hint is captured the moment the port binds;
+    // only the door thread keeps that socket, so a refused connection
+    // means the door was never opened and the address is a dead end.
+    // Look here if: the adapter names an SV2 port nothing is listening on.
+    #[test]
+    fn the_sv2_door_is_listening_while_the_adapter_runs() {
+        let (action, config) = pool_serve_with(&["--listen", "127.0.0.1:0"]);
+        let dir = super::super::journal::TestDirectory::new();
+        let path = dir.0.join("chipnet.json");
+        let view = DoorKnock {
+            frames: Mutex::new(Vec::new()),
+            port: std::sync::atomic::AtomicU16::new(0),
+            answered: AtomicBool::new(false),
+            ticks: std::sync::atomic::AtomicUsize::new(0),
+        };
+        super::serve(action, &config, &path, false, false, None, Some(&view)).unwrap();
+        assert!(
+            view.answered.load(Ordering::Relaxed),
+            "nothing accepted a connection on the door's port"
+        );
+        assert_eq!(
+            view.frames.into_inner().unwrap().len(),
+            2,
+            "one frame a tick"
+        );
     }
 
     // The desktop window's hook: a server shown in a view hands it what its

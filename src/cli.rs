@@ -481,9 +481,13 @@ pub enum StratumV2Command {
     },
     /// Serve encrypted BCH mining jobs to SV2 devices.
     Serve {
-        /// Listener address. Use a LAN address to connect an external ASIC.
-        #[arg(long, default_value = "127.0.0.1:3336")]
-        listen: std::net::SocketAddr,
+        /// The SV2 device listener; with --upstream, the SV2 door SV2
+        /// devices connect to. Use a LAN address to connect an external
+        /// ASIC. Defaults to 127.0.0.1:3336 in node and pool modes; with
+        /// --upstream it is optional, and one of --listen / --sv1-listen is
+        /// required there.
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
         /// Optional plain SV1 endpoint for ASIC firmware on a trusted LAN.
         #[arg(long)]
         sv1_listen: Option<std::net::SocketAddr>,
@@ -492,11 +496,12 @@ pub enum StratumV2Command {
         donation: Option<crate::donation::bch::BchDonation>,
         /// Mine at a remote SV2 pool instead of your own node: HOST:PORT of
         /// the pool (another Pickaxe server, or a BCH SV2 pool). SV1 devices
-        /// connect to --sv1-listen; no node is needed. Repeat for backup
-        /// pools, tried in order.
+        /// connect to --sv1-listen, SV2 devices to --listen; one of the two
+        /// is required, both may be given. No node is needed. Repeat for
+        /// backup pools, tried in order.
         /// HOST:PORT, or the pool's one-line SV2 address with
         /// its key, stratum2+tcp://HOST:PORT/KEY.
-        #[arg(long, requires = "sv1_listen")]
+        #[arg(long)]
         upstream: Vec<String>,
         /// The pool's authority public key, as the pool publishes it; one per
         /// --upstream, in the same order. Not needed when each --upstream
@@ -1908,7 +1913,7 @@ mod tests {
     }
 
     #[test]
-    fn pool_mode_needs_the_pool_key_and_an_sv1_listener_and_keeps_the_donation() {
+    fn pool_mode_needs_a_device_port_and_keeps_the_donation() {
         let base = [
             "pickaxe",
             "stratum-v2",
@@ -1966,10 +1971,14 @@ mod tests {
         };
         assert_eq!(upstream, ["pool.example:3336", "backup.example:3336"]);
         assert_eq!(upstream_key, ["key-a", "key-b"]);
-        // A listener for the devices is required; the pool's key may come in
-        // its address, so a missing key is found when the server starts.
+        // A device port is required with --upstream, but the rule lives in
+        // check_pool_flags (which names both ports and is tested there), so
+        // every one of these parses; the pool's key may come in its address,
+        // so a missing key is found when the server starts.
         assert!(with(&["--sv1-listen", "0.0.0.0:3333"]).is_ok());
-        assert!(with(&["--upstream-key", "key"]).is_err());
+        assert!(with(&["--upstream-key", "key"]).is_ok());
+        assert!(with(&["--listen", "127.0.0.1:3344"]).is_ok());
+        assert!(with(&["--listen", "127.0.0.1:3344", "--sv1-listen", "0.0.0.0:3333"]).is_ok());
         // At a pool the donation is mining work,
         // set as anywhere.
         assert!(with(&[

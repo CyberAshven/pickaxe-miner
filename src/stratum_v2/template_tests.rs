@@ -23,11 +23,13 @@ fn tip() -> Value {
         "headers":325908,"bestblockhash":"ab".repeat(32)})
 }
 
-pub(super) fn transaction(nonce: u32) -> Value {
+/// A one-input transaction spending output `vout` of a fixed parent, so
+/// each `vout` gives another transaction.
+pub(super) fn transaction(vout: u32) -> Value {
     let mut bytes = 2u32.to_le_bytes().to_vec();
     bytes.push(1);
     bytes.extend([1; 32]);
-    bytes.extend(nonce.to_le_bytes());
+    bytes.extend(vout.to_le_bytes());
     bytes.push(0);
     bytes.extend(u32::MAX.to_le_bytes());
     bytes.push(1);
@@ -541,9 +543,9 @@ fn provider_keeps_inflight_solution_across_same_tip_refresh_only() {
 #[test]
 fn provider_retains_exact_block_transactions_across_multiple_refreshes() {
     let mut calls = initial_calls();
-    for nonce in [8, 9, 10] {
+    for vout in [8, 9, 10] {
         let mut template = rpc_template();
-        template["transactions"] = json!([transaction(nonce)]);
+        template["transactions"] = json!([transaction(vout)]);
         calls.extend([
             ("getblockchaininfo", Ok(tip())),
             ("getblocktemplate", Ok(template)),

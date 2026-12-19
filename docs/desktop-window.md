@@ -230,3 +230,24 @@ and, with `gui_preview_asic`, the ASIC server's pages and Device panel) and
 saves them as PNG files in `target/gui-preview` (or
 `PICKAXE_GUI_PREVIEW_DIR`). The same renderer checks that every control has
 a name a screen reader can read.
+
+## The release window start check
+
+Every release build opens its window before it is packaged, because
+`--version` and `--help` still pass when the window cannot open (#186). The
+window must still be running after 15 seconds, and nothing it printed may
+contain `panicked at`:
+
+- Linux x86_64 (the older-Linux build the archive ships) and Linux ARM64:
+  under Xvfb on Mesa's software Vulkan (lavapipe), and an X11 window titled
+  Pickaxe must be open.
+- Windows x86_64 and ARM64: on DirectX 12, and the program's main window
+  must be titled Pickaxe (`tools/gui-startup-check.ps1`).
+- macOS ARM64: on Metal; the window itself is not looked up.
+
+The run gets its own settings folder with update checks off. To run it
+locally on Linux:
+
+```bash
+xvfb-run -a python3 tools/gui_startup_check.py target/release/pickaxe_gui
+```

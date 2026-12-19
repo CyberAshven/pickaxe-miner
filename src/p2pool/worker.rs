@@ -915,15 +915,20 @@ pub(crate) mod tests {
             "no check before P2Pool answers"
         );
         s.target.answered.store(true, Ordering::SeqCst);
+        // A check asks for the release list, then the .sha256: the
+        // worker's check asks what the tick above asked, so it is whole
+        // only at twice `asked`. Counting at its first request lets its
+        // second land after the count.
+        let checked = asked * 2;
         let until = Instant::now() + HEALTH_POLL * 2;
-        while feed.requests().len() == asked && Instant::now() < until {
+        while feed.requests().len() < checked && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(
-            feed.requests().len() > asked,
+        assert_eq!(
+            feed.requests().len(),
+            checked,
             "checked once P2Pool answered"
         );
-        let checked = feed.requests().len();
         let began = Instant::now();
         drop(worker);
         assert!(began.elapsed() < Duration::from_secs(1));

@@ -20,7 +20,10 @@ use super::super::{
     own_donation::{charged, OwnDonation},
     payout::{effective_donation, is_donation},
     server::WorkSplit,
-    sv1::{miner_login, DonationRoute, MinerLogins, DONATION_REFUSALS, P2PKH_ONLY},
+    sv1::{
+        miner_login, p2pool_retry_identity, DonationRoute, MinerLogins, DONATION_REFUSALS,
+        P2PKH_ONLY,
+    },
     telemetry::{expected_hashes, ShareEvent},
     template::{double_sha256, fold, Hash},
     wire::mining,
@@ -79,8 +82,13 @@ enum Request {
     Device {
         id: u32,
         name: String,
+        /// The identity the channel was asked for under, for the one
+        /// retry a P2Pool node's refusal earns.
+        identity: String,
         pays_donation: bool,
         open: OpenParams,
+        /// The share-address retry was already asked.
+        retried: bool,
     },
     /// The donation lane of the device channel `channel`.
     Donation { channel: u32, retried: bool },
@@ -152,6 +160,10 @@ struct Relayed {
 /// One relayed SV2 connection.
 pub(super) struct Relay {
     miners: Option<MinerLogins>,
+    /// The identity every channel opens under where `miners` is None: the
+    /// upstream's `--upstream-user`, or the payout address, as the SV1
+    /// adapter opens its own channels (`sv1::open`).
+    identity: String,
     route: Option<DonationRoute>,
     requests: BTreeMap<u32, Request>,
     next_request: u32,
@@ -349,11 +361,17 @@ impl Relayed {
 }
 
 impl Relay {
-    /// A connection whose channels open under `miners`' logins, with the
-    /// donation's `route` (none: no donation lanes).
-    pub(super) fn new(miners: Option<MinerLogins>, route: Option<DonationRoute>) -> Self {
+    /// A connection whose channels open under `miners`' logins, or under
+    /// `identity` where there are none, with the donation's `route` (none:
+    /// no donation lanes).
+    pub(super) fn new(
+        miners: Option<MinerLogins>,
+        identity: String,
+        route: Option<DonationRoute>,
+    ) -> Self {
         Self {
             miners,
+            identity,
             route,
             requests: BTreeMap::new(),
             next_request: 0,
@@ -697,7 +715,10 @@ impl Relay {
                 Ok(login) => (login.identity, Some(login.payout), login.donation),
                 Err(reason) => return Ok(Err(Self::refuse(id, refusal_code(&reason))?)),
             },
-            None => (name.to_owned(), None, None),
+            // The upstream's own identity, never the device's typed name:
+            // at a remote pool only the configured account exists
+            // (`Relay::new`), exactly as the SV1 adapter opens there.
+            None => (self.identity.clone(), None, None),
         };
         let pays_donation = match (self.miners, &payout) {
             (Some(logins), Some(payout)) => is_donation(logins.network, payout),
@@ -719,11 +740,47 @@ impl Relay {
             Request::Device {
                 id,
                 name: name.to_owned(),
+                identity: identity.clone(),
                 pays_donation,
                 open,
+                retried: false,
             },
         );
         Ok(Ok((request, identity)))
+    }
+
+    /// A channel open under `identity` for the door's request id `request`:
+    /// both a donation lane and a device channel the pool refused ask the
+    /// pool themselves, `size` the extranonce size already granted to the
+    /// device channel a donation lane sits beside (none: its own ask).
+    fn channel_open(
+        request: u32,
+        identity: &str,
+        open: &OpenParams,
+        size: Option<usize>,
+    ) -> Result<SerializedFrame, String> {
+        let user_identity = identity.try_into().map_err(|_| "identity too long")?;
+        let max_target = (&open.max_target).into();
+        if open.standard {
+            mining(Mining::OpenStandardMiningChannel(
+                OpenStandardMiningChannel {
+                    request_id: request,
+                    user_identity,
+                    nominal_hash_rate: open.nominal,
+                    max_target,
+                },
+            ))
+        } else {
+            mining(Mining::OpenExtendedMiningChannel(
+                OpenExtendedMiningChannel {
+                    request_id: request,
+                    user_identity,
+                    nominal_hash_rate: open.nominal,
+                    max_target,
+                    min_extranonce_size: size.map_or(open.min_extranonce, |size| size as u16),
+                },
+            ))
+        }
     }
 
     /// The donation lane's request for the device channel `down`.
@@ -746,29 +803,9 @@ impl Relay {
                 retried,
             },
         );
-        let user_identity = identity.try_into().map_err(|_| "identity too long")?;
-        let max_target = (&open.max_target).into();
-        let frame = if open.standard {
-            mining(Mining::OpenStandardMiningChannel(
-                OpenStandardMiningChannel {
-                    request_id,
-                    user_identity,
-                    nominal_hash_rate: open.nominal,
-                    max_target,
-                },
-            ))?
-        } else {
-            mining(Mining::OpenExtendedMiningChannel(
-                OpenExtendedMiningChannel {
-                    request_id,
-                    user_identity,
-                    nominal_hash_rate: open.nominal,
-                    max_target,
-                    min_extranonce_size: size.map_or(open.min_extranonce, |size| size as u16),
-                },
-            ))?
-        };
-        Ok(Some(Out::Up(frame)))
+        Ok(Some(Out::Up(Self::channel_open(
+            request_id, identity, &open, size,
+        )?)))
     }
 
     /// Stops donating on the device channel `down`: the lane closes at the
@@ -915,6 +952,7 @@ impl Relay {
                         name,
                         pays_donation,
                         open,
+                        ..
                     }) => {
                         let down = lane.channel;
                         // The device's own request id and its channel,
@@ -992,9 +1030,49 @@ impl Relay {
                 let mut error: OpenMiningChannelError =
                     binary_sv2::from_bytes(&mut bytes).map_err(invalid("invalid channel error"))?;
                 match self.requests.remove(&error.request_id) {
-                    Some(Request::Device { id, .. }) => {
-                        error.request_id = id;
-                        out.push(Out::Down(mining(Mining::OpenMiningChannelError(error))?));
+                    Some(Request::Device {
+                        id,
+                        name,
+                        identity,
+                        pays_donation,
+                        open,
+                        retried,
+                    }) => {
+                        let code = String::from_utf8_lossy(error.error_code.as_ref());
+                        // What: the one retry a BCH P2Pool node's
+                        // share-address refusal earns: the channel asks
+                        // again under `<identity>,p2p=<share address>` and
+                        // the device never sees the refusal, as the SV1
+                        // adapter asks once more (`sv1::open`).
+                        // Why: such a node gives every share to an address,
+                        // so a channel without one is refused there while
+                        // the SV1 devices of the same run mine.
+                        // Look here if: SV2 devices loop on
+                        // share-address-required through an --upstream run.
+                        match (!retried)
+                            .then(|| p2pool_retry_identity(&identity, Some(code.as_ref())))
+                            .flatten()
+                        {
+                            Some(next) => {
+                                let request = error.request_id;
+                                self.requests.insert(
+                                    request,
+                                    Request::Device {
+                                        id,
+                                        name,
+                                        identity: next.clone(),
+                                        pays_donation,
+                                        open,
+                                        retried: true,
+                                    },
+                                );
+                                out.push(Out::Up(Self::channel_open(request, &next, &open, None)?));
+                            }
+                            None => {
+                                error.request_id = id;
+                                out.push(Out::Down(mining(Mining::OpenMiningChannelError(error))?));
+                            }
+                        }
                     }
                     // Asked once more under the route's fallback identity
                     // (the bare donation address), as the SV1 adapter does.
@@ -1358,12 +1436,20 @@ mod tests {
                 network: NETWORK,
                 p2pool: true,
             }),
+            miner(1),
             Some(DonationRoute {
                 identity: share_identity(address),
                 rate: Arc::new(RwLock::new(rate(donation))),
                 fallback: Some(address.to_owned()),
             }),
         )
+    }
+
+    /// A pool-mode connection: no per-miner logins, so every channel opens
+    /// under `identity` (the `--upstream-user` or payout address) and no
+    /// donation lane exists.
+    fn pool_relay(identity: &str) -> Relay {
+        Relay::new(None, identity.to_owned(), None)
     }
 
     fn frame(message: Mining<'_>) -> SerializedFrame {
@@ -2169,5 +2255,62 @@ mod tests {
         let mut more = relay_at("1.5");
         open_device(&mut more, 1, &format!("{payout},donation=3"), 5);
         assert_eq!(more.rates().0, rate("3"));
+    }
+
+    // The proxy's own account at the remote pool
+    // What: where the upstream names no per-miner logins (a --upstream
+    // pool), a device's channel opens under the configured identity — the
+    // `--upstream-user` or payout address — while the workers page still
+    // shows the device's own typed name. A BCH P2Pool node's
+    // share-address refusal earns one retry under
+    // `<identity>,p2p=<share address>`, which the device never sees; the
+    // second refusal reaches it under its own request id.
+    // Why: the device's typed username is no account at the remote pool,
+    // so every SV2 channel would be refused there while the SV1 devices of
+    // the same run mine under the configured identity (`sv1::open`).
+    // Look here if: an --upstream run's SV2 channels are refused, or a
+    // device waits on a channel the pool refused twice.
+    #[test]
+    fn a_pool_mode_channel_opens_under_the_upstream_identity_and_once_more_with_a_share() {
+        let identity = miner(7);
+        let mut relay = pool_relay(&identity);
+        // The device asks under its own name; the pool gets the account.
+        let (up, down) = split(relay.device_frame(open(3, "rig1")).unwrap());
+        assert!(down.is_empty());
+        let (request, asked, _) = opened(up.into_iter().next().unwrap());
+        assert_eq!(asked, identity);
+        // The success comes back under the device's own request id, and
+        // the workers page learns the device's name, not the account.
+        let (_, mut down) = split(
+            relay
+                .pool_frame(success(request, 4, 8, &[4; 4]), T)
+                .unwrap(),
+        );
+        let reply: OpenExtendedMiningChannelSuccess =
+            binary_sv2::from_bytes(down[0].payload()).unwrap();
+        assert_eq!(reply.request_id, 3);
+        assert_eq!(relay.noted.name.as_deref(), Some("rig1"));
+        // A node that needs a share address: asked once more the other
+        // way, under the same door request id.
+        let refused = |request: u32| {
+            frame(Mining::OpenMiningChannelError(OpenMiningChannelError {
+                request_id: request,
+                error_code: "share-address-required".try_into().unwrap(),
+            }))
+        };
+        let (up, down) = split(relay.device_frame(open(3, "rig2")).unwrap());
+        let (second, _, _) = opened(up.into_iter().next().unwrap());
+        assert!(down.is_empty());
+        let (up, down) = split(relay.pool_frame(refused(second), T).unwrap());
+        assert!(down.is_empty(), "the device never sees the refusal");
+        let (again, asked, _) = opened(up.into_iter().next().unwrap());
+        assert_eq!(again, second);
+        assert_eq!(asked, share_identity(&identity));
+        // The second refusal is the device's own, under its request id.
+        let (up, mut down) = split(relay.pool_frame(refused(second), T).unwrap());
+        assert!(up.is_empty());
+        let error: OpenMiningChannelError = binary_sv2::from_bytes(down[0].payload()).unwrap();
+        assert_eq!(error.request_id, 3);
+        assert_eq!(error.error_code.as_ref(), b"share-address-required");
     }
 }

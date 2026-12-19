@@ -173,7 +173,10 @@ fn serve(
                 chosen = Some((upstream, send, receive, reply));
                 break;
             }
-            Err(error) => failure = error,
+            Err(error) => {
+                upstream.mark_failed();
+                failure = error;
+            }
         }
     }
     let Some((upstream, mut up_send, mut up_receive, reply)) = chosen else {
@@ -182,7 +185,19 @@ fn serve(
         return Err(failure);
     };
     down_send.send(reply)?;
-    let mut relay = Relay::new(upstream.miners, upstream.donation.clone());
+    let _away = upstream.prefer.as_ref().map(|prefer| prefer.away());
+    // What: the identity channels open under where this upstream names no
+    // per-miner logins (a remote pool): the `--upstream-user` or payout
+    // address the SV1 adapter opens its own channels with there.
+    // Why: a device's typed username is no account at the remote pool, so
+    // its channel would be refused there while the SV1 devices mine.
+    // Look here if: a --upstream run's SV2 channels are refused while its
+    // SV1 devices are accepted.
+    let mut relay = Relay::new(
+        upstream.miners,
+        upstream.identity.clone(),
+        upstream.donation.clone(),
+    );
     let mut ticked = Instant::now();
     let result = (|| {
         while !stop.load(Ordering::Relaxed) {
@@ -369,9 +384,17 @@ mod tests {
 
     impl ScriptedP2Pool {
         fn start() -> Self {
+            Self::start_on(TcpListener::bind("127.0.0.1:0").unwrap())
+        }
+
+        /// The same stand-in, back at an address an earlier one left.
+        fn start_at(address: SocketAddr) -> Self {
+            Self::start_on(TcpListener::bind(address).unwrap())
+        }
+
+        fn start_on(listener: TcpListener) -> Self {
             let secret = [7u8; 32];
             let authority = server::authority_public(&secret).unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             listener.set_nonblocking(true).unwrap();
             let identities = Arc::new(Mutex::new(Vec::new()));
@@ -642,6 +665,7 @@ mod tests {
                 fixed_version: false,
                 miners,
                 serving: None,
+                primary: None,
                 start_difficulty: None,
             }
         }
@@ -1080,6 +1104,180 @@ mod tests {
         assert_eq!(answer["result"], true);
         assert_eq!(p2pool.wait_for(2).len(), 2);
         drop(adapter);
+    }
+
+    // Back to the first --upstream
+    // What: a device that took the second --upstream because the first was
+    // down stays there while the first is down, and comes back once the
+    // first has answered for the return time (300 ms here, 30 s in use).
+    // Look here if: `sv1::watch_primary`, `Upstream::primary` or the
+    // return change.
+    #[test]
+    fn devices_come_back_to_the_first_upstream_once_it_answers_again() {
+        let first = ScriptedP2Pool::start();
+        let address = first.address;
+        let backup = ScriptedP2Pool::start();
+        let owner = p2pool_identity(&chipnet(0, 1), None);
+        let primary = Arc::new(super::super::sv1::Preferred::with_return_after(
+            Duration::from_millis(300),
+        ));
+        let upstreams = vec![
+            Upstream {
+                primary: Some(primary.clone()),
+                ..first.upstream(None, &owner)
+            },
+            Upstream {
+                prefer: Some(primary.clone()),
+                ..backup.upstream(None, &owner)
+            },
+        ];
+        drop(first);
+        let stop = Arc::new(AtomicBool::new(false));
+        let watch = super::super::sv1::watch_primary(&upstreams, stop.clone()).unwrap();
+        let adapter = Listening::sv1(upstreams);
+        let (device, answer) = Device::authorize(&adapter, "rig");
+        assert_eq!(answer["result"], true);
+        assert_eq!(backup.wait_for(1).len(), 1);
+        // The first is still down: the device stays at the backup.
+        thread::sleep(Duration::from_millis(900));
+        assert_eq!(
+            backup.identities().len(),
+            1,
+            "no bounce while the first is down"
+        );
+        // The first answers again: the session at the backup ends.
+        let first = ScriptedP2Pool::start_at(address);
+        let back = Instant::now();
+        device.closed();
+        assert!(
+            back.elapsed() < Duration::from_secs(3),
+            "returned by the watch, not by a timeout"
+        );
+        let (_device, answer) = Device::authorize(&adapter, "rig");
+        assert_eq!(answer["result"], true);
+        assert_eq!(first.wait_for(1).len(), 1);
+        assert_eq!(backup.identities().len(), 1);
+        drop(adapter);
+        stop.store(true, Ordering::Relaxed);
+        watch.join().unwrap();
+    }
+
+    // What: a failed open at the first --upstream clears an old return, so
+    // a device that just left it is not sent straight back.
+    // Look here if: `Upstream::mark_failed` changes.
+    #[test]
+    fn a_failed_open_at_the_first_upstream_clears_its_return() {
+        let first = ScriptedP2Pool::start();
+        let backup = ScriptedP2Pool::start();
+        let owner = p2pool_identity(&chipnet(0, 1), None);
+        let primary = Arc::new(super::super::sv1::Preferred::with_return_after(
+            Duration::from_millis(100),
+        ));
+        primary.set(true, Instant::now());
+        thread::sleep(Duration::from_millis(150));
+        assert!(primary.should_return(Instant::now()));
+        let upstreams = vec![
+            Upstream {
+                primary: Some(primary.clone()),
+                ..first.upstream(None, &owner)
+            },
+            Upstream {
+                prefer: Some(primary.clone()),
+                ..backup.upstream(None, &owner)
+            },
+        ];
+        drop(first);
+        let adapter = Listening::sv1(upstreams);
+        let (_device, answer) = Device::authorize(&adapter, "rig");
+        assert_eq!(answer["result"], true);
+        assert_eq!(backup.wait_for(1).len(), 1);
+        assert!(!primary.should_return(Instant::now()));
+        drop(adapter);
+    }
+
+    // What: an SV2 device through the door counts the same way: its setup
+    // at the backup marks the first --upstream down and keeps it watched,
+    // and the first is marked again once it answers.
+    // Look here if: the door's choice of upstream or its return changes.
+    #[test]
+    fn the_door_marks_the_first_upstream_and_keeps_it_watched() {
+        let first = ScriptedP2Pool::start();
+        let address = first.address;
+        let backup = ScriptedP2Pool::start();
+        let owner = p2pool_identity(&chipnet(0, 1), None);
+        let primary = Arc::new(super::super::sv1::Preferred::with_return_after(
+            Duration::from_millis(150),
+        ));
+        primary.set(true, Instant::now());
+        thread::sleep(Duration::from_millis(200));
+        assert!(primary.should_return(Instant::now()));
+        let upstreams = vec![
+            Upstream {
+                primary: Some(primary.clone()),
+                ..first.upstream(None, &owner)
+            },
+            Upstream {
+                prefer: Some(primary.clone()),
+                ..backup.upstream(None, &owner)
+            },
+        ];
+        drop(first);
+        let stop = Arc::new(AtomicBool::new(false));
+        let watch = super::super::sv1::watch_primary(&upstreams, stop.clone()).unwrap();
+        let secret = [9u8; 32];
+        let door = Listening::door(upstreams, secret);
+        let key = server::authority_public(&secret).unwrap();
+        let _device = sv2_device(&door, key, 4);
+        assert!(!primary.should_return(Instant::now()), "marked down");
+        let _first = ScriptedP2Pool::start_at(address);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !primary.should_return(Instant::now()) {
+            assert!(
+                Instant::now() < deadline,
+                "the door's session was not counted"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(door);
+        stop.store(true, Ordering::Relaxed);
+        watch.join().unwrap();
+    }
+
+    // What: the first --upstream is tried only while a device is at a
+    // later one; then it is marked within the return time and a probe.
+    // Look here if: the first pool logs a handshake every 10 s while no
+    // device is at a backup, or `Preferred::away` changes.
+    #[test]
+    fn the_first_upstream_is_probed_only_while_a_device_is_away() {
+        let first = ScriptedP2Pool::start();
+        let owner = p2pool_identity(&chipnet(0, 1), None);
+        let primary = Arc::new(super::super::sv1::Preferred::with_return_after(
+            Duration::from_millis(150),
+        ));
+        let upstreams = vec![Upstream {
+            primary: Some(primary.clone()),
+            ..first.upstream(None, &owner)
+        }];
+        let stop = Arc::new(AtomicBool::new(false));
+        let watch = super::super::sv1::watch_primary(&upstreams, stop.clone()).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            !primary.should_return(Instant::now()),
+            "nobody away, no probe"
+        );
+        let away = primary.away();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !primary.should_return(Instant::now()) {
+            assert!(Instant::now() < deadline, "the first was never marked");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(away);
+        stop.store(true, Ordering::Relaxed);
+        watch.join().unwrap();
+        assert!(
+            super::super::sv1::watch_primary(&[first.upstream(None, &owner)], stop).is_none(),
+            "no primary, no watch"
+        );
     }
 
     #[test]

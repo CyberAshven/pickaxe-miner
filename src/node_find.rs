@@ -85,8 +85,7 @@ impl Found {
                 "{who} at {url}: wants its RPC login: give it its cookie file, or add it to the \
                  URL as {}://USER:PASSWORD@{}",
                 url.split("://").next().unwrap_or_default(),
-                url.split_once("://")
-                    .map_or("", |(_, rest)| rest.split(['#', '/']).next().unwrap_or_default())
+                url.split_once("://").map_or("", |(_, rest)| rest)
             ),
             Self::Node { url, who, check } => format!("{who} at {url}: {}", check.summary()),
             Self::Fulcrum {
@@ -331,13 +330,13 @@ fn probe(
         Kind::Node(who) => {
             drop(stream);
             let url = format!("http://{authority}");
-            let check = crate::node::check_node(&url, network);
+            let check = crate::node::check_node_for_discovery(&url, network);
             // No JSON-RPC here: a Knuth built with gRPC or Cap'n Proto
             // (plain text, so on this computer only).
             if matches!(check, NodeCheck::NoAnswer(_)) && crate::node::is_loopback_host(host) {
                 for scheme in ["grpc", "capnp"] {
                     let url = format!("{scheme}://{authority}");
-                    let check = crate::node::check_node(&url, network);
+                    let check = crate::node::check_node_for_discovery(&url, network);
                     if !matches!(check, NodeCheck::NoAnswer(_)) {
                         return Some(Found::Node {
                             url,
@@ -354,7 +353,7 @@ fn probe(
             let url =
                 crate::node::bchd_url(host, port, connect.max(Duration::from_secs(3))).ok()?;
             Found::Node {
-                check: crate::node::check_node(&url, network),
+                check: crate::node::check_node_for_discovery(&url, network),
                 url,
                 who: "bchd",
             }
@@ -664,6 +663,24 @@ mod tests {
             matches!(&found, Found::Fulcrum { report: Err(error), .. }
                 if error.contains("below mainnet's fork block at 478559")),
             "{found:?}"
+        );
+    }
+
+    #[test]
+    fn login_example_preserves_certificate_pin_and_rpc_fragment() {
+        let pin = "ab".repeat(32);
+        let url = format!("grpcs://192.168.1.20:8335#cert-sha256={pin}&rpc=8334");
+        let found = Found::Node {
+            url: url.clone(),
+            who: "bchd",
+            check: NodeCheck::NeedsLogin,
+        };
+        let summary = found.summary();
+        assert!(
+            summary.contains(&format!(
+                "grpcs://USER:PASSWORD@192.168.1.20:8335#cert-sha256={pin}&rpc=8334"
+            )),
+            "{summary}"
         );
     }
 }

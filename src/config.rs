@@ -1170,6 +1170,11 @@ pub struct SavedServer {
     pub sv1_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sv2_port: Option<u16>,
+    /// A pool join's SV2 door (`--listen`): SV2 devices connect through
+    /// it while the server works at the remote pool; left out, no door
+    /// and only SV1 devices connect.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sv2_door: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_difficulty: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1407,7 +1412,16 @@ impl SavedServer {
         if self.sv1_port == Some(0) || self.sv2_port == Some(0) {
             return Err("a port is 1 to 65535".into());
         }
-        if self.sv1_port.unwrap_or(3333) == self.sv2_port.unwrap_or(3336) {
+        // A pool join's SV2 door: only its adapter (`--upstream`) takes
+        // one, and without it no SV2 listener binds, so its ports need
+        // not differ. Under Job Declaration the server builds the jobs
+        // and binds its SV2 port, door or not.
+        let adapter = self.mode == SavedMode::AsicJoin && !join.is_empty();
+        if self.sv2_door && !adapter {
+            return Err("only a pool join opens the SV2 door".into());
+        }
+        let doorless = adapter && !self.sv2_door && self.job_declaration.is_none();
+        if !doorless && self.sv1_port.unwrap_or(3333) == self.sv2_port.unwrap_or(3336) {
             return Err("the SV1 and SV2 ports must differ".into());
         }
         // Templates come from this server's own node.
@@ -3059,6 +3073,7 @@ mod tests {
             pool_tag: Some("/MyPool/".into()),
             sv1_port: Some(3338),
             sv2_port: None,
+            sv2_door: false,
             start_difficulty: Some(65_536),
             backups: Vec::new(),
             pool_user: None,
@@ -3088,6 +3103,7 @@ mod tests {
             pool_tag: None,
             sv1_port: None,
             sv2_port: None,
+            sv2_door: false,
             start_difficulty: None,
             backups: vec!["stratum2+tcp://backup.example:3336/KEY".into()],
             pool_user: Some("rig-owner".into()),
@@ -3103,6 +3119,25 @@ mod tests {
             node_zmq: None,
         };
         with(joining.clone()).validate().unwrap();
+        // The join adapter's SV2 door saves and comes back.
+        let door = SavedServer {
+            sv2_door: true,
+            ..joining.clone()
+        };
+        with(door.clone()).validate().unwrap();
+        let text = serde_json::to_string(&with(door.clone())).unwrap();
+        assert!(text.contains("\"sv2_door\":true"), "{text}");
+        let back: SavedConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.server, Some(door));
+        // Without the door and without Job Declaration no SV2 listener
+        // binds in a join, so its ports may match.
+        with(SavedServer {
+            sv1_port: Some(3336),
+            job_declaration: None,
+            ..joining.clone()
+        })
+        .validate()
+        .unwrap();
         // Job Declaration and fallback pools round trip.
         let text = serde_json::to_string(&with(joining.clone())).unwrap();
         assert!(text.contains("\"job_declaration\":\"full\""), "{text}");
@@ -3184,6 +3219,29 @@ mod tests {
                     ..pool.clone()
                 },
                 "the SV1 port on the SV2 port",
+            ),
+            (
+                SavedServer {
+                    sv2_door: true,
+                    ..pool.clone()
+                },
+                "the SV2 door outside a pool join",
+            ),
+            (
+                SavedServer {
+                    sv2_door: true,
+                    sv1_port: Some(3336),
+                    ..joining.clone()
+                },
+                "the open door on the SV1 port",
+            ),
+            (
+                // Job Declaration's server binds its SV2 port, door or not.
+                SavedServer {
+                    sv1_port: Some(3336),
+                    ..joining.clone()
+                },
+                "a Job Declaration join's SV1 port on its SV2 port",
             ),
             (
                 SavedServer {
@@ -3461,6 +3519,7 @@ mod tests {
             pool_tag: Some("/MyPool/".into()),
             sv1_port: None,
             sv2_port: None,
+            sv2_door: false,
             start_difficulty: None,
             backups: Vec::new(),
             pool_user: None,
