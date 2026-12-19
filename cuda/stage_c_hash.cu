@@ -146,7 +146,8 @@ __device__ __forceinline__ uint8_t completed_tx_byte(
     return tx_template[byte_index];
 }
 
-// Ten SHA-256 blocks hold every built layout (615 + 16 + 9 <= 640 bytes).
+// Ten SHA-256 blocks hold the layouts up to shift 16 (615 + 16 + 9 <= 640
+// bytes); shift 17 (632 bytes) pads into an eleventh block.
 template <uint32_t SHIFT>
 __device__ void photon_transaction_hashes(
     const uint8_t* tx_template,
@@ -158,10 +159,10 @@ __device__ void photon_transaction_hashes(
 ) {
     uint32_t state[8];
     sha256_init(state);
-    constexpr uint32_t TOTAL_BLOCKS = 10u;
     constexpr uint32_t tx_bytes = TX_BYTES + SHIFT;
+    constexpr uint32_t TOTAL_BLOCKS = (tx_bytes + 9u + 63u) / 64u;
     constexpr uint64_t BIT_LENGTH = (uint64_t)tx_bytes * 8ull;
-    static_assert(tx_bytes + 9u <= TOTAL_BLOCKS * 64u, "layout must fit ten SHA-256 blocks");
+    static_assert(tx_bytes + 9u <= TOTAL_BLOCKS * 64u, "layout must fit its SHA-256 blocks");
 
     for (uint32_t block_index = 0u; block_index < TOTAL_BLOCKS; ++block_index) {
         uint8_t block[64];
@@ -204,6 +205,7 @@ __device__ bool photon_transaction_hashes_for_shift(
     case 14u: photon_transaction_hashes<14u>(tx_template, signatures, candidate, nonce, first_hash, final_hash); return true;
     case 15u: photon_transaction_hashes<15u>(tx_template, signatures, candidate, nonce, first_hash, final_hash); return true;
     case 16u: photon_transaction_hashes<16u>(tx_template, signatures, candidate, nonce, first_hash, final_hash); return true;
+    case 17u: photon_transaction_hashes<17u>(tx_template, signatures, candidate, nonce, first_hash, final_hash); return true;
     default: return false;
     }
 }

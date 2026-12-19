@@ -5,12 +5,13 @@
 //
 // The host signs each window (one signature per 65,536 candidates) and sends
 // the SHA-256 state after the transaction's first 448 bytes, plus the padded
-// tail (bytes 448..639) as big-endian words with both token amounts zeroed.
+// tail (bytes 448..639, or 448..703 at shift 17) as big-endian words with
+// both token amounts zeroed. Each window's tail takes TAIL_WORDS words.
 // Each work-item adds its amount coordinate j (baton + j, reward - j),
 // finishes the first SHA-256, hashes its digest again, and applies the
 // covenant's target rule to the little-endian digest.
 //
-// PHOTON_SHIFT (the layout's byte shift, 0..16) is a build option, so every
+// PHOTON_SHIFT (the layout's byte shift, 0..17) is a build option, so every
 // amount byte position is a constant and the tail stays in registers.
 
 #ifndef PHOTON_SHIFT
@@ -19,6 +20,11 @@
 
 #define BATON_OFFSET (491 + PHOTON_SHIFT - 448)
 #define REWARD_OFFSET (578 + PHOTON_SHIFT - 448)
+// Tail stride per window (opencl_photon.rs TAIL_WORDS) and the SHA-256
+// blocks hashed: three, or four once the 632-byte shift 17 layout pads into
+// an eleventh block.
+#define TAIL_WORDS 64
+#define TAIL_BLOCKS ((615 + PHOTON_SHIFT + 9 + 63) / 64 - 7)
 
 __constant uint K[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
@@ -122,10 +128,10 @@ __kernel void photon_t2(__global const uint *states, __global const uint *tails,
     uint window = position >> 16;
     uint j = position & 0xffffu;
 
-    uint m[48];
+    uint m[TAIL_BLOCKS * 16];
 #pragma unroll
-    for (int i = 0; i < 48; i++) {
-        m[i] = tails[window * 48 + i];
+    for (int i = 0; i < TAIL_BLOCKS * 16; i++) {
+        m[i] = tails[window * TAIL_WORDS + i];
     }
     ulong b = baton + (ulong)j;
     ulong r = reward - (ulong)j;
@@ -141,7 +147,7 @@ __kernel void photon_t2(__global const uint *states, __global const uint *tails,
         state[i] = states[window * 8 + i];
     }
 #pragma unroll
-    for (int block = 0; block < 3; block++) {
+    for (int block = 0; block < TAIL_BLOCKS; block++) {
         uint w[16];
 #pragma unroll
         for (int i = 0; i < 16; i++) {

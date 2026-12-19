@@ -10,7 +10,7 @@ use crate::sha256;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 // Widest transaction (615 + PhotonLayout::MAX_SHIFT); must match cuda_t2.rs.
-const WINDOW_BYTES: usize = 631;
+const WINDOW_BYTES: usize = 632;
 // Must match the host T2_MAX_WINDOWS: full windows plus one partial boundary
 // window (cuda_t2.rs on CUDA, hip_photon.rs on AMD).
 #[cfg(target_os = "cuda")]
@@ -24,7 +24,7 @@ const fn first_amount_word(shift: usize) -> usize {
     (491 + shift - 448) / 4
 }
 
-use crate::t2_block::block;
+use crate::t2_block::{block, sha256_blocks};
 
 // #### CUDA T2: balance SHA-256 additions across the ALU and IMAD pipes
 // What: on sm_120 the group kernel was bound by the ALU pipe alone: 95% of
@@ -285,6 +285,9 @@ unsafe fn hash<const SHIFT: usize>(
     sha256::compress(&mut state, block::<SHIFT, 7>(tx, baton, reward, j));
     sha256::compress(&mut state, block::<SHIFT, 8>(tx, baton, reward, j));
     sha256::compress(&mut state, block::<SHIFT, 9>(tx, baton, reward, j));
+    if sha256_blocks(SHIFT) > 10 {
+        sha256::compress(&mut state, block::<SHIFT, 10>(tx, baton, reward, j));
+    }
     sha256::hash_state(state)
 }
 
@@ -444,6 +447,20 @@ unsafe fn group<const SHIFT: usize>(
             0,
             false,
         );
+        // Shift 17 pads into an eleventh block. It holds only the length, so
+        // its words are constants and the schedule folds at compile time.
+        if sha256_blocks(SHIFT) > 10 {
+            let resumed = state;
+            imad::compress::<false>(
+                &mut state,
+                block::<SHIFT, 10>(tx, baton, reward, j),
+                resumed,
+                0,
+                one,
+                0,
+                false,
+            );
+        }
         let mut second = sha256::INITIAL;
         if !imad::compress::<true>(
             &mut second,
@@ -464,6 +481,9 @@ unsafe fn group<const SHIFT: usize>(
         // Broadcast the fixed schedule from block-local shared memory.
         sha256::compress_scheduled(&mut state, &*shared.cast::<[u32; 64]>());
         sha256::compress(&mut state, block::<SHIFT, 9>(tx, baton, reward, j));
+        if sha256_blocks(SHIFT) > 10 {
+            sha256::compress(&mut state, block::<SHIFT, 10>(tx, baton, reward, j));
+        }
         let strict_positive = *target.add(32) != 0;
         let Some(digest) =
             sha256::hash_state_filtered_with_rule(state, *target.add(31), strict_positive)
@@ -630,4 +650,11 @@ kernels!(
     pickaxe_t2_filter_shift16,
     pickaxe_t2_probe_shift16,
     16
+);
+kernels!(
+    pickaxe_t2_prepare_shift17,
+    pickaxe_t2_filter_group_shift17,
+    pickaxe_t2_filter_shift17,
+    pickaxe_t2_probe_shift17,
+    17
 );

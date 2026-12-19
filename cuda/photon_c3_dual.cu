@@ -19,22 +19,28 @@
 // The baton age is a minimal script-number push in the input script, so the
 // v0 transaction is 615 bytes for age 0..=16 and SHIFT = 1, 2 or 3 bytes
 // longer for wider ages (the covenant requires age < 65535). A longer redeem
-// script adds its extra bytes to SHIFT (v3.2: 14..=16). Everything after the
-// age push moves by SHIFT. One kernel is instantiated per SHIFT so every
+// script adds its extra bytes to SHIFT (v3.2: 14..=17). Everything after the
+// age push moves by SHIFT; at SHIFT 17 (632 bytes) the padding needs an
+// eleventh block. One kernel is instantiated per SHIFT so every
 // byte position stays a compile-time constant.
 
 namespace {
 
 constexpr uint32_t DUAL_MIDSTATE_BLOCKS = 6u;
-constexpr uint32_t DUAL_TOTAL_BLOCKS = 10u;
 constexpr uint32_t DUAL_POINT_WORDS = 24u;
-constexpr uint32_t DUAL_MAX_SHIFT = 16u;
+constexpr uint32_t DUAL_MAX_SHIFT = 17u;
+
+// SHA-256 blocks of the layout: ten up to shift 16, eleven at shift 17.
+template <uint32_t SHIFT>
+__host__ __device__ constexpr uint32_t dual_total_blocks() {
+    return (TX_BYTES + SHIFT + 9u + 63u) / 64u;
+}
 
 static_assert(DUAL_MIDSTATE_BLOCKS * 64u <= NONCE_OFFSET, "midstate must end before the nonce");
 static_assert(SIGNATURE_OFFSET + 32u >= (DUAL_MIDSTATE_BLOCKS + 1u) * 64u,
               "block 6 must end before s for every layout");
-static_assert(TX_BYTES + DUAL_MAX_SHIFT + 9u <= DUAL_TOTAL_BLOCKS * 64u,
-              "every layout must fit ten SHA-256 blocks");
+static_assert(dual_total_blocks<16u>() == 10u && dual_total_blocks<DUAL_MAX_SHIFT>() == 11u,
+              "shift 16 fills ten SHA-256 blocks and shift 17 eleven");
 
 template <uint32_t SHIFT>
 __device__ __forceinline__ uint8_t dual_tx_byte(
@@ -64,9 +70,10 @@ __device__ __forceinline__ uint8_t dual_tx_byte(
     }
     if (byte_index < tx_bytes) return tx_template[byte_index];
     if (byte_index == tx_bytes) return 0x80u;
-    if (byte_index >= DUAL_TOTAL_BLOCKS * 64u - 8u) {
+    constexpr uint32_t padded_bytes = dual_total_blocks<SHIFT>() * 64u;
+    if (byte_index >= padded_bytes - 8u) {
         const uint64_t bit_length = (uint64_t)tx_bytes * 8ull;
-        const uint32_t length_offset = byte_index - (DUAL_TOTAL_BLOCKS * 64u - 8u);
+        const uint32_t length_offset = byte_index - (padded_bytes - 8u);
         return (uint8_t)(bit_length >> ((7u - length_offset) * 8u));
     }
     return 0u;
@@ -101,7 +108,7 @@ __device__ void dual_finish_hash(
 ) {
     uint32_t state[8];
     for (int i = 0; i < 8; ++i) state[i] = state_after_block6[i];
-    for (uint32_t block_index = DUAL_MIDSTATE_BLOCKS + 1u; block_index < DUAL_TOTAL_BLOCKS; ++block_index) {
+    for (uint32_t block_index = DUAL_MIDSTATE_BLOCKS + 1u; block_index < dual_total_blocks<SHIFT>(); ++block_index) {
         dual_compress_block<SHIFT>(state, block_index, tx_template, r_bytes, s_bytes, nonce);
     }
     uint8_t first_hash[32];
@@ -212,7 +219,8 @@ __device__ __forceinline__ void stage_c_dual_filter(
     }
 
 // v0 age 0..=16 (615 bytes), 17..=127 (616), 128..=32767 (617),
-// 32768..=65534 (618); v3.2 age 0..=16 (629), 17..=127 (630), 128..=32767 (631).
+// 32768..=65534 (618); v3.2 age 0..=16 (629), 17..=127 (630), 128..=32767
+// (631), 32768..=65534 (632, eleven SHA-256 blocks).
 PICKAXE_DUAL_FILTER_ENTRY(pickaxe_stage_c_dual_filter, 0u)
 PICKAXE_DUAL_FILTER_ENTRY(pickaxe_stage_c_dual_filter_shift1, 1u)
 PICKAXE_DUAL_FILTER_ENTRY(pickaxe_stage_c_dual_filter_shift2, 2u)
@@ -220,3 +228,4 @@ PICKAXE_DUAL_FILTER_ENTRY(pickaxe_stage_c_dual_filter_shift3, 3u)
 PICKAXE_DUAL_FILTER_ENTRY(pickaxe_stage_c_dual_filter_shift14, 14u)
 PICKAXE_DUAL_FILTER_ENTRY(pickaxe_stage_c_dual_filter_shift15, 15u)
 PICKAXE_DUAL_FILTER_ENTRY(pickaxe_stage_c_dual_filter_shift16, 16u)
+PICKAXE_DUAL_FILTER_ENTRY(pickaxe_stage_c_dual_filter_shift17, 17u)

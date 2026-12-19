@@ -77,6 +77,12 @@ unsafe fn filter<const SHIFT: usize>(
     sha256::compress_scheduled(&mut state, middle);
     let last = t2_block::block::<SHIFT, 9>(windows, base + 8, 448, true, baton, reward, j);
     sha256::compress(&mut state, last);
+    // Shift 17 pads into an eleventh block that holds only the length; its
+    // words are constants, so no window record stores them.
+    if t2_block::sha256_blocks(SHIFT) > 10 {
+        let length = t2_block::block::<SHIFT, 10>(windows, base + 8, 448, true, baton, reward, j);
+        sha256::compress(&mut state, length);
+    }
     let mut digest = [0u32; 8];
     let positive = control[16] != 0;
     if !sha256::hash_state_words_filtered(state, control[15] >> 24, positive, &mut digest) {
@@ -163,4 +169,5 @@ pub mod entries {
     entry!(pickaxe_shared_t2_14, 14);
     entry!(pickaxe_shared_t2_15, 15);
     entry!(pickaxe_shared_t2_16, 16);
+    entry!(pickaxe_shared_t2_17, 17);
 }

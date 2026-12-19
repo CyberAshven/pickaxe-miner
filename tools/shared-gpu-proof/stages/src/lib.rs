@@ -48,7 +48,7 @@ use {
     },
 };
 
-// Widest template: 615 bytes plus the largest layout shift (16).
+// Widest template: 615 bytes plus the largest layout shift (17).
 #[cfg(target_arch = "spirv")]
 const TEMPLATE_WORDS: usize = 158;
 #[cfg(target_arch = "spirv")]
@@ -358,8 +358,11 @@ pub fn pickaxe_shared_c2_hash(
         let r = load8(signatures, index * 16);
         let s = load8(signatures, index * 16 + 8);
         let mut state = load8(prefix, 0);
+        // Words from byte 384 to the end of the padding: 64 (four blocks)
+        // up to shift 16, 80 (five) for the 632-byte shift 17 layout.
+        let words = (window::padded_end(length) - 384) / 4;
         let mut first = 0;
-        while first < 64 {
+        while first < words {
             let mut block = [0u32; 16];
             let mut w = 0;
             while w < 16 {

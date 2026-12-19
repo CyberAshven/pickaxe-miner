@@ -6,7 +6,7 @@ name; the sections after this one are its dated history.
 
 | Path | Purpose |
 |---|---|
-| `sync_filter.py` | Generates and checks every portable shader. `--write` regenerates `reference/shared-t2/` (17 T2 filters) and `reference/shared-stages/` (the other stages and their DirectX 12/Metal copy) with their `SHA256SUMS`; without `--write` it fails on any drift. CI runs it on every pull request. |
+| `sync_filter.py` | Generates and checks every portable shader. `--write` regenerates `reference/shared-t2/` (18 T2 filters, shifts 0..=17) and `reference/shared-stages/` (the other stages and their DirectX 12/Metal copy) with their `SHA256SUMS`; without `--write` it fails on any drift. CI runs it on every pull request. |
 | `builder/` | Compiles the shader crates with rust-gpu (pinned nightly) and translates SPIR-V to WGSL and Metal source |
 | `filter/` | Shader crate for the T2 filter, one entry point per layout shift, with its report and measurements |
 | `stages/` | Shader crate for signing (A, B, C1), T2 preparation, C2 and C3 |

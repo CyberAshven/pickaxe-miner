@@ -2345,7 +2345,14 @@ mod tests {
             ..MiningJob::default()
         };
         // Mainnet runs the 273-byte v3.2 contract: fourteen bytes past v0.
-        for (age, bytes) in [(10u32, 629usize), (17, 630), (128, 631), (32_767, 631)] {
+        for (age, bytes) in [
+            (10u32, 629usize),
+            (17, 630),
+            (128, 631),
+            (32_767, 631),
+            (32_768, 632),
+            (65_534, 632),
+        ] {
             let prepared = prepare_job(MiningJob { age, ..job.clone() }, &sk, &public_key).unwrap();
             let layout =
                 tx::PhotonLayout::for_age_with_deployment(age, &crate::protocol::MAINNET_PHOTON)
@@ -2357,15 +2364,6 @@ mod tests {
             assert_eq!(&prepared.template[t..t + 32], &prepared.target);
             assert_eq!(&prepared.template[45..78], &public_key);
         }
-        assert!(prepare_job(
-            MiningJob {
-                age: 32_768,
-                ..job.clone()
-            },
-            &sk,
-            &public_key
-        )
-        .is_err());
         assert!(prepare_job(MiningJob { age: 65_535, ..job }, &sk, &public_key).is_err());
     }
 
@@ -2438,12 +2436,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prepared.template.len(), 631);
+        // The stalled Chipnet baton (age 48953 in December 2026) mines with
+        // the 632-byte shift 17 layout and its eleventh SHA-256 block.
+        let prepared = prepare_job(
+            MiningJob {
+                age: 48_953,
+                ..job.clone()
+            },
+            &sk,
+            &public_key,
+        )
+        .unwrap();
+        assert_eq!(prepared.template.len(), 632);
         let mut unsupported = job;
-        unsupported.age = 32_768;
-        assert!(prepare_job(unsupported, &sk, &public_key)
-            .err()
-            .unwrap()
-            .contains("GPU layout shift 17"));
+        unsupported.age = 65_535;
+        assert!(prepare_job(unsupported, &sk, &public_key).is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 Generated WGSL is a build artifact, never an independently maintained engine.
 CI rebuilds it with the pinned compiler and compares every byte. Use --write
 after changing shared Rust source; normal Cargo builds verify its manifests.
-Outputs: the 17 T2 filters (reference/shared-t2) and the other portable
+Outputs: the 18 T2 filters (reference/shared-t2) and the other portable
 stages (reference/shared-stages).
 """
 from pathlib import Path
@@ -46,7 +46,7 @@ TARGETS = (
             "tools/shared-gpu-proof/filter/Cargo.toml",
             "tools/shared-gpu-proof/filter/src/lib.rs",
         ),
-        "shaders": tuple(f"pickaxe_shared_t2_{i}.wgsl" for i in range(17)),
+        "shaders": tuple(f"pickaxe_shared_t2_{i}.wgsl" for i in range(18)),
     },
     {
         "name": "stages",
