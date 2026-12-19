@@ -376,6 +376,16 @@ fn reference_shader_source_for_wgpu() -> Result<String, String> {
             .ok_or("missing HASH256 function end")?
         + 2;
     let body = source[start..end].replace("615u", "input.txLength");
+    // Shift 17 (632 bytes) pads into an eleventh SHA-256 block.
+    let ten_blocks = "let totalBlocks =\n        10u;";
+    if !body.contains(ten_blocks) {
+        return Err("missing prefixed HASH256 block count".into());
+    }
+    let body = body.replacen(
+        ten_blocks,
+        "let totalBlocks =\n        (input.txLength + 72u) / 64u;",
+        1,
+    );
     source.replace_range(start..end, &body);
     let start = source
         .find("fn m10_hash_is_below_target(")
@@ -617,6 +627,7 @@ fn create_shared_t2_filter(
         14 => include_str!("../reference/shared-t2/pickaxe_shared_t2_14.wgsl"),
         15 => include_str!("../reference/shared-t2/pickaxe_shared_t2_15.wgsl"),
         16 => include_str!("../reference/shared-t2/pickaxe_shared_t2_16.wgsl"),
+        17 => include_str!("../reference/shared-t2/pickaxe_shared_t2_17.wgsl"),
         _ => unreachable!("Validated T2 layout"),
     };
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1753,7 +1764,7 @@ pub(crate) async fn verify_t2_against_cpu(engine: &mut WgpuPhotonEngine) -> Resu
             };
             // Both limbs exercise a carry/borrow within the amount window.
             let reward = (1u128 << 33) + 7;
-            let baton = (1u128 << 49) + u128::from(u32::MAX) - 7;
+            let baton = tx::t2_carry_baton(layout.shift());
             let template = tx::build_photon_template_bytes_for_deployment(
                 &tx::TemplateParams {
                     prev_tx_hash_hex: "11".repeat(32),
@@ -2590,7 +2601,7 @@ mod tests {
             for (i, expected) in target.iter().enumerate() {
                 assert_eq!(byte_at(394 + shift + i), *expected);
             }
-            assert!(layout.tx_bytes() <= 631);
+            assert!(layout.tx_bytes() <= 632);
         }
     }
 

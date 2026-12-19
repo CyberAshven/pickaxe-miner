@@ -264,7 +264,7 @@ class ArtifactTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.verify(metadata=text)
 
-    def test_complete_five_file_set_and_all_twenty_two_kernels(self) -> None:
+    def test_complete_five_file_set_and_all_twenty_four_kernels(self) -> None:
         for code in CONTRACT["code_objects"]:
             with self.subTest(file=code["file"]):
                 self.code = copy.deepcopy(code)
@@ -272,7 +272,7 @@ class ArtifactTests(unittest.TestCase):
                 self.path.write_bytes(elf_fixture())
                 self.verify()
         self.assertEqual(len(CONTRACT["code_objects"]), 5)
-        self.assertEqual(sum(len(obj["kernels"]) for obj in CONTRACT["code_objects"]), 22)
+        self.assertEqual(sum(len(obj["kernels"]) for obj in CONTRACT["code_objects"]), 24)
 
     def test_missing_any_required_file_rejected(self) -> None:
         for absent in CONTRACT["code_objects"]:

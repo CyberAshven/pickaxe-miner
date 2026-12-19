@@ -20,9 +20,10 @@ fn byte32(words: [u32; 8], offset: usize) -> u32 {
     (at!(words, offset / 4) >> ((3 - offset % 4) * 8)) & 0xff
 }
 
-/// Big-endian word `w` (0..64) of transaction bytes 384..640 after the nonce
-/// and signature r || s are written into the template at the layout `shift`,
-/// padded as SHA-256 pads a `length`-byte message (length <= 631).
+/// Big-endian word `w` of transaction bytes from 384 after the nonce and
+/// signature r || s are written into the template at the layout `shift`,
+/// padded as SHA-256 pads a `length`-byte message: `w` 0..64 (to byte 640)
+/// for length <= 631, 0..80 (to byte 704) for the 632-byte shift 17 layout.
 /// `template` packs the unsigned transaction big-endian.
 #[inline(always)]
 pub fn tx_word(
@@ -50,8 +51,8 @@ pub fn tx_word(
             }
         } else if offset == length {
             0x80
-        } else if offset >= 636 {
-            ((length as u32 * 8) >> ((639 - offset) * 8)) & 0xff
+        } else if offset >= padded_end(length) - 4 {
+            ((length as u32 * 8) >> ((padded_end(length) - 1 - offset) * 8)) & 0xff
         } else {
             0
         };
@@ -59,6 +60,13 @@ pub fn tx_word(
         b += 1;
     }
     word
+}
+
+/// End of the SHA-256 padding of a `length`-byte message: the 0x80 byte and
+/// the 8-byte bit length fit after it, rounded up to whole 64-byte blocks.
+#[inline(always)]
+pub fn padded_end(length: usize) -> usize {
+    (length + 9).div_ceil(64) * 64
 }
 
 /// The complete 64-word SHA-256 message schedule of one block.

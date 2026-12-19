@@ -1895,6 +1895,7 @@ fn successor_live_job(
         baton.token_amount,
         chain.height,
         0,
+        None,
     )?;
     Ok(LiveJob {
         url: chain.url.clone(),

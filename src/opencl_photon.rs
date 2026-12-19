@@ -27,8 +27,14 @@ use std::time::{Duration, Instant};
 const KERNEL_SOURCE: &str = include_str!("opencl_t2.cl");
 /// Candidates per T2 window: one signature covers 65,536 amount values.
 const WINDOW: u32 = 65_536;
-/// The padded tail after the first 448 bytes: blocks 7, 8 and 9.
-const TAIL_WORDS: usize = 48;
+/// The padded tail after the first 448 bytes: blocks 7, 8 and 9, and block
+/// 10 at shift 17, whose 632 bytes pad into an eleventh SHA-256 block.
+const TAIL_WORDS: usize = 64;
+
+/// SHA-256 blocks of the padded tail at layout `shift`: 3, or 4 at shift 17.
+const fn tail_blocks(shift: usize) -> usize {
+    (615 + shift + 9).div_ceil(64) - 7
+}
 /// Batches start at one window and double while they finish quickly.
 const START_BATCH: u32 = WINDOW;
 const ESCALATE_BATCH: Duration = Duration::from_millis(150);
@@ -909,12 +915,14 @@ fn signed_window(job: &mut Job, nonce: u32) -> Result<Window, String> {
         &mut state,
         transaction[384..448].try_into().expect("64-byte block"),
     );
-    // Bytes 448..639 of the padded message, with both amounts left zero.
+    // Bytes 448..639 (448..703 at shift 17) of the padded message, with both
+    // amounts left zero.
     let length = 615 + shift;
+    let end = tail_blocks(shift) * 64;
     let mut padded = [0u8; TAIL_WORDS * 4];
     padded[..length - 448].copy_from_slice(&transaction[448..length]);
     padded[length - 448] = 0x80;
-    padded[184..].copy_from_slice(&(length as u64 * 8).to_be_bytes());
+    padded[end - 8..end].copy_from_slice(&(length as u64 * 8).to_be_bytes());
     padded[491 + shift - 448..499 + shift - 448].fill(0);
     padded[578 + shift - 448..586 + shift - 448].fill(0);
     let mut tail = [0u32; TAIL_WORDS];
@@ -1044,7 +1052,7 @@ mod tests {
             );
         }
         let mut state = window.state;
-        for block in m.as_chunks::<16>().0 {
+        for block in &m.as_chunks::<16>().0[..tail_blocks(shift)] {
             let bytes: Vec<u8> = block.iter().flat_map(|word| word.to_be_bytes()).collect();
             compress(&mut state, bytes.as_slice().try_into().unwrap());
         }
@@ -1120,7 +1128,6 @@ mod tests {
         target[31] = 0x7f;
         // Both amounts carry or borrow inside the window.
         let reward = (1u128 << 33) + 7;
-        let baton = (1u128 << 49) + u128::from(u32::MAX) - 7;
         for deployment in [
             crate::protocol::MAINNET_V0_PHOTON,
             crate::protocol::MAINNET_PHOTON,
@@ -1130,8 +1137,15 @@ mod tests {
                 let Ok(layout) = PhotonLayout::for_age_with_deployment(age, &deployment) else {
                     continue;
                 };
+                let baton = tx::t2_carry_baton(layout.shift());
                 let template = template_for(&deployment, age, &key, &target, baton, reward);
                 assert!(tx::supports_t2_window(&template).unwrap());
+                if layout.shift() == 17 {
+                    // A carry out of the low 32 bits would change block 8.
+                    let crossing = (1u128 << 49) + u128::from(u32::MAX) - 7;
+                    let refused = template_for(&deployment, age, &key, &target, crossing, reward);
+                    assert!(!tx::supports_t2_window(&refused).unwrap());
+                }
                 let mut midstate = INITIAL_STATE;
                 for block in template[..384].as_chunks::<64>().0 {
                     compress(&mut midstate, block);
@@ -1203,7 +1217,6 @@ mod tests {
         let mut target = [0xff; 32];
         target[31] = 0x10;
         let reward = (1u128 << 33) + 7;
-        let baton = (1u128 << 49) + u128::from(u32::MAX) - 7;
         let mut checked = 0usize;
         for deployment in [
             crate::protocol::MAINNET_V0_PHOTON,
@@ -1214,6 +1227,7 @@ mod tests {
                 let Ok(layout) = PhotonLayout::for_age_with_deployment(age, &deployment) else {
                     continue;
                 };
+                let baton = tx::t2_carry_baton(layout.shift());
                 let template = template_for(&deployment, age, &key, &target, baton, reward);
                 engine.set_proof_rule(deployment.proof_rule);
                 engine.set_job(&template, &target, &key).unwrap();

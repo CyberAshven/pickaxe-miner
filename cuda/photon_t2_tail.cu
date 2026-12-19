@@ -9,7 +9,13 @@
 namespace {
 
 // Widest transaction (TX_BYTES + PhotonLayout::MAX_SHIFT); must match cuda_t2.rs.
-constexpr uint32_t T2_WINDOW_BYTES = TX_BYTES + 16u;
+constexpr uint32_t T2_WINDOW_BYTES = TX_BYTES + 17u;
+
+// SHA-256 blocks of the layout: ten up to shift 16, eleven at shift 17.
+template <uint32_t SHIFT>
+__host__ __device__ constexpr uint32_t t2_padded_bytes() {
+    return (TX_BYTES + SHIFT + 9u + 63u) / 64u * 64u;
+}
 constexpr uint32_t T2_POINT_WORDS = 24u;
 
 __device__ __forceinline__ void t2_middle_compress(
@@ -93,9 +99,10 @@ __device__ __forceinline__ uint8_t t2_transaction_byte(
         return (uint8_t)((reward - j) >> (8u * (index - reward_start)));
     if (index < tx_bytes) return tx[index];
     if (index == tx_bytes) return 0x80u;
-    if (index >= 632u) {
+    constexpr uint32_t padded_bytes = t2_padded_bytes<SHIFT>();
+    if (index >= padded_bytes - 8u) {
         const uint64_t bit_length = (uint64_t)tx_bytes * 8ull;
-        return (uint8_t)(bit_length >> (8u * (639u - index)));
+        return (uint8_t)(bit_length >> (8u * (padded_bytes - 1u - index)));
     }
     return 0u;
 }
@@ -193,6 +200,12 @@ __device__ void t2_hash(
     for (uint32_t i = 0; i < 64u; ++i)
         block[i] = t2_transaction_byte<SHIFT>(tx, baton, reward, j, 576u + i);
     sha256_transform(state, block);
+    // Shift 17 pads into an eleventh block that holds only the length.
+    if (t2_padded_bytes<SHIFT>() > 640u) {
+        for (uint32_t i = 0; i < 64u; ++i)
+            block[i] = t2_transaction_byte<SHIFT>(tx, baton, reward, j, 640u + i);
+        sha256_transform(state, block);
+    }
     uint8_t first_hash[32];
     sha256_store(state, first_hash);
     sha256_small(first_hash, 32u, digest);
@@ -302,6 +315,7 @@ T2_EXPORT(3)
 T2_EXPORT(14)
 T2_EXPORT(15)
 T2_EXPORT(16)
+T2_EXPORT(17)
 
 #define T2_GROUP_EXPORT(SHIFT)                                                 \
 extern "C" __global__ void pickaxe_t2_prepare_shift##SHIFT(                    \
@@ -330,3 +344,4 @@ T2_GROUP_EXPORT(3)
 T2_GROUP_EXPORT(14)
 T2_GROUP_EXPORT(15)
 T2_GROUP_EXPORT(16)
+T2_GROUP_EXPORT(17)

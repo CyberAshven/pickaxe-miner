@@ -33,34 +33,34 @@ var<workgroup> global_6: array<u32, 64>;
 
 fn function() {
     var local: array<u32, 8>;
-    var phi_38882_: u32;
-    var phi_39268_: type_22;
-    var phi_39271_: u32;
-    var phi_39269_: type_22;
-    var phi_39294_: type_22;
-    var phi_39272_: u32;
-    var phi_39536_: bool;
+    var phi_64528_: u32;
+    var phi_64914_: type_22;
+    var phi_64917_: u32;
+    var phi_64915_: type_22;
+    var phi_64940_: type_22;
+    var phi_64918_: u32;
+    var phi_65182_: bool;
     var local_1: u32;
-    var phi_39321_: bool;
-    var phi_41286_: bool;
-    var phi_39326_: bool;
-    var phi_39332_: type_22;
-    var phi_39333_: type_22;
-    var phi_39356_: type_22;
-    var phi_39402_: u32;
-    var phi_39420_: bool;
-    var phi_39421_: bool;
-    var phi_39422_: bool;
-    var phi_39423_: bool;
-    var phi_39424_: bool;
-    var phi_41282_: bool;
-    var phi_39535_: bool;
-    var phi_39534_: bool;
-    var phi_39533_: bool;
-    var phi_39465_: type_22;
-    var phi_39466_: type_22;
-    var phi_39489_: type_22;
-    var phi_41292_: bool;
+    var phi_64967_: bool;
+    var phi_68346_: bool;
+    var phi_64972_: bool;
+    var phi_64978_: type_22;
+    var phi_64979_: type_22;
+    var phi_65002_: type_22;
+    var phi_65048_: u32;
+    var phi_65066_: bool;
+    var phi_65067_: bool;
+    var phi_65068_: bool;
+    var phi_65069_: bool;
+    var phi_65070_: bool;
+    var phi_68342_: bool;
+    var phi_65181_: bool;
+    var phi_65180_: bool;
+    var phi_65179_: bool;
+    var phi_65111_: type_22;
+    var phi_65112_: type_22;
+    var phi_65135_: type_22;
+    var phi_68352_: bool;
 
     switch bitcast<i32>(0u) {
         default: {
@@ -1353,11 +1353,11 @@ fn function() {
                 let _e17090: u32 = local[7u];
                 let _e17092: u32 = ((_e17090 + _e17088) & 255u);
                 if (select(0u, 1u, _e12913) == 0u) {
-                    phi_38882_ = (_e17092 & 127u);
+                    phi_64528_ = (_e17092 & 127u);
                 } else {
-                    phi_38882_ = _e17092;
+                    phi_64528_ = _e17092;
                 }
-                let _e17096: u32 = phi_38882_;
+                let _e17096: u32 = phi_64528_;
                 let _e17098: bool = select(true, false, (_e17096 > ((_e12916 >> bitcast<u32>(24i)) & 255u)));
                 if _e17098 {
                     let _e17100: u32 = ((_e17066 + ((((_e17010 >> bitcast<u32>(2u)) | (_e17010 << bitcast<u32>(30u))) ^ ((_e17010 >> bitcast<u32>(13u)) | (_e17010 << bitcast<u32>(19u)))) ^ ((_e17010 >> bitcast<u32>(22u)) | (_e17010 << bitcast<u32>(10u))))) + ((_e17084 ^ (_e17010 & _e16850)) ^ _e17004));
@@ -1390,148 +1390,148 @@ fn function() {
                 }
                 if select(false, true, _e17098) {
                     if _e12913 {
-                        phi_39268_ = type_22(0u, 8u);
-                        phi_39271_ = 0u;
+                        phi_64914_ = type_22(0u, 8u);
+                        phi_64917_ = 0u;
                         loop {
-                            let _e17366: type_22 = phi_39268_;
-                            let _e17368: u32 = phi_39271_;
+                            let _e17366: type_22 = phi_64914_;
+                            let _e17368: u32 = phi_64917_;
                             local_1 = _e17368;
                             if (_e17366.member < _e17366.member_1) {
-                                phi_39269_ = type_22((_e17366.member + 1u), _e17366.member_1);
-                                phi_39294_ = type_22(1u, _e17366.member);
+                                phi_64915_ = type_22((_e17366.member + 1u), _e17366.member_1);
+                                phi_64940_ = type_22(1u, _e17366.member);
                             } else {
-                                phi_39269_ = _e17366;
-                                phi_39294_ = type_22(0u, type_22().member_1);
+                                phi_64915_ = _e17366;
+                                phi_64940_ = type_22(0u, type_22().member_1);
                             }
-                            let _e17381: type_22 = phi_39269_;
-                            let _e17383: type_22 = phi_39294_;
+                            let _e17381: type_22 = phi_64915_;
+                            let _e17383: type_22 = phi_64940_;
                             let _e17387: bool = (bitcast<i32>(_e17383.member) != 0i);
                             if _e17387 {
                                 if (_e17383.member_1 < 8u) {
                                 } else {
-                                    phi_39536_ = true;
+                                    phi_65182_ = true;
                                     break;
                                 }
                                 let _e17390: u32 = local[_e17383.member_1];
-                                phi_39272_ = (_e17368 | _e17390);
+                                phi_64918_ = (_e17368 | _e17390);
                             } else {
-                                phi_39272_ = u32();
+                                phi_64918_ = u32();
                             }
-                            let _e17393: u32 = phi_39272_;
+                            let _e17393: u32 = phi_64918_;
                             continue;
                             continuing {
-                                phi_39268_ = _e17381;
-                                phi_39271_ = _e17393;
-                                phi_39536_ = false;
+                                phi_64914_ = _e17381;
+                                phi_64917_ = _e17393;
+                                phi_65182_ = false;
                                 break if !(_e17387);
                             }
                         }
-                        let _e17396: bool = phi_39536_;
+                        let _e17396: bool = phi_65182_;
                         if _e17396 {
                             break;
                         }
                         let _e17397: u32 = local[7u];
                         if ((_e17397 & 128u) == 0u) {
                             let _e17401: u32 = local_1;
-                            phi_39321_ = (_e17401 == 0u);
+                            phi_64967_ = (_e17401 == 0u);
                         } else {
-                            phi_39321_ = true;
+                            phi_64967_ = true;
                         }
-                        let _e17404: bool = phi_39321_;
-                        phi_41286_ = _e17396;
-                        phi_39326_ = select(true, false, _e17404);
+                        let _e17404: bool = phi_64967_;
+                        phi_68346_ = _e17396;
+                        phi_64972_ = select(true, false, _e17404);
                     } else {
-                        phi_41286_ = false;
-                        phi_39326_ = true;
+                        phi_68346_ = false;
+                        phi_64972_ = true;
                     }
-                    let _e17407: bool = phi_41286_;
-                    let _e17409: bool = phi_39326_;
+                    let _e17407: bool = phi_68346_;
+                    let _e17409: bool = phi_64972_;
                     if _e17409 {
-                        phi_39332_ = type_22(0u, 8u);
+                        phi_64978_ = type_22(0u, 8u);
                         loop {
-                            let _e17411: type_22 = phi_39332_;
+                            let _e17411: type_22 = phi_64978_;
                             if (_e17411.member < _e17411.member_1) {
-                                phi_39333_ = type_22((_e17411.member + 1u), _e17411.member_1);
-                                phi_39356_ = type_22(1u, _e17411.member);
+                                phi_64979_ = type_22((_e17411.member + 1u), _e17411.member_1);
+                                phi_65002_ = type_22(1u, _e17411.member);
                             } else {
-                                phi_39333_ = _e17411;
-                                phi_39356_ = type_22(0u, type_22().member_1);
+                                phi_64979_ = _e17411;
+                                phi_65002_ = type_22(0u, type_22().member_1);
                             }
-                            let _e17424: type_22 = phi_39333_;
-                            let _e17426: type_22 = phi_39356_;
+                            let _e17424: type_22 = phi_64979_;
+                            let _e17426: type_22 = phi_65002_;
                             let _e17430: bool = (bitcast<i32>(_e17426.member) != 0i);
                             if _e17430 {
                                 let _e17431: u32 = (7u - _e17426.member_1);
                                 if (_e17431 == 7u) {
                                     if (_e17431 < 8u) {
                                     } else {
-                                        phi_41282_ = true;
-                                        phi_39535_ = bool();
-                                        phi_39534_ = bool();
-                                        phi_39533_ = bool();
+                                        phi_68342_ = true;
+                                        phi_65181_ = bool();
+                                        phi_65180_ = bool();
+                                        phi_65179_ = bool();
                                         break;
                                     }
                                     let _e17451: u32 = local[_e17431];
-                                    phi_39402_ = ((((_e17451 >> bitcast<u32>(24u)) | ((_e17451 >> bitcast<u32>(8u)) & 65280u)) | (((_e17451 << bitcast<u32>(8u)) & 16711680u) | (_e17451 << bitcast<u32>(24u)))) & 2147483647u);
+                                    phi_65048_ = ((((_e17451 >> bitcast<u32>(24u)) | ((_e17451 >> bitcast<u32>(8u)) & 65280u)) | (((_e17451 << bitcast<u32>(8u)) & 16711680u) | (_e17451 << bitcast<u32>(24u)))) & 2147483647u);
                                 } else {
                                     if (_e17431 < 8u) {
                                     } else {
-                                        phi_41282_ = true;
-                                        phi_39535_ = bool();
-                                        phi_39534_ = bool();
-                                        phi_39533_ = bool();
+                                        phi_68342_ = true;
+                                        phi_65181_ = bool();
+                                        phi_65180_ = bool();
+                                        phi_65179_ = bool();
                                         break;
                                     }
                                     let _e17435: u32 = local[_e17431];
-                                    phi_39402_ = (((_e17435 >> bitcast<u32>(24u)) | ((_e17435 >> bitcast<u32>(8u)) & 65280u)) | (((_e17435 << bitcast<u32>(8u)) & 16711680u) | (_e17435 << bitcast<u32>(24u))));
+                                    phi_65048_ = (((_e17435 >> bitcast<u32>(24u)) | ((_e17435 >> bitcast<u32>(8u)) & 65280u)) | (((_e17435 << bitcast<u32>(8u)) & 16711680u) | (_e17435 << bitcast<u32>(24u))));
                                 }
-                                let _e17467: u32 = phi_39402_;
+                                let _e17467: u32 = phi_65048_;
                                 let _e17468: u32 = (15u - _e17426.member_1);
                                 if (_e17468 < 17u) {
                                 } else {
-                                    phi_41282_ = true;
-                                    phi_39535_ = bool();
-                                    phi_39534_ = bool();
-                                    phi_39533_ = bool();
+                                    phi_68342_ = true;
+                                    phi_65181_ = bool();
+                                    phi_65180_ = bool();
+                                    phi_65179_ = bool();
                                     break;
                                 }
                                 let _e17472: u32 = global_3.member[_e17468];
                                 let _e17473: bool = (_e17467 < _e17472);
                                 if _e17473 {
-                                    phi_39420_ = false;
-                                    phi_39421_ = false;
+                                    phi_65066_ = false;
+                                    phi_65067_ = false;
                                 } else {
                                     let _e17474: bool = (_e17467 > _e17472);
-                                    phi_39420_ = select(true, false, _e17474);
-                                    phi_39421_ = _e17474;
+                                    phi_65066_ = select(true, false, _e17474);
+                                    phi_65067_ = _e17474;
                                 }
-                                let _e17477: bool = phi_39420_;
-                                let _e17479: bool = phi_39421_;
-                                phi_39422_ = _e17477;
-                                phi_39423_ = _e17473;
-                                phi_39424_ = _e17479;
+                                let _e17477: bool = phi_65066_;
+                                let _e17479: bool = phi_65067_;
+                                phi_65068_ = _e17477;
+                                phi_65069_ = _e17473;
+                                phi_65070_ = _e17479;
                             } else {
-                                phi_39422_ = false;
-                                phi_39423_ = false;
-                                phi_39424_ = false;
+                                phi_65068_ = false;
+                                phi_65069_ = false;
+                                phi_65070_ = false;
                             }
-                            let _e17481: bool = phi_39422_;
-                            let _e17483: bool = phi_39423_;
-                            let _e17485: bool = phi_39424_;
+                            let _e17481: bool = phi_65068_;
+                            let _e17483: bool = phi_65069_;
+                            let _e17485: bool = phi_65070_;
                             continue;
                             continuing {
-                                phi_39332_ = _e17424;
-                                phi_41282_ = _e17407;
-                                phi_39535_ = select(true, false, _e17430);
-                                phi_39534_ = _e17485;
-                                phi_39533_ = _e17483;
+                                phi_64978_ = _e17424;
+                                phi_68342_ = _e17407;
+                                phi_65181_ = select(true, false, _e17430);
+                                phi_65180_ = _e17485;
+                                phi_65179_ = _e17483;
                                 break if !(_e17481);
                             }
                         }
-                        let _e17489: bool = phi_41282_;
-                        let _e17491: bool = phi_39535_;
-                        let _e17493: bool = phi_39534_;
-                        let _e17495: bool = phi_39533_;
+                        let _e17489: bool = phi_68342_;
+                        let _e17491: bool = phi_65181_;
+                        let _e17493: bool = phi_65180_;
+                        let _e17495: bool = phi_65179_;
                         if _e17489 {
                             break;
                         }
@@ -1546,42 +1546,42 @@ fn function() {
                                     break;
                                 }
                                 global_5.member[_e17510] = ((_e17507 * 65536u) + _e211);
-                                phi_39465_ = type_22(0u, 8u);
+                                phi_65111_ = type_22(0u, 8u);
                                 loop {
-                                    let _e17515: type_22 = phi_39465_;
+                                    let _e17515: type_22 = phi_65111_;
                                     if (_e17515.member < _e17515.member_1) {
-                                        phi_39466_ = type_22((_e17515.member + 1u), _e17515.member_1);
-                                        phi_39489_ = type_22(1u, _e17515.member);
+                                        phi_65112_ = type_22((_e17515.member + 1u), _e17515.member_1);
+                                        phi_65135_ = type_22(1u, _e17515.member);
                                     } else {
-                                        phi_39466_ = _e17515;
-                                        phi_39489_ = type_22(0u, type_22().member_1);
+                                        phi_65112_ = _e17515;
+                                        phi_65135_ = type_22(0u, type_22().member_1);
                                     }
-                                    let _e17528: type_22 = phi_39466_;
-                                    let _e17530: type_22 = phi_39489_;
+                                    let _e17528: type_22 = phi_65112_;
+                                    let _e17530: type_22 = phi_65135_;
                                     let _e17534: bool = (bitcast<i32>(_e17530.member) != 0i);
                                     if _e17534 {
                                         if (_e17530.member_1 < 8u) {
                                         } else {
-                                            phi_41292_ = true;
+                                            phi_68352_ = true;
                                             break;
                                         }
                                         let _e17537: u32 = local[_e17530.member_1];
                                         let _e17539: u32 = ((_e17510 + 1u) + _e17530.member_1);
                                         if (_e17539 < _e187) {
                                         } else {
-                                            phi_41292_ = true;
+                                            phi_68352_ = true;
                                             break;
                                         }
                                         global_5.member[_e17539] = _e17537;
                                     }
                                     continue;
                                     continuing {
-                                        phi_39465_ = _e17528;
-                                        phi_41292_ = _e17489;
+                                        phi_65111_ = _e17528;
+                                        phi_68352_ = _e17489;
                                         break if !(_e17534);
                                     }
                                 }
-                                let _e17545: bool = phi_41292_;
+                                let _e17545: bool = phi_68352_;
                                 if _e17545 {
                                     break;
                                 }

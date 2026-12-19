@@ -1,6 +1,7 @@
 //! The host owns buffer sizes and launches one-dimensional grids. Kernels retain
 //! the existing Pickaxe ABI so the established end-to-end oracle can test them.
 use crate::sha256;
+use crate::t2_block::{padded_bytes, sha256_blocks};
 #[cfg(feature = "upstream-rust")]
 use crate::upstream::{Field, Point, Scalar};
 #[cfg(not(feature = "upstream-rust"))]
@@ -331,8 +332,8 @@ unsafe fn tx_block<const SHIFT: usize, const INCREMENTAL: bool, const BLOCK: usi
             unsafe { *template.add(pos) }
         } else if pos == length {
             0x80
-        } else if pos >= 632 {
-            ((length as u64 * 8) >> ((639 - pos) * 8)) as u8
+        } else if pos >= padded_bytes(SHIFT) - 8 {
+            ((length as u64 * 8) >> ((padded_bytes(SHIFT) - 1 - pos) * 8)) as u8
         } else {
             0
         }
@@ -386,6 +387,10 @@ unsafe fn finish_hash<const SHIFT: usize, const INCREMENTAL: bool>(
     block!(7);
     block!(8);
     block!(9);
+    // Shift 17 pads into an eleventh block (crate::t2_block::padded_bytes).
+    if sha256_blocks(SHIFT) > 10 {
+        block!(10);
+    }
     sha256::hash_state(state)
 }
 
@@ -521,3 +526,5 @@ filter_kernel!(pickaxe_stage_c_dual_filter_shift15, 15, true);
 filter_kernel!(pickaxe_stage_c_dual_filter_rfc_shift15, 15, false);
 filter_kernel!(pickaxe_stage_c_dual_filter_shift16, 16, true);
 filter_kernel!(pickaxe_stage_c_dual_filter_rfc_shift16, 16, false);
+filter_kernel!(pickaxe_stage_c_dual_filter_shift17, 17, true);
+filter_kernel!(pickaxe_stage_c_dual_filter_rfc_shift17, 17, false);

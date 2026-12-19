@@ -650,6 +650,12 @@ mod tests {
         let carries = 0x0007_00ff_ffff_8000;
         assert!(T2Live::supports_job(&template(16, steady)).unwrap());
         assert!(!T2Live::supports_job(&template(16, carries)).unwrap());
+        // At shift 17 baton bytes 4..=7 sit there, so only a carry that stays
+        // in the low 32 bits keeps the job.
+        assert!(T2Live::supports_job(&template(17, steady)).unwrap());
+        assert!(!T2Live::supports_job(&template(17, carries)).unwrap());
+        assert!(!T2Live::supports_job(&template(17, 0x0007_0000_ffff_8000)).unwrap());
+        assert!(T2Live::supports_job(&template(17, 0x0007_0000_00ff_8000)).unwrap());
         // The narrow v0 layout keeps every baton byte in block 7.
         assert!(T2Live::supports_job(&template(0, carries)).unwrap());
     }
