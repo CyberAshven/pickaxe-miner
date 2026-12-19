@@ -114,23 +114,39 @@ fn new_token(
     (success.mining_job_token.as_ref().to_vec(), scripts)
 }
 
-/// A Full-Template session with one token.
-fn full_session(
-    declarator: &Declarator,
-    now: Instant,
-) -> (DeclaratorSession, Vec<u8>, Vec<Vec<u8>>) {
+/// A Full-Template session granted BCH large templates (0x4C54), which a
+/// Full-Template session must negotiate before it is given tokens.
+fn full_setup(declarator: &Declarator, now: Instant) -> DeclaratorSession {
     let mut session = DeclaratorSession::new(declarator);
     session
         .receive(&mut setup(1), declarator, &NO_CONTEXT, now)
         .unwrap();
     assert!(session.full_template());
+    let granted = session
+        .receive(
+            &mut negotiate(vec![LARGE_TEMPLATES]),
+            declarator,
+            &NO_CONTEXT,
+            now,
+        )
+        .unwrap();
+    assert!(!granted.close);
+    session
+}
+
+/// A Full-Template session with one token.
+fn full_session(
+    declarator: &Declarator,
+    now: Instant,
+) -> (DeclaratorSession, Vec<u8>, Vec<Vec<u8>>) {
+    let mut session = full_setup(declarator, now);
     let (token, scripts) = new_token(&mut session, declarator, now);
     (session, token, scripts)
 }
 
-/// `template_tests::transaction(nonce)`'s id and bytes.
-fn tx(nonce: u32) -> (Hash, Vec<u8>) {
-    let value = transaction(nonce);
+/// `template_tests::transaction(vout)`'s id and bytes.
+fn tx(vout: u32) -> (Hash, Vec<u8>) {
+    let value = transaction(vout);
     let mut id: Hash = hex::decode(value["txid"].as_str().unwrap())
         .unwrap()
         .try_into()
@@ -139,9 +155,9 @@ fn tx(nonce: u32) -> (Hash, Vec<u8>) {
     (id, hex::decode(value["data"].as_str().unwrap()).unwrap())
 }
 
-/// The ids of transactions `nonces`, in canonical order.
-fn ids(nonces: impl IntoIterator<Item = u32>) -> Vec<Hash> {
-    let mut ids: Vec<Hash> = nonces.into_iter().map(|nonce| tx(nonce).0).collect();
+/// The ids of transactions `vouts`, in canonical order.
+fn ids(vouts: impl IntoIterator<Item = u32>) -> Vec<Hash> {
+    let mut ids: Vec<Hash> = vouts.into_iter().map(|vout| tx(vout).0).collect();
     ids.sort_by(|a, b| a.iter().rev().cmp(b.iter().rev()));
     ids
 }
@@ -401,9 +417,9 @@ fn coinbase_only_is_offered_and_full_template_is_refused_until_enabled() {
 }
 
 // What: a Full-Template pool refuses a Coinbase-only client with
-// missing-declare-tx-data-flag (flags 1), as SRI does; a pool accepting
-// both takes either; an undefined bit is refused and echoed; tokens from a
-// Full-Template connection say so.
+// unsupported-feature-flags and flags 1 (DECLARE_TX_DATA), and closes the
+// connection (CO-01); a pool accepting both takes either; an undefined bit
+// is refused and echoed; tokens from a Full-Template connection say so.
 // Look here if: AcceptJd or the JD setup changes.
 #[test]
 fn the_accepted_modes_decide_the_setup() {
@@ -416,8 +432,10 @@ fn the_accepted_modes_decide_the_setup() {
             .unwrap();
         let frame = &mut reply.frames[0];
         if frame.header().msg_type() == common::MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS {
+            assert!(!reply.close);
             return Ok(session.full_template());
         }
+        assert!(reply.close);
         let error: SetupConnectionError = binary_sv2::from_bytes(frame.payload()).unwrap();
         Err((
             String::from_utf8(error.error_code.as_ref().to_vec()).unwrap(),
@@ -426,7 +444,7 @@ fn the_accepted_modes_decide_the_setup() {
     };
     assert_eq!(
         answer(AcceptJd::FullTemplate, 0),
-        Err(("missing-declare-tx-data-flag".into(), 1))
+        Err(("unsupported-feature-flags".into(), 1))
     );
     assert_eq!(answer(AcceptJd::FullTemplate, 1), Ok(true));
     assert_eq!(answer(AcceptJd::Both, 0), Ok(false));
@@ -445,7 +463,8 @@ fn the_accepted_modes_decide_the_setup() {
 }
 
 // What: the pool's template has 2 of the client's 3 transactions: one
-// ProvideMissingTransactions round asks for the third by its position, the
+// ProvideMissingTransactions.Positions round (0x4C54 0x02, which every
+// Full-Template session is asked with) asks for the third by its position, the
 // client's answer is checked, the node checks the whole block once (a
 // provided transaction), and Success carries a declared PX token whose job
 // holds the 3 transactions. On the same parent, the next declaration finds
@@ -476,17 +495,8 @@ fn session_full_template_flow() {
         )
         .unwrap();
     assert_eq!((reply.missing_rounds, reply.declared), (1, 0));
-    let ask: ProvideMissingTransactions =
-        binary_sv2::from_bytes(reply.frames[0].payload()).unwrap();
-    assert_eq!(ask.request_id, 7);
-    let third = txids.iter().position(|id| *id == tx(3).0).unwrap() as u16;
-    assert_eq!(
-        ask.unknown_tx_position_list
-            .iter()
-            .copied()
-            .collect::<Vec<_>>(),
-        vec![third]
-    );
+    let third = txids.iter().position(|id| *id == tx(3).0).unwrap() as u32;
+    assert_eq!(asked(&mut reply), Some(vec![third]));
     assert!(node.blocks.lock().unwrap().is_empty());
     let mut reply = session
         .receive(
@@ -860,10 +870,7 @@ fn declarations_are_checked_before_anything_is_asked() {
         .is_empty());
     let mut expired = other.expire(now + PENDING_EXPIRY).unwrap();
     assert_eq!(error(&mut expired).0, "missing-txs");
-    let mut flood = DeclaratorSession::new(&declarator);
-    flood
-        .receive(&mut setup(1), &declarator, &NO_CONTEXT, now)
-        .unwrap();
+    let mut flood = full_setup(&declarator, now);
     for request in 0..DECLARATIONS_PER_MINUTE as u32 {
         let (token, _) = new_token(&mut flood, &declarator, now);
         let mut reply = flood
@@ -1052,22 +1059,49 @@ fn exact_parts(
     (prefix, suffix)
 }
 
-// What: Knuth's negotiation on a JD session. A Full-Template session is
-// granted Requested Payout Outputs (0x5052) and BCH large templates
-// (0x4C54), in the order asked; a Coinbase-only one only 0x5052; a request
-// for neither gets RequestExtensions.Error naming it. Before the grant a
-// RequestPayoutOutputs is discarded; before setup the negotiation ends the
-// session; an unknown extension's frame, or one with the channel bit, is
-// discarded; once granted, a message only the pool sends breaks the
-// protocol.
+// What: the negotiation on a JD session. A Full-Template session is
+// granted BCH large templates (0x4C54) and Requested Payout Outputs
+// (0x5052), in the order asked; so is a Coinbase-only one, where 0x4C54
+// carries only its chunked outputs. A Full-Template request without 0x4C54,
+// or a token request before any, gets RequestExtensions.Error requiring
+// 0x4C54 and the connection closes. Before setup the negotiation ends the
+// session; an unknown extension's frame is discarded; a frame of 0x5052
+// before its grant, one of 0x4C54 or 0x5052 with the channel bit, a
+// message only the pool sends, and a page or suffix chunk on Coinbase-only
+// end it.
+// Why: CHIP "Serving Bitcoin Cash" rule 2, "Handshake Rules" rule 5 and
+// "Job Declaration Mode Granting Rules" (NEG-03, NEG-05, CO-02).
 // Look here if: `DeclaratorSession::extension` changes.
 #[test]
-fn a_jd_session_grants_payout_outputs_and_large_templates() {
+fn a_jd_session_requires_large_templates_and_grants_payout_outputs() {
     use crate::stratum_v2::extensions::{
-        RequestExtensionsError, RequestExtensionsSuccess, REQUEST_EXTENSIONS_ERROR, WORKER_HASHRATE,
+        DeclareMiningJobCoinbaseSuffix, DeclareMiningJobTransactions, RequestExtensionsError,
+        RequestExtensionsSuccess, REQUEST_EXTENSIONS_ERROR, WORKER_HASHRATE,
     };
     let declarator = declarator_accepting(AcceptJd::Both);
     let now = Instant::now();
+    let pool = Arc::new(context(1));
+    let current = Context {
+        current: Some(&pool),
+        recent: &[],
+    };
+    let set_up = |flags| {
+        let mut session = DeclaratorSession::new(&declarator);
+        session
+            .receive(&mut setup(flags), &declarator, &NO_CONTEXT, now)
+            .unwrap();
+        session
+    };
+    let refusal = |reply: &mut JdResponses| {
+        assert!(reply.close);
+        assert_eq!(reply.frames.len(), 1);
+        let frame = &mut reply.frames[0];
+        assert_eq!(
+            (frame.header().ext_type(), frame.header().msg_type()),
+            (NEGOTIATION, REQUEST_EXTENSIONS_ERROR)
+        );
+        RequestExtensionsError::decode(frame.payload()).unwrap()
+    };
     let mut early = DeclaratorSession::new(&declarator);
     assert!(early
         .receive(
@@ -1077,21 +1111,45 @@ fn a_jd_session_grants_payout_outputs_and_large_templates() {
             now
         )
         .is_err());
-    let (mut full, token, _) = full_session(&declarator, now);
-    let pool = Arc::new(context(1));
-    let current = Context {
-        current: Some(&pool),
-        recent: &[],
-    };
-    let mut discarded = full
+    // Full-Template without 0x4C54: asked for something else, or not asked.
+    let mut reply = set_up(1)
+        .receive(
+            &mut negotiate(vec![WORKER_HASHRATE, PAYOUT_OUTPUTS]),
+            &declarator,
+            &NO_CONTEXT,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        refusal(&mut reply),
+        RequestExtensionsError {
+            request_id: 1,
+            unsupported: vec![WORKER_HASHRATE],
+            required: vec![LARGE_TEMPLATES],
+        }
+    );
+    let mut reply = set_up(1)
+        .receive(&mut allocate(&payout(), 4), &declarator, &NO_CONTEXT, now)
+        .unwrap();
+    assert_eq!(
+        refusal(&mut reply),
+        RequestExtensionsError {
+            request_id: 0,
+            unsupported: Vec::new(),
+            required: vec![LARGE_TEMPLATES],
+        }
+    );
+    // An ungranted 0x5052 frame closes; an unknown extension's is dropped.
+    let (_, token, _) = full_session(&declarator, now);
+    assert!(set_up(1)
         .receive(
             &mut payout_request(3, &token, &pool),
             &declarator,
             &current,
             now,
         )
-        .unwrap();
-    assert!(discarded.frames.is_empty());
+        .is_err());
+    let mut full = set_up(1);
     let mut granted = full
         .receive(
             &mut negotiate(vec![WORKER_HASHRATE, LARGE_TEMPLATES, PAYOUT_OUTPUTS]),
@@ -1100,6 +1158,7 @@ fn a_jd_session_grants_payout_outputs_and_large_templates() {
             now,
         )
         .unwrap();
+    assert!(!granted.close);
     assert_eq!(granted.frames[0].header().ext_type(), NEGOTIATION);
     assert_eq!(
         RequestExtensionsSuccess::decode(granted.frames[0].payload()),
@@ -1108,7 +1167,7 @@ fn a_jd_session_grants_payout_outputs_and_large_templates() {
             supported: vec![LARGE_TEMPLATES, PAYOUT_OUTPUTS],
         })
     );
-    discarded = full
+    let discarded = full
         .receive(
             &mut crate::stratum_v2::wire::extension_frame(0x0003, 0, false, &[1]).unwrap(),
             &declarator,
@@ -1116,16 +1175,26 @@ fn a_jd_session_grants_payout_outputs_and_large_templates() {
             now,
         )
         .unwrap();
-    assert!(discarded.frames.is_empty());
-    discarded = full
-        .receive(
-            &mut crate::stratum_v2::wire::extension_frame(PAYOUT_OUTPUTS, 0, true, &[1]).unwrap(),
-            &declarator,
-            &current,
-            now,
-        )
-        .unwrap();
-    assert!(discarded.frames.is_empty());
+    assert!(discarded.frames.is_empty() && !discarded.close);
+    for extension in [PAYOUT_OUTPUTS, LARGE_TEMPLATES] {
+        let mut session = full_setup(&declarator, now);
+        session
+            .receive(
+                &mut negotiate(vec![PAYOUT_OUTPUTS]),
+                &declarator,
+                &current,
+                now,
+            )
+            .unwrap();
+        assert!(session
+            .receive(
+                &mut crate::stratum_v2::wire::extension_frame(extension, 0, true, &[1]).unwrap(),
+                &declarator,
+                &current,
+                now,
+            )
+            .is_err());
+    }
     assert!(full
         .receive(
             &mut PayoutOutputsStale.frame().unwrap(),
@@ -1134,45 +1203,58 @@ fn a_jd_session_grants_payout_outputs_and_large_templates() {
             now
         )
         .is_err());
-    let mut coinbase_only = DeclaratorSession::new(&declarator);
-    coinbase_only
-        .receive(&mut setup(0), &declarator, &NO_CONTEXT, now)
-        .unwrap();
-    let mut answer = coinbase_only
+    // Coinbase-only: both granted, then no pages or suffix chunks.
+    let coinbase_only = || {
+        let mut session = set_up(0);
+        let mut answer = session
+            .receive(
+                &mut negotiate(vec![LARGE_TEMPLATES, PAYOUT_OUTPUTS]),
+                &declarator,
+                &NO_CONTEXT,
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            RequestExtensionsSuccess::decode(answer.frames[0].payload()),
+            Some(RequestExtensionsSuccess {
+                request_id: 1,
+                supported: vec![LARGE_TEMPLATES, PAYOUT_OUTPUTS],
+            })
+        );
+        session
+    };
+    assert!(coinbase_only()
         .receive(
-            &mut negotiate(vec![LARGE_TEMPLATES, PAYOUT_OUTPUTS]),
+            &mut DeclareMiningJobTransactions {
+                request_id: 1,
+                txids: ids(1..=1),
+            }
+            .frame()
+            .unwrap(),
             &declarator,
-            &NO_CONTEXT,
+            &current,
             now,
         )
-        .unwrap();
-    assert_eq!(
-        RequestExtensionsSuccess::decode(answer.frames[0].payload()),
-        Some(RequestExtensionsSuccess {
-            request_id: 1,
-            supported: vec![PAYOUT_OUTPUTS],
-        })
-    );
-    let mut refused = coinbase_only
+        .is_err());
+    assert!(coinbase_only()
         .receive(
-            &mut negotiate(vec![LARGE_TEMPLATES]),
+            &mut DeclareMiningJobCoinbaseSuffix {
+                request_id: 1,
+                chunk: vec![0; 70_000],
+            }
+            .frame()
+            .unwrap(),
             &declarator,
-            &NO_CONTEXT,
+            &current,
             now,
         )
+        .is_err());
+    // A Coinbase-only session without 0x4C54 still takes tokens.
+    let mut plain = set_up(0);
+    let reply = plain
+        .receive(&mut allocate(&payout(), 5), &declarator, &NO_CONTEXT, now)
         .unwrap();
-    assert_eq!(
-        refused.frames[0].header().msg_type(),
-        REQUEST_EXTENSIONS_ERROR
-    );
-    assert_eq!(
-        RequestExtensionsError::decode(refused.frames[0].payload()),
-        Some(RequestExtensionsError {
-            request_id: 1,
-            unsupported: vec![LARGE_TEMPLATES],
-            required: Vec::new(),
-        })
-    );
+    assert_eq!(reply.allocated, 1);
 }
 
 // What: a 0x5052 exchange. RequestPayoutOutputs for an allocated token on
@@ -1362,8 +1444,8 @@ fn requested_payout_outputs_pass_the_pools_own_check() {
 // missing two of them (one past position 65,535), asks with
 // ProvideMissingTransactions.Positions (U32 positions in the whole list);
 // a reply carrying only the first is taken and the rest asked for again;
-// then the declaration is accepted with every id in order. Before the grant
-// a page is discarded. The paged limit follows the pool's block size.
+// then the declaration is accepted with every id in order. The declared
+// memory follows the pool's block size.
 // Look here if: `DeclaratorSession::page`, `advance` or `provide` change.
 #[test]
 fn large_templates_are_paged_and_asked_for_by_u32_position() {
@@ -1375,8 +1457,8 @@ fn large_templates_are_paged_and_asked_for_by_u32_position() {
     let now = Instant::now();
     let (mut session, token, scripts) = full_session(&declarator, now);
     let txids = ids(1..=COUNT);
-    let nonces: HashMap<Hash, u32> = (1..=COUNT).map(|nonce| (tx(nonce).0, nonce)).collect();
-    let missing = [nonces[&txids[7]], nonces[&txids[65_536]]];
+    let vouts: HashMap<Hash, u32> = (1..=COUNT).map(|vout| (tx(vout).0, vout)).collect();
+    let missing = [vouts[&txids[7]], vouts[&txids[65_536]]];
     let mut raw = rpc_template();
     let mut txs: Vec<serde_json::Value> = (1..=COUNT)
         .filter(|nonce| !missing.contains(nonce))
@@ -1393,21 +1475,10 @@ fn large_templates_are_paged_and_asked_for_by_u32_position() {
         request_id: 9,
         txids: txids[..SEQ_MAX].to_vec(),
     };
-    let ignored = session
+    let quiet = session
         .receive(&mut page.frame().unwrap(), &declarator, &current, now)
         .unwrap();
-    assert!(ignored.frames.is_empty() && session.paging.is_none());
-    session
-        .receive(
-            &mut negotiate(vec![LARGE_TEMPLATES]),
-            &declarator,
-            &current,
-            now,
-        )
-        .unwrap();
-    session
-        .receive(&mut page.frame().unwrap(), &declarator, &current, now)
-        .unwrap();
+    assert!(quiet.frames.is_empty() && !quiet.close);
     let parts = coinbase_parts(pool.height, &scripts);
     let mut reply = session
         .receive(
@@ -1453,9 +1524,8 @@ fn large_templates_are_paged_and_asked_for_by_u32_position() {
         }
         _ => panic!("the declared job"),
     }
-    // Both bounds follow the block size limit, with no fixed cap above it.
-    assert_eq!(declared_limit(32_000_000), 492_307);
-    assert_eq!(declared_limit(65 * 10_000_000), 10_000_000);
+    // The declared memory follows the block size limit, with no fixed cap
+    // above it.
     assert_eq!(declared_bytes_limit(32_000_000), DECLARED_BYTES_FLOOR);
     assert_eq!(declared_bytes_limit(256_000_000), 512_000_000);
 }
@@ -1468,30 +1538,38 @@ fn empty_template(size_limit: u64) -> Arc<BchTemplate> {
     Arc::new(BchTemplate::from_rpc(&raw).unwrap())
 }
 
-/// The positions a ProvideMissingTransactions asks for, or `None` for any
-/// other answer.
-fn asked(responses: &mut JdResponses) -> Option<Vec<u16>> {
+/// The positions a ProvideMissingTransactions.Positions (0x4C54 0x02) asks
+/// for, or `None` for any other answer.
+fn asked(responses: &mut JdResponses) -> Option<Vec<u32>> {
+    use crate::stratum_v2::extensions::{
+        ProvideMissingTransactionsPositions, PROVIDE_MISSING_TRANSACTIONS_POSITIONS,
+    };
     let frame = responses.frames.last_mut()?;
-    if frame.header().ext_type() != 0
-        || frame.header().msg_type() != MESSAGE_TYPE_PROVIDE_MISSING_TRANSACTIONS
+    if frame.header().ext_type() != LARGE_TEMPLATES
+        || frame.header().msg_type() != PROVIDE_MISSING_TRANSACTIONS_POSITIONS
     {
         return None;
     }
-    let ask: ProvideMissingTransactions = binary_sv2::from_bytes(frame.payload()).unwrap();
-    Some(ask.unknown_tx_position_list.iter().copied().collect())
+    Some(
+        ProvideMissingTransactionsPositions::decode(frame.payload())
+            .unwrap()
+            .positions,
+    )
 }
 
 // What: a declaration of 40,000 transactions the pool's node has none of is
-// asked for until every one has arrived, with no count of rounds: without
-// BCH large templates 2,048 at a time (20 requests), with them all 40,000 at
-// once, the client answering 15,000 at a time (3 requests). Each reply
-// restarts the 30-second wait, so 20 requests 2 s apart do not expire. With
-// large templates a reply with no transaction is refused, so every round
-// makes progress. A list past `size_limit / 65` ids is refused before
-// anything is asked. Before, the 17th request was refused with missing-txs.
-// Look here if: `advance`, `provide`, `expire` or `declared_limit` change.
+// asked for until every one has arrived, with no count of rounds: all
+// 40,000 at once in ProvideMissingTransactions.Positions, the client
+// answering 15,000 at a time (3 requests). Each reply restarts the
+// 30-second wait, so requests 2 s apart do not expire. A reply with no
+// transaction is refused, so every round makes progress. A list of
+// floor(size_limit / 65) ids is taken; one more closes the connection
+// before anything is asked, in the DeclareMiningJob or in a page.
+// Why: CHIP "0x01" rule 3 and "0x02" rule 3 (JD-04, JD-06).
+// Look here if: `advance`, `provide`, `expire` or `chunks::Pages` change.
 #[test]
 fn every_missing_transaction_is_asked_for_until_the_declaration_is_complete() {
+    use crate::stratum_v2::extensions::DeclareMiningJobTransactions;
     const COUNT: u32 = 40_000;
     let txids = ids(1..=COUNT);
     let by_id: HashMap<Hash, Vec<u8>> = (1..=COUNT).map(tx).collect();
@@ -1500,102 +1578,118 @@ fn every_missing_transaction_is_asked_for_until_the_declaration_is_complete() {
         current: Some(&pool),
         recent: &[],
     };
-    for (large, answer, requests) in [(false, MISSING_PER_ROUND, 20), (true, 15_000, 3)] {
-        let declarator = declarator_accepting(AcceptJd::FullTemplate);
-        let mut at = Instant::now();
-        let (mut session, token, scripts) = full_session(&declarator, at);
-        if large {
-            session
-                .receive(
-                    &mut negotiate(vec![LARGE_TEMPLATES]),
-                    &declarator,
-                    &current,
-                    at,
-                )
-                .unwrap();
-        }
-        let parts = coinbase_parts(pool.height, &scripts);
-        let mut reply = session
-            .receive(
-                &mut declare_frame(5, &token, pool.version, &parts, &txids),
-                &declarator,
-                &current,
-                at,
-            )
-            .unwrap();
-        let mut asked_for = Vec::new();
-        while let Some(positions) = asked(&mut reply) {
-            asked_for.push(positions.len());
-            at += Duration::from_secs(2);
-            assert!(session.expire(at).unwrap().frames.is_empty());
-            let txs: Vec<Vec<u8>> = positions
-                .iter()
-                .take(answer)
-                .map(|position| by_id[&txids[usize::from(*position)]].clone())
-                .collect();
-            reply = session
-                .receive(&mut provide_frame(5, &txs), &declarator, &current, at)
-                .unwrap();
-        }
-        assert_eq!(asked_for.len(), requests, "large templates: {large}");
-        if large {
-            assert_eq!(asked_for, [40_000, 25_000, 10_000]);
-        } else {
-            assert!(asked_for.iter().all(|count| *count <= MISSING_PER_ROUND));
-        }
-        let declared = declared_token(&mut reply);
-        match declarator.redeem(&declared, &payout(), at) {
-            Ok(Custom::Declared(job)) => {
-                assert_eq!(job.template.transaction_ids(), txids.as_slice());
-            }
-            _ => panic!("the declared job"),
-        }
-        if large {
-            let (token, _) = new_token(&mut session, &declarator, at);
-            let mut reply = session
-                .receive(
-                    &mut declare_frame(6, &token, pool.version, &parts, &ids([COUNT + 1])),
-                    &declarator,
-                    &current,
-                    at,
-                )
-                .unwrap();
-            assert_eq!(asked(&mut reply).map(|positions| positions.len()), Some(1));
-            let mut reply = session
-                .receive(&mut provide_frame(6, &[]), &declarator, &current, at)
-                .unwrap();
-            assert_eq!(error(&mut reply).0, "invalid-job");
-        }
-    }
-    // A block of 65,000 bytes holds at most 1,000 transactions.
-    let small = empty_template(65 * 1_000);
     let declarator = declarator_accepting(AcceptJd::FullTemplate);
-    let now = Instant::now();
-    let (mut session, token, scripts) = full_session(&declarator, now);
+    let mut at = Instant::now();
+    let (mut session, token, scripts) = full_session(&declarator, at);
+    let parts = coinbase_parts(pool.height, &scripts);
     let mut reply = session
         .receive(
-            &mut declare_frame(
-                7,
-                &token,
-                small.version,
-                &coinbase_parts(small.height, &scripts),
-                &txids[..1_001],
-            ),
+            &mut declare_frame(5, &token, pool.version, &parts, &txids),
             &declarator,
-            &Context {
-                current: Some(&small),
-                recent: &[],
-            },
+            &current,
+            at,
+        )
+        .unwrap();
+    let mut asked_for = Vec::new();
+    while let Some(positions) = asked(&mut reply) {
+        asked_for.push(positions.len());
+        at += Duration::from_secs(2);
+        assert!(session.expire(at).unwrap().frames.is_empty());
+        let txs: Vec<Vec<u8>> = positions
+            .iter()
+            .take(15_000)
+            .map(|position| by_id[&txids[*position as usize]].clone())
+            .collect();
+        reply = session
+            .receive(&mut provide_frame(5, &txs), &declarator, &current, at)
+            .unwrap();
+    }
+    assert_eq!(asked_for, [40_000, 25_000, 10_000]);
+    let declared = declared_token(&mut reply);
+    match declarator.redeem(&declared, &payout(), at) {
+        Ok(Custom::Declared(job)) => {
+            assert_eq!(job.template.transaction_ids(), txids.as_slice());
+        }
+        _ => panic!("the declared job"),
+    }
+    let (token, _) = new_token(&mut session, &declarator, at);
+    let mut reply = session
+        .receive(
+            &mut declare_frame(6, &token, pool.version, &parts, &ids([COUNT + 1])),
+            &declarator,
+            &current,
+            at,
+        )
+        .unwrap();
+    assert_eq!(asked(&mut reply).map(|positions| positions.len()), Some(1));
+    let mut reply = session
+        .receive(&mut provide_frame(6, &[]), &declarator, &current, at)
+        .unwrap();
+    assert_eq!(error(&mut reply).0, "invalid-job");
+    // A block of 65,000 bytes holds at most 1,000 transactions. A new pool,
+    // whose node has none of the transactions provided above.
+    let declarator = declarator_accepting(AcceptJd::FullTemplate);
+    let small = empty_template(65 * 1_000);
+    let small_context = Context {
+        current: Some(&small),
+        recent: &[],
+    };
+    let now = Instant::now();
+    let small_parts = coinbase_parts(small.height, &scripts);
+    let (mut session, token, _) = full_session(&declarator, now);
+    let mut reply = session
+        .receive(
+            &mut declare_frame(7, &token, small.version, &small_parts, &txids[..1_000]),
+            &declarator,
+            &small_context,
             now,
         )
         .unwrap();
     assert_eq!(
-        error(&mut reply),
-        (
-            "invalid-job".into(),
-            "more transactions than a block of this pool's size can hold".into()
-        )
+        asked(&mut reply).map(|positions| positions.len()),
+        Some(1_000)
     );
+    let (mut session, token, _) = full_session(&declarator, now);
+    assert!(session
+        .receive(
+            &mut declare_frame(8, &token, small.version, &small_parts, &txids[..1_001]),
+            &declarator,
+            &small_context,
+            now,
+        )
+        .is_err());
+    // In pages: 1,000 ids, then one more in the DeclareMiningJob or a page.
+    for in_page in [false, true] {
+        let (mut session, token, _) = full_session(&declarator, now);
+        session
+            .receive(
+                &mut DeclareMiningJobTransactions {
+                    request_id: 9,
+                    txids: txids[..1_000].to_vec(),
+                }
+                .frame()
+                .unwrap(),
+                &declarator,
+                &small_context,
+                now,
+            )
+            .unwrap();
+        let more = DeclareMiningJobTransactions {
+            request_id: 9,
+            txids: txids[1_000..1_001].to_vec(),
+        };
+        let closed = if in_page {
+            session.receive(&mut more.frame().unwrap(), &declarator, &small_context, now)
+        } else {
+            session.receive(
+                &mut declare_frame(9, &token, small.version, &small_parts, &more.txids),
+                &declarator,
+                &small_context,
+                now,
+            )
+        };
+        assert!(closed.is_err(), "in a page: {in_page}");
+    }
 }
 
 // What: the declared transaction memory is one count for every connection.
@@ -1666,4 +1760,609 @@ fn declared_transaction_memory_is_shared_and_given_back() {
     assert_eq!(held(), 3 * 32);
     drop(first);
     assert_eq!(held(), 0, "its session closed");
+}
+
+/// `coinbase_parts` with zero-value OP_RETURN outputs after the pool's that
+/// make the suffix exactly `size` bytes. Each script stays within the
+/// pool's 10,000-byte output script bound: whole 9,000-byte fillers, then
+/// one that makes up the rest (a script under 253 bytes has a one-byte
+/// length, a longer one three).
+fn padded_parts(height: u32, scripts: &[Vec<u8>], size: usize) -> (Vec<u8>, Vec<u8>) {
+    let (prefix, _) = coinbase_parts(height, scripts);
+    let paid: Vec<(u64, Vec<u8>)> = [306_281_250, 3_093_750, 3_125_000]
+        .into_iter()
+        .zip(scripts.iter().cloned())
+        .collect();
+    let suffix = |fillers: &[usize]| {
+        let mut outputs = paid.clone();
+        for filler in fillers {
+            let mut script = vec![0x6a];
+            script.resize(*filler, 0);
+            outputs.push((0, script));
+        }
+        let mut suffix = u32::MAX.to_le_bytes().to_vec();
+        suffix.extend(serialize_outputs(&outputs));
+        suffix.extend(0u32.to_le_bytes());
+        suffix
+    };
+    let mut fillers = Vec::new();
+    while size - suffix(&fillers).len() > 9_011 + 300 {
+        fillers.push(9_000);
+    }
+    if (262..=263).contains(&(size - suffix(&fillers).len())) {
+        fillers.push(100);
+    }
+    let room = size - suffix(&fillers).len();
+    let suffix = [room.saturating_sub(9), room.saturating_sub(11)]
+        .into_iter()
+        .filter(|last| *last > 0)
+        .map(|last| {
+            let mut all = fillers.clone();
+            all.push(last);
+            suffix(&all)
+        })
+        .find(|suffix| suffix.len() == size)
+        .expect("a filler for this size");
+    (prefix, suffix)
+}
+
+/// DeclareMiningJob.CoinbaseSuffix chunk `chunk` of declaration `id`,
+/// written by hand so an empty chunk, which the encoder refuses, can be
+/// sent too.
+fn suffix_chunk(id: u32, chunk: &[u8]) -> SerializedFrame {
+    use crate::stratum_v2::{
+        extensions::DECLARE_MINING_JOB_COINBASE_SUFFIX, wire::extension_frame,
+    };
+    let mut payload = id.to_le_bytes().to_vec();
+    payload.extend_from_slice(&(chunk.len() as u32).to_le_bytes()[..3]);
+    payload.extend_from_slice(chunk);
+    extension_frame(
+        LARGE_TEMPLATES,
+        DECLARE_MINING_JOB_COINBASE_SUFFIX,
+        false,
+        &payload,
+    )
+    .unwrap()
+}
+
+// What: 0x4C54 0x05 on a Full-Template session. A suffix of 65,535 bytes
+// goes in the DeclareMiningJob alone; one of 65,536 as one chunk and an
+// empty tail, rebuilt into the declared job. The whole coinbase (prefix,
+// extranonce and suffix) of max_coinbase_size (1,000,000 bytes) is
+// declared; one byte more closes the connection. An empty chunk, a chunk
+// after its DeclareMiningJob, an 18th chunk (the cap is
+// max(16, ceil(1,000,000 / 65,535) + 1) = 17) and a ninth pending request
+// id, pages and chunks together, close it too.
+// Why: CHIP "Chunking Rules" 1 to 8 and "0x05" (CB-01 to CB-03, CB-10,
+// JD-05, JD-09).
+// Look here if: `DeclaratorSession::suffix_chunk` or `rebuilt` change.
+#[test]
+fn declared_coinbase_suffixes_in_chunks_are_rebuilt_and_bounded() {
+    use crate::stratum_v2::extensions::{
+        DeclareMiningJobCoinbaseSuffix, DeclareMiningJobTransactions,
+    };
+    let declarator = declarator_accepting(AcceptJd::FullTemplate);
+    let now = Instant::now();
+    let pool = empty_template(64_000_000);
+    assert_eq!(pool.limits(0).max_coinbase_size, 1_000_000);
+    let current = Context {
+        current: Some(&pool),
+        recent: &[],
+    };
+    let declared_suffix = |session: &mut DeclaratorSession, id, suffix_size: usize| {
+        let (token, scripts) = new_token(session, &declarator, now);
+        let (prefix, suffix) = padded_parts(pool.height, &scripts, suffix_size);
+        let (chunks, tail) = chunks::split(&suffix, DeclareMiningJobCoinbaseSuffix::HEAD);
+        for chunk in &chunks {
+            let quiet = session
+                .receive(&mut suffix_chunk(id, chunk), &declarator, &current, now)
+                .unwrap();
+            assert!(quiet.frames.is_empty());
+        }
+        let reply = session.receive(
+            &mut declare_frame(
+                id,
+                &token,
+                pool.version,
+                &(prefix.clone(), tail.to_vec()),
+                &[],
+            ),
+            &declarator,
+            &current,
+            now,
+        );
+        (chunks.len(), prefix, suffix, reply)
+    };
+    let (mut session, _, _) = full_session(&declarator, now);
+    for (size, count) in [(65_535, 0), (65_536, 1)] {
+        let (chunks, _, suffix, reply) = declared_suffix(&mut session, size as u32, size);
+        assert_eq!(chunks, count);
+        let declared = declared_token(&mut reply.unwrap());
+        match declarator.redeem(&declared, &payout(), now) {
+            Ok(Custom::Declared(job)) => assert_eq!(job.shape.suffix, suffix),
+            _ => panic!("the declared job"),
+        }
+    }
+    // The whole coinbase at max_coinbase_size, then one byte over.
+    let prefix_len = padded_parts(pool.height, &vec![vec![0x51]; 3], 70_000)
+        .0
+        .len();
+    let most = 1_000_000 - prefix_len - 32;
+    let (chunks, prefix, _, reply) = declared_suffix(&mut session, 20, most);
+    assert_eq!((chunks, prefix.len()), (1, prefix_len));
+    declared_token(&mut reply.unwrap());
+    let (mut session, _, _) = full_session(&declarator, now);
+    assert!(declared_suffix(&mut session, 21, most + 1).3.is_err());
+    // Empty, late, past the count cap, a ninth pending request id.
+    let (mut session, _, _) = full_session(&declarator, now);
+    assert!(session
+        .receive(&mut suffix_chunk(1, &[]), &declarator, &current, now)
+        .is_err());
+    let (mut session, _, _) = full_session(&declarator, now);
+    declared_suffix(&mut session, 2, 70_000).3.unwrap();
+    assert!(session
+        .receive(&mut suffix_chunk(2, &[1]), &declarator, &current, now)
+        .is_err());
+    let (mut session, _, _) = full_session(&declarator, now);
+    for _ in 0..17 {
+        session
+            .receive(&mut suffix_chunk(3, &[1]), &declarator, &current, now)
+            .unwrap();
+    }
+    assert!(session
+        .receive(&mut suffix_chunk(3, &[1]), &declarator, &current, now)
+        .is_err());
+    for ninth_is_a_page in [false, true] {
+        let (mut session, _, _) = full_session(&declarator, now);
+        for id in 0..4 {
+            session
+                .receive(&mut suffix_chunk(id, &[1]), &declarator, &current, now)
+                .unwrap();
+            let page = DeclareMiningJobTransactions {
+                request_id: 10 + id,
+                txids: ids([id + 1]),
+            };
+            session
+                .receive(&mut page.frame().unwrap(), &declarator, &current, now)
+                .unwrap();
+        }
+        // A page and a chunk of one request id are one pending id.
+        session
+            .receive(&mut suffix_chunk(10, &[1]), &declarator, &current, now)
+            .unwrap();
+        let mut ninth = if ninth_is_a_page {
+            DeclareMiningJobTransactions {
+                request_id: 99,
+                txids: ids([9]),
+            }
+            .frame()
+            .unwrap()
+        } else {
+            suffix_chunk(99, &[1])
+        };
+        assert!(session
+            .receive(&mut ninth, &declarator, &current, now)
+            .is_err());
+    }
+    // No template yet: nothing bounds a chunk, so it closes.
+    let (mut session, _, _) = full_session(&declarator, now);
+    assert!(session
+        .receive(&mut suffix_chunk(1, &[1]), &declarator, &NO_CONTEXT, now)
+        .is_err());
+}
+
+// What: outputs over 65,535 bytes go in chunks ahead of the message that
+// ends them: PayoutOutputs.Chunk (0x5052 0x07) for a payout answer,
+// AllocateMiningJobToken.CoinbaseOutputs (0x4C54 0x0A) for a token; 65,535
+// bytes go whole. A connection without 0x4C54 is sent at most 65,535 bytes
+// (payout-outputs-too-large past that); with it, at most max_coinbase_size.
+// Why: CHIP "0x0A", "0x07 PayoutOutputs.Chunk" rules 1 and 4 (CB-06,
+// CB-07).
+// Look here if: `chunked`, `carries` or `sized` change.
+#[test]
+fn payout_outputs_over_the_core_field_go_in_chunks() {
+    use crate::stratum_v2::extensions::{
+        AllocateMiningJobTokenCoinbaseOutputs, PayoutOutputsChunk,
+        ALLOCATE_MINING_JOB_TOKEN_COINBASE_OUTPUTS, PAYOUT_OUTPUTS_CHUNK,
+    };
+    for (size, chunk) in [
+        (65_535, None),
+        (65_536, Some(65_536)),
+        (1_000_000, Some(1_000_000)),
+    ] {
+        let outputs = vec![7; size];
+        let mut responses = JdResponses::default();
+        let tail = chunked_outputs(3, &outputs, &mut responses).unwrap();
+        assert_eq!(
+            responses.frames.len(),
+            usize::from(chunk.is_some()),
+            "{size}"
+        );
+        for frame in &mut responses.frames {
+            assert_eq!(
+                (frame.header().ext_type(), frame.header().msg_type()),
+                (PAYOUT_OUTPUTS, PAYOUT_OUTPUTS_CHUNK)
+            );
+            let sent = PayoutOutputsChunk::decode(frame.payload()).unwrap();
+            assert_eq!((sent.request_id, Some(sent.chunk.len())), (3, chunk));
+        }
+        assert_eq!(tail.len(), size - chunk.unwrap_or(0));
+        let mut responses = JdResponses::default();
+        let tail = chunked(
+            &outputs,
+            AllocateMiningJobTokenCoinbaseOutputs::HEAD,
+            |chunk| {
+                AllocateMiningJobTokenCoinbaseOutputs {
+                    request_id: 4,
+                    chunk,
+                }
+                .frame()
+            },
+            &mut responses,
+        )
+        .unwrap();
+        for frame in &mut responses.frames {
+            assert_eq!(
+                (frame.header().ext_type(), frame.header().msg_type()),
+                (LARGE_TEMPLATES, ALLOCATE_MINING_JOB_TOKEN_COINBASE_OUTPUTS)
+            );
+        }
+        assert_eq!(tail.len(), size - chunk.unwrap_or(0));
+    }
+    let declarator = declarator_accepting(AcceptJd::Both);
+    let now = Instant::now();
+    let pool = empty_template(64_000_000);
+    let current = Context {
+        current: Some(&pool),
+        recent: &[],
+    };
+    let (mut large, _, _) = full_session(&declarator, now);
+    large
+        .receive(
+            &mut negotiate(vec![PAYOUT_OUTPUTS]),
+            &declarator,
+            &current,
+            now,
+        )
+        .unwrap();
+    let mut plain = DeclaratorSession::new(&declarator);
+    plain
+        .receive(&mut setup(0), &declarator, &current, now)
+        .unwrap();
+    for (session, fits, over) in [(&large, 1_000_000, 1_000_001), (&plain, 65_535, 65_536)] {
+        assert_eq!(
+            session.sized(vec![0; fits]).map(|outputs| outputs.len()),
+            Ok(fits)
+        );
+        assert_eq!(session.sized(vec![0; over]), Err(PAYOUT_OUTPUTS_TOO_LARGE));
+    }
+    assert!(plain.carries(&[0; 65_535]) && !plain.carries(&[0; 65_536]));
+    assert!(large.carries(&[0; 65_536]));
+}
+
+/// VerifyPayoutOutputs for `token` on `pool`'s template, for `identity`.
+fn verify_request(
+    request_id: u32,
+    token: &[u8],
+    pool: &BchTemplate,
+    identity: &str,
+) -> SerializedFrame {
+    let mut frame = payout_request(request_id, token, pool);
+    let request = RequestPayoutOutputs::decode(frame.payload()).unwrap();
+    VerifyPayoutOutputs {
+        request,
+        user_identifier: identity.into(),
+    }
+    .frame()
+    .unwrap()
+}
+
+/// The success or error code a VerifyPayoutOutputs answer is.
+fn verify_answer(responses: &mut JdResponses) -> Result<RequestPayoutOutputsSuccess, String> {
+    use crate::stratum_v2::extensions::{
+        VERIFY_PAYOUT_OUTPUTS_ERROR, VERIFY_PAYOUT_OUTPUTS_SUCCESS,
+    };
+    assert!(!responses.close);
+    assert_eq!(responses.frames.len(), 1);
+    let frame = &mut responses.frames[0];
+    assert_eq!(frame.header().ext_type(), PAYOUT_OUTPUTS);
+    match frame.header().msg_type() {
+        VERIFY_PAYOUT_OUTPUTS_SUCCESS => Ok(VerifyPayoutOutputsSuccess::decode(frame.payload())
+            .unwrap()
+            .0),
+        VERIFY_PAYOUT_OUTPUTS_ERROR => Err(VerifyPayoutOutputsError::decode(frame.payload())
+            .unwrap()
+            .0
+            .code),
+        other => panic!("message {other}"),
+    }
+}
+
+// What: VerifyPayoutOutputs (0x5052 0x04) recomputes a token's outputs from
+// the request alone (the PX v1 token's rates and the user identifier's
+// payout), the same outputs RequestPayoutOutputs gave the token's holder.
+// Four a second are answered; the fifth is verify-rate-limited and the
+// connection stays; a second later one is answered again. An anchor one
+// block below the pool's (a recent template) verifies; one that is not
+// among its templates, or two blocks below, is unknown-anchor. A token
+// that does not decode, or a declared one, is invalid-mining-job-token;
+// height 0, a head without the height's push or over 23 bytes, and a user
+// identifier that is not a payout address are invalid-request.
+// Why: CHIP "Requested Payout Outputs", "Limits and Error Codes" rules 2
+// and 3 (P2-01).
+// Look here if: `DeclaratorSession::verify` changes.
+#[test]
+fn verify_payout_outputs_recomputes_them_within_its_limits() {
+    let declarator = declarator_accepting(AcceptJd::Both);
+    let now = Instant::now();
+    let pool = Arc::new(context(1));
+    let mut raw = rpc_template();
+    raw["height"] = serde_json::json!(pool.height - 1);
+    raw["previousblockhash"] = serde_json::json!("cd".repeat(32));
+    let parent = Arc::new(BchTemplate::from_rpc(&raw).unwrap());
+    raw["height"] = serde_json::json!(pool.height - 2);
+    raw["previousblockhash"] = serde_json::json!("ef".repeat(32));
+    let grandparent = Arc::new(BchTemplate::from_rpc(&raw).unwrap());
+    let recent = [parent.clone(), grandparent.clone()];
+    let current = Context {
+        current: Some(&pool),
+        recent: &recent,
+    };
+    let (mut session, token, _) = full_session(&declarator, now);
+    session
+        .receive(
+            &mut negotiate(vec![PAYOUT_OUTPUTS]),
+            &declarator,
+            &current,
+            now,
+        )
+        .unwrap();
+    let asked = payout_answer(
+        &mut session
+            .receive(
+                &mut payout_request(1, &token, &pool),
+                &declarator,
+                &current,
+                now,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    // Another node verifies: a session of its own, the same answer.
+    let mut verifier = DeclaratorSession::new(&declarator);
+    verifier
+        .receive(&mut setup(0), &declarator, &NO_CONTEXT, now)
+        .unwrap();
+    verifier
+        .receive(
+            &mut negotiate(vec![PAYOUT_OUTPUTS]),
+            &declarator,
+            &current,
+            now,
+        )
+        .unwrap();
+    let mut at = now;
+    let mut verify = |frame: &mut SerializedFrame, at: Instant| {
+        verify_answer(&mut verifier.receive(frame, &declarator, &current, at).unwrap())
+    };
+    let verified = verify(&mut verify_request(2, &token, &pool, &payout()), at).unwrap();
+    assert_eq!(verified.outputs, asked.outputs);
+    assert_eq!(verified.request_id, 2);
+    assert!(verify(&mut verify_request(3, &token, &parent, &payout()), at).is_ok());
+    assert!(verify(&mut verify_request(4, &token, &pool, &payout()), at).is_ok());
+    assert!(verify(&mut verify_request(5, &token, &pool, &payout()), at).is_ok());
+    assert_eq!(
+        verify(&mut verify_request(6, &token, &pool, &payout()), at).unwrap_err(),
+        VERIFY_RATE_LIMITED
+    );
+    at += Duration::from_secs(1);
+    assert_eq!(
+        verify(&mut verify_request(7, &token, &grandparent, &payout()), at).unwrap_err(),
+        UNKNOWN_ANCHOR
+    );
+    let mut elsewhere = (*pool).clone();
+    elsewhere.previous_hash = [9; 32];
+    assert_eq!(
+        verify(&mut verify_request(8, &token, &elsewhere, &payout()), at).unwrap_err(),
+        UNKNOWN_ANCHOR
+    );
+    let mut forged = token.clone();
+    forged.truncate(3);
+    assert_eq!(
+        verify(&mut verify_request(9, &forged, &pool, &payout()), at).unwrap_err(),
+        INVALID_MINING_JOB_TOKEN
+    );
+    at += Duration::from_secs(1);
+    let declared = {
+        let mut decoded = PxToken::decode(&token).unwrap();
+        decoded.declared = true;
+        decoded.encode().to_vec()
+    };
+    assert_eq!(
+        verify(&mut verify_request(10, &declared, &pool, &payout()), at).unwrap_err(),
+        INVALID_MINING_JOB_TOKEN
+    );
+    assert_eq!(
+        verify(&mut verify_request(11, &token, &pool, "not-an-address"), at).unwrap_err(),
+        INVALID_REQUEST
+    );
+    let request = |change: u8| {
+        let mut frame = payout_request(12, &token, &pool);
+        let mut request = RequestPayoutOutputs::decode(frame.payload()).unwrap();
+        match change {
+            0 => request.height = 0,
+            1 => request.coinbase_script_head = b"jd".to_vec(),
+            _ => request
+                .coinbase_script_head
+                .resize(MAX_COINBASE_SCRIPT_HEAD + 1, 0),
+        }
+        VerifyPayoutOutputs {
+            request,
+            user_identifier: payout(),
+        }
+        .frame()
+        .unwrap()
+    };
+    assert_eq!(verify(&mut request(0), at).unwrap_err(), INVALID_REQUEST);
+    at += Duration::from_secs(1);
+    assert_eq!(verify(&mut request(1), at).unwrap_err(), INVALID_REQUEST);
+    assert_eq!(verify(&mut request(2), at).unwrap_err(), INVALID_REQUEST);
+    // A head of exactly 23 bytes is well formed.
+    let mut frame = payout_request(13, &token, &pool);
+    let mut longest = RequestPayoutOutputs::decode(frame.payload()).unwrap();
+    longest
+        .coinbase_script_head
+        .resize(MAX_COINBASE_SCRIPT_HEAD, 0);
+    assert!(verify(
+        &mut VerifyPayoutOutputs {
+            request: longest,
+            user_identifier: payout(),
+        }
+        .frame()
+        .unwrap(),
+        at
+    )
+    .is_ok());
+}
+
+// What: a connection asks for payout outputs of at most 8 open tokens (ones
+// the pool still holds for it unspent); asking again for one already open
+// does not count; a ninth closes the connection.
+// Why: CHIP "Requested Payout Outputs", "Limits and Error Codes" rule 1.
+// Look here if: `DeclaratorSession::hold_token` changes.
+#[test]
+fn a_ninth_open_payout_token_closes_the_connection() {
+    let declarator = declarator_accepting(AcceptJd::Both);
+    let now = Instant::now();
+    let pool = Arc::new(context(1));
+    let current = Context {
+        current: Some(&pool),
+        recent: &[],
+    };
+    let mut session = DeclaratorSession::new(&declarator);
+    session
+        .receive(&mut setup(0), &declarator, &NO_CONTEXT, now)
+        .unwrap();
+    session
+        .receive(
+            &mut negotiate(vec![PAYOUT_OUTPUTS]),
+            &declarator,
+            &current,
+            now,
+        )
+        .unwrap();
+    let tokens: Vec<Vec<u8>> = (0..9)
+        .map(|_| new_token(&mut session, &declarator, now).0)
+        .collect();
+    for (id, token) in tokens[..8].iter().enumerate() {
+        let mut reply = session
+            .receive(
+                &mut payout_request(id as u32, token, &pool),
+                &declarator,
+                &current,
+                now,
+            )
+            .unwrap();
+        assert!(payout_answer(&mut reply).is_ok());
+    }
+    let mut again = session
+        .receive(
+            &mut payout_request(8, &tokens[0], &pool),
+            &declarator,
+            &current,
+            now,
+        )
+        .unwrap();
+    assert!(payout_answer(&mut again).is_ok());
+    assert!(session
+        .receive(
+            &mut payout_request(9, &tokens[8], &pool),
+            &declarator,
+            &current,
+            now
+        )
+        .is_err());
+}
+
+// What: on Coinbase-only a PushSolution is ignored (no block, nothing
+// sent); a SetupConnection string, or a token request's identity, that is
+// not printable ASCII closes the connection.
+// Why: CHIP "Job Declaration Mode Granting Rules" (CO-05) and "STR0_255"
+// (printable ASCII 0x20 to 0x7E).
+// Look here if: Coinbase-only sessions submit blocks, or a client with a
+// non-ASCII name is served.
+#[test]
+fn coinbase_only_push_solutions_are_ignored_and_strings_are_ascii() {
+    let declarator = declarator_accepting(AcceptJd::Both);
+    let now = Instant::now();
+    let pool = Arc::new(context(1));
+    let current = Context {
+        current: Some(&pool),
+        recent: &[],
+    };
+    let mut session = DeclaratorSession::new(&declarator);
+    session
+        .receive(&mut setup(0), &declarator, &NO_CONTEXT, now)
+        .unwrap();
+    let prev_hash = pool.previous_hash;
+    let mut push = encoded(
+        PushSolution {
+            extranonce: [0u8; 8].as_slice().try_into().unwrap(),
+            prev_hash: (&prev_hash).into(),
+            nonce: 1,
+            ntime: pool.current_time,
+            nbits: pool.bits,
+            version: pool.version,
+        },
+        MESSAGE_TYPE_PUSH_SOLUTION,
+        false,
+    )
+    .unwrap();
+    let reply = session
+        .receive(&mut push, &declarator, &current, now)
+        .unwrap();
+    assert!(reply.frames.is_empty() && reply.blocks.is_empty() && !reply.close);
+    assert_eq!(reply.unmatched, 0);
+    let named = |vendor: &str| {
+        encoded(
+            SetupConnection {
+                protocol: Protocol::JobDeclarationProtocol,
+                min_version: 2,
+                max_version: 2,
+                flags: 0,
+                endpoint_host: "pool.example".try_into().unwrap(),
+                endpoint_port: 3336,
+                vendor: vendor.try_into().unwrap(),
+                hardware_version: "".try_into().unwrap(),
+                firmware: "".try_into().unwrap(),
+                device_id: "".try_into().unwrap(),
+            },
+            common::MESSAGE_TYPE_SETUP_CONNECTION,
+            false,
+        )
+        .unwrap()
+    };
+    assert!(DeclaratorSession::new(&declarator)
+        .receive(&mut named(" ~test~ "), &declarator, &NO_CONTEXT, now)
+        .is_ok());
+    for vendor in ["t\u{e9}st", "t\u{7f}", "t\u{1f}"] {
+        assert!(
+            DeclaratorSession::new(&declarator)
+                .receive(&mut named(vendor), &declarator, &NO_CONTEXT, now)
+                .is_err(),
+            "{vendor:?}"
+        );
+    }
+    let mut coinbase_only = DeclaratorSession::new(&declarator);
+    coinbase_only
+        .receive(&mut setup(0), &declarator, &NO_CONTEXT, now)
+        .unwrap();
+    assert!(coinbase_only
+        .receive(
+            &mut allocate(&format!("{}\u{e9}", payout()), 1),
+            &declarator,
+            &NO_CONTEXT,
+            now
+        )
+        .is_err());
 }

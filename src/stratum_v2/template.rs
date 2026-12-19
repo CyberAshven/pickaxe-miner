@@ -1,6 +1,7 @@
 //! Validated BCH full templates. Preserve the node's complete CTOR transaction
 //! list and target; do not inherit Bitcoin witness or fixed block-size rules.
 
+use super::extensions::TemplateLimits;
 use super::jd::plan::JdPlan;
 use super::merge::{
     commitment::OUTPUT_LEN,
@@ -23,9 +24,61 @@ pub type Hash = [u8; 32];
 
 /// Chipnet's proof-of-work limit (00000000ffff…) as bits.
 pub const MIN_DIFFICULTY_BITS: u32 = 0x1d00ffff;
-/// The gap after the parent's time from which a Chipnet block
-/// must carry `MIN_DIFFICULTY_BITS`: twice the 10-minute target spacing.
-pub const MIN_DIFFICULTY_GAP: u32 = 1200;
+
+/// BCH's consensus maximum transaction size today (BCHN `MAX_TX_SIZE`).
+pub const MAX_TX_SIZE: u64 = 1_000_000;
+/// BCH's consensus minimum transaction size since Upgrade 9 (BCHN
+/// `MIN_TX_SIZE_UPGRADE9`).
+pub const MIN_TX_SIZE: u32 = 65;
+
+// The consensus bounds of a template
+// What: a template's transaction and coinbase size bounds and smallest
+// transaction size, besides its block size limit: what a Template
+// Provider's TemplateLimits (0x4C54 0x09) reported for it, or else today's
+// consensus values, which a node's getblocktemplate does not carry. A
+// provider's template also keeps the block size limit the provider
+// reported, apart from the budget this server mines it with.
+// Why: CHIP-2026-12 "Dynamic Consensus Bounds": every bound comes from the
+// active rules of the template's block (Faster Blocks changes three at one
+// activation), and a TemplateLimits a client receives always wins.
+// Look here if: a coinbase or transaction is refused for its size, or a
+// TemplateLimits this server sends is refused.
+/// A template's consensus bounds besides its size limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub max_tx_size: u64,
+    pub max_coinbase_size: u64,
+    pub min_tx_size: u32,
+    /// The block size limit a provider reported in TemplateLimits, when it
+    /// differs from the template's own budget.
+    pub block_size_limit: Option<u64>,
+}
+
+impl Bounds {
+    /// Today's consensus values, for a source that reports none.
+    pub const CONSENSUS: Self = Self {
+        max_tx_size: MAX_TX_SIZE,
+        max_coinbase_size: MAX_TX_SIZE,
+        min_tx_size: MIN_TX_SIZE,
+        block_size_limit: None,
+    };
+
+    /// The bounds a provider's TemplateLimits carries.
+    pub fn reported(limits: &TemplateLimits) -> Self {
+        Self {
+            max_tx_size: limits.max_tx_size,
+            max_coinbase_size: limits.max_coinbase_size,
+            min_tx_size: limits.min_tx_size,
+            block_size_limit: Some(limits.block_size_limit),
+        }
+    }
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self::CONSENSUS
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct BchTemplate {
@@ -37,6 +90,8 @@ pub struct BchTemplate {
     pub current_time: u32,
     pub height: u32,
     pub size_limit: u64,
+    /// The template's other consensus bounds (see `Bounds`).
+    pub bounds: Bounds,
     pub coinbase_value: u64,
     /// The parent block's time, on a network that allows
     /// minimum-difficulty blocks (Chipnet); see `stale_bits`.
@@ -246,6 +301,7 @@ impl BchTemplate {
             current_time,
             height: word(value, "height")?,
             size_limit,
+            bounds: Bounds::CONSENSUS,
             coinbase_value,
             parent_time: None,
             node_subversion: String::new(),
@@ -341,6 +397,9 @@ impl BchTemplate {
                 + size
                 + super::tdp::COINBASE_FIXED
                 + u64::from(provided.reserve),
+            bounds: provided
+                .limits
+                .map_or(Bounds::CONSENSUS, |limits| Bounds::reported(&limits)),
             coinbase_value: provided.value,
             parent_time: None,
             node_subversion: String::new(),
@@ -378,6 +437,7 @@ impl BchTemplate {
             current_time: ntime_start,
             height: context.height,
             size_limit: context.size_limit,
+            bounds: context.bounds,
             coinbase_value: context.coinbase_value,
             parent_time: context.parent_time,
             node_subversion: String::new(),
@@ -416,6 +476,7 @@ impl BchTemplate {
             current_time: context.current_time,
             height: context.height,
             size_limit: context.size_limit,
+            bounds: context.bounds,
             coinbase_value: context.coinbase_value,
             parent_time: context.parent_time,
             node_subversion: String::new(),
@@ -457,6 +518,7 @@ impl BchTemplate {
             height,
             // No block: a size that keeps the coinbase checks inert.
             size_limit: 1_000_000,
+            bounds: Bounds::CONSENSUS,
             coinbase_value: 0,
             parent_time: None,
             node_subversion: String::new(),
@@ -488,47 +550,49 @@ impl BchTemplate {
         matches!(self.work, Work::Block)
     }
 
-    // Chipnet's 20-minute rule
-    // What: a header more than 20 minutes after the parent's time needs the
-    // proof-of-work limit's bits on Chipnet; one on any other bits is
-    // refused by the node (bad-diffbits). Only a template that knows its
-    // parent's time (Chipnet's) can tell.
+    // Chipnet's minimum-difficulty rule
+    // What: a header more than twice its block's interval after the parent's
+    // time (`min_difficulty_gap`: 20 minutes for a ten-minute block, 2 for a
+    // one-minute one) needs the proof-of-work limit's bits on Chipnet; one on
+    // any other bits is refused by the node (bad-diffbits). Only a template
+    // that knows its parent's time (Chipnet's) can tell.
     // Why: BCHN's GetNextASERTWorkRequired returns the limit when the block's
     // time is strictly greater than the parent's plus twice the target
-    // spacing, and ContextualCheckBlockHeader requires those exact bits.
+    // spacing, Faster Blocks made that spacing the new block's interval, and
+    // ContextualCheckBlockHeader requires those exact bits.
     // A share on an older normal-bits job may carry such a time (shares may
     // run to a minute past the server's clock).
     // Look here if: a Chipnet block is refused as bad-diffbits, or a share
     // that meets the block target is not sent as a block.
-    /// Whether a header at `time` is past Chipnet's 20-minute point on bits
+    /// Whether a header at `time` is past Chipnet's minimum-difficulty point on bits
     /// other than the limit's. (The reverse, the limit's bits before that
     /// point, is `wrong_bits`'s other half.)
     pub fn stale_bits(&self, time: u32) -> bool {
         self.stale_from().is_some_and(|from| time >= from)
     }
 
-    // The limit's bits before the 20-minute point
+    // The limit's bits before the minimum-difficulty point
     // What: on a template that knows its parent's time (Chipnet's), a header
-    // at or before the parent's time plus 1200 s on the limit's bits is
+    // at or before the parent's time plus `min_difficulty_gap` on the limit's bits is
     // refused unless ASERT itself gives the limit for this parent (from
     // Chipnet's anchor, the parent's height and time); with `stale_bits`,
     // whatever the node would refuse as bad-diffbits. Normal bits there are
     // the node's own ASERT result (a custom job must carry its pool's
     // template's bits) and are not recomputed. When ASERT cannot be computed
     // (a parent below the anchor) nothing is refused.
-    // Why: BCHN requires ASERT's bits up to the 20-minute point, and a Job
+    // Why: BCHN requires ASERT's bits up to the minimum-difficulty point, and a Job
     // Declaration custom job or solution on the limit's bits may carry an
     // earlier time than its pool's template.
     // Look here if: a Chipnet block on the limit's bits is refused as
     // bad-diffbits, or one that ASERT allows is not sent.
     /// Whether the node would refuse a header at `time` for this template's
-    /// bits: `stale_bits`, or the limit's bits at or before the 20-minute
-    /// point while ASERT gives other bits.
+    /// bits: `stale_bits`, or the limit's bits at or before the
+    /// minimum-difficulty point while ASERT gives other bits.
     pub fn wrong_bits(&self, time: u32) -> bool {
         self.stale_bits(time)
             || (self.bits == MIN_DIFFICULTY_BITS
                 && self.parent_time.is_some_and(|parent| {
-                    u64::from(time) <= u64::from(parent) + u64::from(MIN_DIFFICULTY_GAP)
+                    u64::from(time) <= u64::from(parent) + u64::from(self.min_difficulty_gap())
                 })
                 && self
                     .asert_bits()
@@ -547,14 +611,24 @@ impl BchTemplate {
     }
 
     /// The first header time `stale_bits` refuses (the parent's
-    /// time plus 1201 seconds), on a template that knows its parent's time
-    /// and is not on the limit's bits; the node thread refreshes from then
-    /// (see `min_difficulty_due` in the server).
+    /// time plus `min_difficulty_gap` and one second), on a template that
+    /// knows its parent's time and is not on the limit's bits; the node
+    /// thread refreshes from then (see `min_difficulty_due` in the server).
     pub fn stale_from(&self) -> Option<u32> {
         if self.bits == MIN_DIFFICULTY_BITS {
             return None;
         }
-        self.parent_time?.checked_add(MIN_DIFFICULTY_GAP + 1)
+        self.parent_time?
+            .checked_add(self.min_difficulty_gap())?
+            .checked_add(1)
+    }
+
+    /// The minimum-difficulty gap after this template's parent on Chipnet:
+    /// twice the interval of this template's block, from Chipnet's interval
+    /// switches (1200 s before block 332,451, 120 s from it on). Only Chipnet
+    /// templates carry their parent's time, so only they use it.
+    pub fn min_difficulty_gap(&self) -> u32 {
+        super::asert::CHIPNET.min_difficulty_gap(self.height.saturating_sub(1))
     }
 
     // The per-template version rule
@@ -1264,7 +1338,34 @@ impl BchTemplate {
         if coinbase_size as u64 > self.coinbase_budget() {
             return Err("coinbase exceeds template block size budget".into());
         }
+        if coinbase_size as u64 > self.bounds.max_coinbase_size {
+            return Err("coinbase exceeds the maximum coinbase size".into());
+        }
         Ok(())
+    }
+
+    // What: this template's TemplateLimits under `id`: the block size limit
+    // (the provider's when it reported one, else the template's own), and
+    // the template's other bounds, none above the block size limit (a
+    // provider's template without one has only its own small budget).
+    // Why: CHIP-2026-12 "0x09 TemplateLimits" rules 2 and 3: the active
+    // bounds of the template, which a client checks for consistency.
+    // Look here if: a template client closes on this server's
+    // TemplateLimits.
+    /// The TemplateLimits a Template Provider sends for this template.
+    pub fn limits(&self, id: u64) -> TemplateLimits {
+        let block_size_limit = self.bounds.block_size_limit.unwrap_or(self.size_limit);
+        let max_tx_size = self.bounds.max_tx_size.min(block_size_limit);
+        let max_coinbase_size = self.bounds.max_coinbase_size.min(block_size_limit);
+        TemplateLimits {
+            template_id: id,
+            block_size_limit,
+            max_tx_size,
+            max_coinbase_size,
+            min_tx_size: u64::from(self.bounds.min_tx_size)
+                .min(max_tx_size)
+                .min(max_coinbase_size) as u32,
+        }
     }
 }
 
@@ -1305,6 +1406,8 @@ pub struct Provided<'a> {
     pub merkle_path: &'a [Hash],
     /// The coinbase output bytes this server declared it may add.
     pub reserve: u32,
+    /// The provider's TemplateLimits for this template, when it sent one.
+    pub limits: Option<TemplateLimits>,
 }
 
 /// A template transaction's hash after the BCH checks: it decodes, is no

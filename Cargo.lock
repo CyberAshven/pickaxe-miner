@@ -4687,7 +4687,7 @@ dependencies = [
 
 [[package]]
 name = "pickaxe_miner"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "asic-rs",
  "base64 0.22.1",
@@ -4708,6 +4708,7 @@ dependencies = [
  "hyper-util",
  "image",
  "js-sys",
+ "libc",
  "libloading 0.9.1",
  "measurements",
  "minisign-verify",

@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Ports of the P2Pool node Pickaxe runs, apart from P2Pool's defaults
-/// (3333, 3336, 6884, 46884) so it can sit beside a node run by hand and
-/// beside Pickaxe's own ASIC server. Stratum and the API listen on this
+/// (3336, 6884, 46884) so it can sit beside a node run by hand and beside
+/// Pickaxe's own ASIC server. Stratum V2 and the API listen on this
 /// computer only; Pickaxe's ASIC server is what devices connect to.
-pub const SV1_PORT: u16 = 3360;
+/// P2Pool has no Stratum V1 port: its config refuses `port`.
 pub const SV2_PORT: u16 = 3361;
 pub const P2P_PORT: u16 = 6860;
 pub const API_PORT: u16 = 46860;
@@ -23,6 +23,8 @@ pub const API_PORT: u16 = 46860;
 const RESTART_DELAYS: [u64; 4] = [5, 10, 30, 60];
 /// Running this long resets the pause.
 const STABLE: Duration = Duration::from_secs(60);
+/// How long P2Pool gets to stop after SIGTERM before it is killed.
+pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// Log lines kept for the screen.
 const LOG_LINES: usize = 200;
 
@@ -52,6 +54,9 @@ pub struct Plan {
     /// dialed and the P2P port on this computer only, so no other server
     /// links in. False (linked, P2Pool v2) from `plan()`; set it after.
     pub standalone: bool,
+    /// Set when the node is Tor-only: P2Pool then reaches peers only over
+    /// Tor. `None` from `plan()`; `OwnNode::start` sets it.
+    pub tor: Option<TorOnly>,
     /// The peers this start dials, checked once (`dial_peers`).
     pub(super) dial: OnceLock<Vec<String>>,
 }
@@ -62,6 +67,20 @@ pub const MAX_CUT_BPS: u16 = 1_000;
 /// P2Pool's own donation when the operator sets none: 1% (P2Pool's
 /// default). It is not the Pickaxe donation.
 pub const DEFAULT_DONATION_BPS: u16 = 100;
+/// P2Pool's donation address on a network, written to its configuration
+/// at every start.
+///
+/// What: the project address, the same one the Pickaxe donation pays.
+/// Why: P2Pool has no built-in donation address any more: without
+/// `donation_address` it donates nothing and refuses a miner's
+/// `donation=` above 0, so its 1% default needs this line.
+/// Look here if: P2Pool's donation or a miner's `donation=` goes nowhere,
+/// or P2Pool refuses `donation_address` (a P2Pool from before it became a
+/// node setting accepts only its old built-in address).
+fn donation_address(network: MiningNetwork) -> &'static str {
+    crate::donation::bch::address(network)
+}
+
 /// The ZMQ address P2Pool's configuration needs even when it hears of
 /// blocks from the node's P2P port: nothing publishes there, so it never
 /// fires (P2Pool's sample says to leave it as it is then).
@@ -189,8 +208,49 @@ pub fn plan(
         node_p2p,
         operator: None,
         standalone: false,
+        tor: None,
         dial: OnceLock::new(),
     })
+}
+
+/// P2Pool reaching its peers only over Tor, for a node that runs
+/// `-onlynet=onion`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorOnly {
+    /// Tor's control port, `HOST:PORT`, where P2Pool makes its onion service.
+    pub control: String,
+    /// The control port's password, passed in the environment only.
+    pub password: Option<String>,
+    /// Tor's SOCKS5 address, `HOST:PORT`; without it P2Pool dials through its
+    /// own onion service once the control port answers.
+    pub proxy: Option<String>,
+}
+
+/// The Tor-only setting from the environment (`get` reads one variable):
+/// `PICKAXE_P2POOL_ONLYNET=onion` turns it on, `PICKAXE_TOR_CONTROL`
+/// (default `127.0.0.1:9051`), `PICKAXE_TOR_PASSWORD` and `PICKAXE_PROXY`
+/// complete it. Unset or empty `PICKAXE_P2POOL_ONLYNET` gives `None`.
+pub fn tor_only_from_env(get: impl Fn(&str) -> Option<String>) -> Result<Option<TorOnly>, String> {
+    let value = |key: &str| {
+        get(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let Some(onlynet) = value("PICKAXE_P2POOL_ONLYNET") else {
+        return Ok(None);
+    };
+    if !onlynet.eq_ignore_ascii_case("onion") {
+        return Err(format!(
+            "PICKAXE_P2POOL_ONLYNET={onlynet}: P2Pool supports only onion here"
+        ));
+    }
+    let proxy = crate::http::proxy_from(get(crate::http::PROXY_ENV).as_deref())?
+        .map(|proxy| proxy.address());
+    Ok(Some(TorOnly {
+        control: value("PICKAXE_TOR_CONTROL").unwrap_or_else(|| "127.0.0.1:9051".to_owned()),
+        password: value("PICKAXE_TOR_PASSWORD"),
+        proxy,
+    }))
 }
 
 /// The SV2 authority key pair in the reference implementation's text form,
@@ -208,16 +268,21 @@ pub fn authority_texts(secret: &[u8; 32]) -> Result<(String, String), String> {
 
 impl Plan {
     fn files(&self) -> (PathBuf, PathBuf, PathBuf) {
+        (
+            self.home.join(format!("{}.toml", self.network.as_str())),
+            self.store_path(),
+            self.home.join("logs"),
+        )
+    }
+
+    /// P2Pool's share-chain store for this network and share chain.
+    pub fn store_path(&self) -> PathBuf {
         let name = format!(
             "{}-{}",
             self.network.as_str(),
             self.settings.share_chain.as_str()
         );
-        (
-            self.home.join(format!("{}.toml", self.network.as_str())),
-            self.home.join(format!("store-{name}.db")),
-            self.home.join("logs"),
-        )
+        self.home.join(format!("store-{name}.db"))
     }
 
     /// Where devices of this computer's ASIC server reach P2Pool: SV2 with
@@ -234,8 +299,26 @@ impl Plan {
             return &[];
         }
         self.dial.get_or_init(|| {
-            super::peers::dial_list(self.network, &self.settings.peers, false, &self.home)
+            // Tor-only, Pickaxe connects to no peer: nothing is checked.
+            if self.tor.is_some() {
+                super::peers::dial_list_unchecked(
+                    self.network,
+                    &self.settings.peers,
+                    false,
+                    &self.home,
+                )
+            } else {
+                super::peers::dial_list(self.network, &self.settings.peers, false, &self.home)
+            }
         })
+    }
+
+    /// Sets `tor` from the environment (`tor_only_from_env`). Every entry
+    /// that starts P2Pool calls it right after `plan()`, before anything
+    /// reads `dial_peers`, `config_toml` or `command`.
+    pub fn with_tor_from_env(&mut self) -> Result<(), String> {
+        self.tor = tor_only_from_env(|key| std::env::var(key).ok())?;
+        Ok(())
     }
 
     /// P2Pool's config.toml. Secrets stay out of it: the SV2 secret key and
@@ -253,7 +336,8 @@ impl Plan {
             .join(", ");
         // Standalone, the P2P port takes no other server: discovery could
         // otherwise link one in.
-        let listen = if self.standalone {
+        // Tor-only, Tor forwards the onion service's streams here.
+        let listen = if self.standalone || self.tor.is_some() {
             "127.0.0.1"
         } else {
             "0.0.0.0"
@@ -265,7 +349,7 @@ impl Plan {
 [network]
 listen_address = \"/ip4/{listen}/tcp/{P2P_PORT}\"
 dial_peers = [{peers}]
-max_pending_incoming = 10
+{tor}max_pending_incoming = 10
 max_pending_outgoing = 10
 max_established_incoming = 50
 max_established_outgoing = 50
@@ -285,10 +369,11 @@ pplns_ttl_days = 7
 
 [stratum]
 hostname = \"127.0.0.1\"
-port = {SV1_PORT}
 start_difficulty = 10000
 minimum_difficulty = 100
 bootstrap_address = {bootstrap}
+# P2Pool's donation goes here: optional, donation = 0 opts out.
+donation_address = {donation_address}
 zmqpubhashblock = {zmq}
 {stratum_extra}network = \"signet\"
 version_mask = \"1fffffe0\"
@@ -312,8 +397,10 @@ hostname = \"127.0.0.1\"
 port = {API_PORT}
 ",
             tag = self.tag,
+            tor = self.tor_lines(),
             store = path(&store),
             bootstrap = toml_string(&self.bootstrap_address),
+            donation_address = toml_string(donation_address(self.network)),
             zmq = toml_string(&self.zmq),
             stratum_extra = self.stratum_extra(),
             network = self.network.as_str(),
@@ -325,6 +412,22 @@ port = {API_PORT}
             log = path(&logs.join(format!("{}.log", self.network.as_str()))),
             stats = path(&logs.join(format!("stats-{}", self.network.as_str()))),
         ))
+    }
+
+    /// The `[network]` lines of a Tor-only plan, each ending in a newline;
+    /// empty otherwise. The control password is not here (`environment`).
+    fn tor_lines(&self) -> String {
+        let Some(tor) = &self.tor else {
+            return String::new();
+        };
+        let mut lines = format!(
+            "onlynet = [\"onion\"]\ntor_control = {}\n",
+            toml_string(&tor.control)
+        );
+        if let Some(proxy) = &tor.proxy {
+            lines.push_str(&format!("tor_proxy = {}\n", toml_string(proxy)));
+        }
+        lines
     }
 
     /// The `[stratum]` lines after the ZMQ address: the
@@ -370,6 +473,9 @@ port = {API_PORT}
         let (user, password) = self.login.clone().unwrap_or_default();
         env.push(("P2POOL_BITCOINRPC__USERNAME".into(), user));
         env.push(("P2POOL_BITCOINRPC__PASSWORD".into(), password));
+        if let Some(password) = self.tor.as_ref().and_then(|tor| tor.password.clone()) {
+            env.push(("P2POOL_NETWORK__TOR_PASSWORD".into(), password));
+        }
         Ok(env)
     }
 
@@ -621,6 +727,8 @@ struct Shared {
     seen: Seen,
     running_since: Option<Instant>,
     restarts: u32,
+    /// `/health` answered since the last spawn.
+    api_answered: bool,
 }
 
 /// Runs P2Pool, starts it again when it exits, and keeps its state.
@@ -641,6 +749,7 @@ impl Supervisor {
             seen: Seen::default(),
             running_since: None,
             restarts: 0,
+            api_answered: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let restart = Arc::new(AtomicBool::new(false));
@@ -674,6 +783,11 @@ impl Supervisor {
 
     pub fn restarts(&self) -> u32 {
         self.lock().restarts
+    }
+
+    /// True once P2Pool's `/health` answered since the last spawn.
+    pub fn api_answered(&self) -> bool {
+        self.lock().api_answered
     }
 
     /// The newest `count` lines P2Pool printed, oldest first.
@@ -797,6 +911,57 @@ fn pickaxe_job(make: impl FnOnce() -> usize) -> usize {
     *JOB.get_or_init(make)
 }
 
+/// Stops `child`: SIGTERM, then a kill when it is still running after
+/// `grace`. A child that has already exited returns at once. On Windows it
+/// is killed (the job object ends it with Pickaxe anyway).
+pub fn terminate(child: &mut std::process::Child, grace: Duration) {
+    #[cfg(unix)]
+    {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        // SAFETY: `kill` takes a pid and a signal number and touches no
+        // memory; the pid is our own live child (not yet waited for).
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let until = Instant::now() + grace;
+        while Instant::now() < until {
+            match child.try_wait() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                _ => return,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = grace;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// On Linux, asks the kernel to send the child SIGTERM when the thread
+/// that forked it ends. That thread is the supervise thread, which lives as
+/// long as the child, so the signal arrives when Pickaxe's process ends
+/// (also when it is killed by force). Other systems do nothing here.
+#[cfg(target_os = "linux")]
+fn die_with_pickaxe(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs between fork and exec and only calls
+    // `prctl`, an async-signal-safe syscall; it allocates nothing and takes
+    // no lock.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn die_with_pickaxe(_: &mut std::process::Command) {}
+
 fn supervise(
     command: &Command,
     api_port: Option<u16>,
@@ -808,16 +973,22 @@ fn supervise(
     let mut learned = super::peers::Learned::default();
     while !stop.load(Ordering::SeqCst) {
         restart.store(false, Ordering::SeqCst);
-        lock(shared).seen = Seen::default();
+        {
+            let mut shared = lock(shared);
+            shared.seen = Seen::default();
+            shared.api_answered = false;
+        }
         set(shared, State::Starting);
-        let spawned = crate::child_process::command(&command.program)
+        let mut spawn = crate::child_process::command(&command.program);
+        spawn
             .args(&command.args)
             .envs(command.env.iter().map(|(key, value)| (key, value)))
             .current_dir(&command.dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn();
+            .stderr(std::process::Stdio::piped());
+        die_with_pickaxe(&mut spawn);
+        let spawned = spawn.spawn();
         let mut child = match spawned {
             Ok(child) => {
                 tie_to_pickaxe(&child);
@@ -845,7 +1016,11 @@ fn supervise(
             .collect();
         let mut probed: Option<Instant> = None;
         let exit = loop {
-            if stop.load(Ordering::SeqCst) || restart.load(Ordering::SeqCst) {
+            if stop.load(Ordering::SeqCst) {
+                terminate(&mut child, STOP_GRACE);
+                break None;
+            }
+            if restart.load(Ordering::SeqCst) {
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -858,6 +1033,9 @@ fn supervise(
             if probed.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) {
                 probed = Some(Instant::now());
                 let (answer, outbound) = api_port.map(probe).unwrap_or_default();
+                if answer.api {
+                    lock(shared).api_answered = true;
+                }
                 if let Some(learner) = &command.learner {
                     learner.learn(&outbound, &mut learned);
                 }
@@ -948,6 +1126,7 @@ mod tests {
             node_p2p: None,
             operator: None,
             standalone: false,
+            tor: None,
             dial: OnceLock::new(),
         }
     }
@@ -963,9 +1142,15 @@ mod tests {
         let home = PathBuf::from("/tmp/p2pool");
         let mut plan = dialing(plan_for(&home, vec![], None), &[]);
         let plain = plan.config_toml().unwrap();
-        for absent in ["donation", "fee", "pool_signature", "node_p2p_address"] {
+        for absent in ["\ndonation =", "fee", "pool_signature", "node_p2p_address"] {
             assert!(!plain.contains(absent), "{absent}:\n{plain}");
         }
+        // The donation address is written with or without an operator, so
+        // P2Pool's own default donation has somewhere to go.
+        assert!(plain.contains(&format!(
+            "\ndonation_address = \"{}\"\n",
+            crate::donation::bch::CHIPNET_ADDRESS
+        )));
         plan.operator = Some(Operator {
             fee: Some((250, "bchtest:pqfeeaddress".into())),
             signature: Some("/MyPool/".into()),
@@ -1030,6 +1215,7 @@ mod tests {
             sha256: String::new(),
             installed_at: 0,
             signed: false,
+            store_format: None,
             previous: None,
         };
         let mut cfg = RuntimeConfig {
@@ -1073,6 +1259,142 @@ mod tests {
         plan
     }
 
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        move |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    // What: PICKAXE_P2POOL_ONLYNET=onion makes a Tor-only plan from the
+    // control address, password and proxy; unset it gives none, and any
+    // other network is refused.
+    // Look here if: tor_only_from_env changes.
+    #[test]
+    fn tor_only_from_env_reads_onion_control_password_and_proxy() {
+        let all = env_of(&[
+            ("PICKAXE_P2POOL_ONLYNET", "onion"),
+            ("PICKAXE_TOR_CONTROL", "127.0.0.1:9151"),
+            ("PICKAXE_TOR_PASSWORD", "secret"),
+            ("PICKAXE_PROXY", "socks5h://127.0.0.1:9050"),
+        ]);
+        assert_eq!(
+            tor_only_from_env(all).unwrap(),
+            Some(TorOnly {
+                control: "127.0.0.1:9151".into(),
+                password: Some("secret".into()),
+                proxy: Some("127.0.0.1:9050".into()),
+            })
+        );
+        let bare = tor_only_from_env(env_of(&[("PICKAXE_P2POOL_ONLYNET", " Onion ")])).unwrap();
+        assert_eq!(
+            bare,
+            Some(TorOnly {
+                control: "127.0.0.1:9051".into(),
+                password: None,
+                proxy: None,
+            })
+        );
+        assert_eq!(tor_only_from_env(env_of(&[])).unwrap(), None);
+        assert_eq!(
+            tor_only_from_env(env_of(&[("PICKAXE_P2POOL_ONLYNET", "")])).unwrap(),
+            None
+        );
+        let error = tor_only_from_env(env_of(&[("PICKAXE_P2POOL_ONLYNET", "i2p")])).unwrap_err();
+        assert!(error.contains("only onion"), "{error}");
+        let error = tor_only_from_env(env_of(&[
+            ("PICKAXE_P2POOL_ONLYNET", "onion"),
+            ("PICKAXE_PROXY", "http://x:1"),
+        ]))
+        .unwrap_err();
+        assert!(error.contains("PICKAXE_PROXY"), "{error}");
+    }
+
+    // What: a Tor-only plan listens on this computer only, writes onlynet
+    // and the Tor control and proxy addresses, and passes the control
+    // password in the environment, never in the file.
+    // Look here if: the [network] table or environment() changes.
+    #[test]
+    fn a_tor_only_plan_writes_onlynet_and_tor_control_and_keeps_the_password_out_of_the_file() {
+        let home = PathBuf::from("/tmp/p2pool");
+        let mut plan = dialing(plan_for(&home, vec![], None), &[]);
+        plan.tor = Some(TorOnly {
+            control: "127.0.0.1:9151".into(),
+            password: Some("tor-control-pw".into()),
+            proxy: Some("127.0.0.1:9050".into()),
+        });
+        let toml = plan.config_toml().unwrap();
+        for line in [
+            "listen_address = \"/ip4/127.0.0.1/tcp/6860\"",
+            "onlynet = [\"onion\"]",
+            "tor_control = \"127.0.0.1:9151\"",
+            "tor_proxy = \"127.0.0.1:9050\"",
+        ] {
+            assert!(toml.contains(line), "{line}:\n{toml}");
+        }
+        assert!(!toml.contains("tor-control-pw"), "{toml}");
+        assert!(plan.environment().unwrap().contains(&(
+            "P2POOL_NETWORK__TOR_PASSWORD".to_owned(),
+            "tor-control-pw".to_owned()
+        )));
+        plan.tor.as_mut().unwrap().proxy = None;
+        assert!(!plan.config_toml().unwrap().contains("tor_proxy"));
+    }
+
+    // What: a Tor-only plan makes no connection to any peer: the user's
+    // peer is listed in dial_peers but its port gets no connection, and the
+    // known-peers file is not written.
+    // Look here if: Plan::dial_peers or peers::dial_list_unchecked change.
+    #[test]
+    fn a_tor_only_plan_lists_its_peers_without_connecting_to_them() {
+        let home = super::super::test_dir("tor-no-check");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = format!(
+            "/ip4/127.0.0.1/tcp/{}",
+            listener.local_addr().unwrap().port()
+        );
+        let mut plan = plan_for(&home, vec![peer.clone()], None);
+        plan.tor = Some(TorOnly {
+            control: "127.0.0.1:9051".into(),
+            password: None,
+            proxy: None,
+        });
+        let toml = plan.config_toml().unwrap();
+        assert!(
+            toml.contains(&format!("dial_peers = [\"{peer}\"")),
+            "{toml}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(!super::super::peers::file(plan.network, &home).exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_plan_without_tor_writes_no_onlynet() {
+        let home = PathBuf::from("/tmp/p2pool");
+        let plan = dialing(plan_for(&home, vec![], None), &[]);
+        let toml = plan.config_toml().unwrap();
+        for absent in ["onlynet", "tor_control", "tor_proxy"] {
+            assert!(!toml.contains(absent), "{absent}:\n{toml}");
+        }
+        assert!(toml.contains("/ip4/0.0.0.0/tcp/6860"), "{toml}");
+        assert!(plan
+            .environment()
+            .unwrap()
+            .iter()
+            .all(|(key, _)| key != "P2POOL_NETWORK__TOR_PASSWORD"));
+    }
+
     #[test]
     fn the_config_names_the_node_ports_and_chain_and_keeps_secrets_out() {
         let home = PathBuf::from("C:\\Users\\miner\\Pickaxe\\p2pool");
@@ -1086,7 +1408,7 @@ mod tests {
             "listen_address = \"/ip4/0.0.0.0/tcp/6860\"",
             "dial_peers = []",
             "path = \"C:/Users/miner/Pickaxe/p2pool/store-chipnet-mini.db\"",
-            "hostname = \"127.0.0.1\"\nport = 3360",
+            "hostname = \"127.0.0.1\"\nstart_difficulty = 10000",
             "bootstrap_address = \"bchtest:qrzq5f9ltv70u4su7d40agd4nlnp8qlgqcma6x2tvp\"",
             "zmqpubhashblock = \"tcp://node.example:28332\"",
             "chain = \"bitcoin-cash\"",
@@ -1101,6 +1423,13 @@ mod tests {
             assert!(toml.contains(expected), "{expected}:\n{toml}");
         }
         assert!(!toml.contains("bch_share_chain"));
+        // P2Pool refuses a Stratum V1 `port` in [stratum] and will not start.
+        let stratum = toml.split("[stratum]").nth(1).unwrap();
+        let stratum = stratum.split("\n[").next().unwrap();
+        assert!(
+            !stratum.lines().any(|line| line.starts_with("port")),
+            "{stratum}"
+        );
         assert!(!toml.contains(&secret) && !toml.contains("s3cret") && !toml.contains("p2pool\""));
         let env = plan.environment().unwrap();
         assert!(env.contains(&("P2POOL_STRATUM__SV2_AUTHORITY_SECRET_KEY".into(), secret)));

@@ -23,6 +23,8 @@ use trust::Trust;
 
 /// How often a running Pickaxe asks GitHub again.
 pub const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// How often the always-on P2Pool service asks GitHub for a newer Pickaxe.
+pub const SERVICE_CHECK_EVERY: Duration = Duration::from_secs(600);
 /// A start this soon after the last check reads that check instead of
 /// asking again (a miner restarted in a loop asks once).
 const FRESH_FOR: u64 = 15 * 60;
@@ -331,6 +333,8 @@ pub struct Updater {
     state: Mutex<State>,
     dismissed: Mutex<Option<(u8, Version)>>,
     requests: Mutex<Option<mpsc::Sender<Request>>>,
+    /// How often the background check asks again.
+    every: Duration,
     /// Told whenever the state changes (the window repaints).
     waker: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Headless: state changes are printed to stderr.
@@ -401,6 +405,18 @@ pub fn init(config_path: &Path) {
 /// stderr for runs without a screen; `waiting` is why the start left an
 /// installed update waiting (`at_start`).
 pub fn start(config_path: &Path, log: bool, waiting: Option<String>) -> Option<&'static Updater> {
+    start_every(config_path, log, waiting, CHECK_EVERY)
+}
+
+/// `start` with the time between checks chosen by the caller. The updater
+/// is one per process: only the first call builds it, and a later call
+/// returns that updater whatever `every` it asks for.
+pub fn start_every(
+    config_path: &Path,
+    log: bool,
+    waiting: Option<String>,
+    every: Duration,
+) -> Option<&'static Updater> {
     init(config_path);
     if let Some(updater) = UPDATER.get() {
         return Some(updater);
@@ -433,6 +449,7 @@ pub fn start(config_path: &Path, log: bool, waiting: Option<String>) -> Option<&
         state: Mutex::new(initial),
         dismissed: Mutex::new(None),
         requests: Mutex::new(Some(send)),
+        every,
         waker: Mutex::new(None),
         log,
         blocked,
@@ -441,6 +458,17 @@ pub fn start(config_path: &Path, log: bool, waiting: Option<String>) -> Option<&
         .name("pickaxe-update".into())
         .spawn(move || updater.run(receive));
     spawned.is_ok().then_some(updater)
+}
+
+/// How long the first check waits: nothing when the last check is missing
+/// or older than `FRESH_FOR`, otherwise what is left of `every`.
+pub(crate) fn first_wait(checked_at: u64, now: u64, every: Duration) -> Duration {
+    let age = now.saturating_sub(checked_at);
+    if checked_at > 0 && age < FRESH_FOR {
+        every.saturating_sub(Duration::from_secs(age))
+    } else {
+        Duration::ZERO
+    }
 }
 
 impl Updater {
@@ -454,6 +482,7 @@ impl Updater {
             state: Mutex::new(State::Idle),
             dismissed: Mutex::new(None),
             requests: Mutex::new(None),
+            every: CHECK_EVERY,
             waker: Mutex::new(None),
             log: false,
             blocked: |_| None,
@@ -462,6 +491,17 @@ impl Updater {
 
     pub fn state(&self) -> State {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// True when a new version is installed and waits for a restart.
+    pub fn is_ready(&self) -> bool {
+        matches!(self.state(), State::Ready { .. })
+    }
+
+    /// Asks the background thread to check now (nothing happens when no
+    /// thread listens).
+    pub fn check_now(&self) {
+        self.send(Request::Check);
     }
 
     /// The notice the terminal shows, unless it was dismissed.
@@ -571,27 +611,26 @@ impl Updater {
 
     fn run(&self, receive: mpsc::Receiver<Request>) {
         let cache = release::Cache::load(&self.home);
-        let age = now().saturating_sub(cache.checked_at);
-        let mut next = if cache.checked_at > 0 && age < FRESH_FOR {
+        let now = now();
+        let wait = first_wait(cache.checked_at, now, self.every);
+        if cache.checked_at > 0 && now.saturating_sub(cache.checked_at) < FRESH_FOR {
             // Checked moments ago: show what that check found.
             if let Some(release) = cache.release {
                 self.consider(Ok(release));
             }
-            Instant::now() + CHECK_EVERY.saturating_sub(Duration::from_secs(age))
-        } else {
-            Instant::now()
-        };
+        }
+        let mut next = Instant::now() + wait;
         loop {
             let wait = next.saturating_duration_since(Instant::now());
             match receive.recv_timeout(wait) {
                 Ok(Request::Install { confirmed }) => self.install(Ask::Person { confirmed }),
                 Ok(Request::Check) => {
                     self.check();
-                    next = Instant::now() + CHECK_EVERY;
+                    next = Instant::now() + self.every;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     self.check();
-                    next = Instant::now() + CHECK_EVERY;
+                    next = Instant::now() + self.every;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }

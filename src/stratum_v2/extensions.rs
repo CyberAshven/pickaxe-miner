@@ -30,10 +30,31 @@
 //! 0x4C54 RequestTransactionData.Transactions  (0x03) template_id U64 | SEQ0_64K[B0_16M] transactions
 //! 0x4C54 RequestTransactionData.Kept          (0x04) template_id U64 | U64 base_template_id
 //!                                         | B0_16M kept
+//! 0x4C54 DeclareMiningJob.CoinbaseSuffix      (0x05) request_id U32 | B0_16M chunk
+//! 0x4C54 SetCustomMiningJob.CoinbaseOutputs   (0x06, channel bit) channel_id U32
+//!                                         | request_id U32 | B0_16M chunk
+//! 0x4C54 NewExtendedMiningJob.CoinbaseSuffix  (0x07, channel bit) channel_id U32
+//!                                         | job_id U32 | B0_16M chunk
+//! 0x4C54 SubmitSolution.CoinbaseTx            (0x08) template_id U64 | B0_16M chunk
+//! 0x4C54 TemplateLimits                       (0x09) template_id U64 | U64 block_size_limit
+//!                                         | U64 max_tx_size | U64 max_coinbase_size
+//!                                         | U32 min_tx_size
+//! 0x4C54 AllocateMiningJobToken.CoinbaseOutputs (0x0A) request_id U32 | B0_16M chunk
+//! 0x5052 VerifyPayoutOutputs      (0x04) RequestPayoutOutputs with STR0_255
+//!                                         user_identifier after the token
+//! 0x5052 VerifyPayoutOutputs.Success (0x05) as RequestPayoutOutputs.Success
+//! 0x5052 VerifyPayoutOutputs.Error   (0x06) as RequestPayoutOutputs.Error
+//! 0x5052 PayoutOutputs.Chunk      (0x07) request_id U32 | B0_16M chunk
 //! ```
 //!
-//! 0x4C54's 0x01 and 0x02 are Job Declaration's, 0x03 and 0x04 Template
-//! Distribution's (Knuth's jd_messages.hpp, k-nuth/kth PR #879).
+//! 0x4C54's 0x01, 0x02, 0x05 and 0x0A are Job Declaration's, 0x03, 0x04,
+//! 0x08 and 0x09 Template Distribution's, and 0x06 and 0x07 the Mining
+//! Protocol's (CHIP-2026-12 Stratum V2 for Bitcoin Cash, "Large Templates
+//! and Large Coinbases"). The chunks of a field longer than its core
+//! B0_64K, and the rules for their sequences, are in `chunks`.
+//!
+//! Every STR0_255 is printable ASCII (0x20 to 0x7E, sv2-spec PR #252): a
+//! decoder refuses any other byte, and an encoder refuses to write one.
 //!
 //! 0x5052's request carries the coinbase script before the coinbase tag
 //! (the height push and the node's coinbase flags) and the names the pool
@@ -87,6 +108,44 @@ pub const REQUEST_TRANSACTION_DATA_KEPT: u8 = 0x04;
 /// 3.2), Knuth's `jd_frame_max_payload`. Also the most bytes one B0_16M
 /// holds.
 pub const FRAME_MAX: usize = 16_777_215;
+/// The most bytes a core B0_64K field holds: a coinbase field longer than
+/// this goes in chunks ahead of its core message.
+pub const CORE_FIELD_MAX: usize = 65_535;
+/// BCH large coinbases (0x4C54): the chunks of a coinbase field, and the
+/// consensus bounds of a template.
+pub const DECLARE_MINING_JOB_COINBASE_SUFFIX: u8 = 0x05;
+pub const SET_CUSTOM_MINING_JOB_COINBASE_OUTPUTS: u8 = 0x06;
+pub const NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX: u8 = 0x07;
+pub const SUBMIT_SOLUTION_COINBASE_TX: u8 = 0x08;
+pub const TEMPLATE_LIMITS: u8 = 0x09;
+pub const ALLOCATE_MINING_JOB_TOKEN_COINBASE_OUTPUTS: u8 = 0x0A;
+/// Requested Payout Outputs' check by a second node, and the chunks of
+/// outputs longer than a B0_64K.
+pub const VERIFY_PAYOUT_OUTPUTS: u8 = 0x04;
+pub const VERIFY_PAYOUT_OUTPUTS_SUCCESS: u8 = 0x05;
+pub const VERIFY_PAYOUT_OUTPUTS_ERROR: u8 = 0x06;
+pub const PAYOUT_OUTPUTS_CHUNK: u8 = 0x07;
+
+// What: the error codes of 0x5052 and the core error codes the CHIP
+// defines for Bitcoin Cash connections (its "Error Codes" and "Limits and
+// Error Codes" tables). Each is a STR0_255, so printable ASCII.
+// Why: core Stratum V2 no longer lists stale-template-id,
+// template-id-not-found or unsupported-feature-flags (sv2-spec, 2026-06-09);
+// the CHIP defines them, and a client acts on these exact strings.
+// Look here if: a peer does not recognise an error this end sends.
+pub const INVALID_MINING_JOB_TOKEN: &str = "invalid-mining-job-token";
+pub const INVALID_REQUEST: &str = "invalid-request";
+pub const PAYOUT_OUTPUTS_TOO_LARGE: &str = "payout-outputs-too-large";
+pub const PAYOUT_OUTPUTS_UNAVAILABLE: &str = "payout-outputs-unavailable";
+pub const UNKNOWN_ANCHOR: &str = "unknown-anchor";
+pub const VERIFY_RATE_LIMITED: &str = "verify-rate-limited";
+pub const UNSUPPORTED_FEATURE_FLAGS: &str = "unsupported-feature-flags";
+pub const STALE_TEMPLATE_ID: &str = "stale-template-id";
+pub const TEMPLATE_ID_NOT_FOUND: &str = "template-id-not-found";
+pub const TEMPLATE_TOO_LARGE: &str = "template-too-large";
+/// The longest coinbase script head RequestPayoutOutputs may carry: the
+/// height push and the client node's own push.
+pub const MAX_COINBASE_SCRIPT_HEAD: usize = 23;
 
 /// Reads one message's fields in order.
 struct Reader<'a>(&'a [u8]);
@@ -123,9 +182,11 @@ impl<'a> Reader<'a> {
         self.take(usize::from(length))
     }
 
-    /// STR0_255: a B0_255 of UTF-8.
+    /// STR0_255: a B0_255 of printable ASCII; any other byte is a
+    /// protocol error.
     fn str0_255(&mut self) -> Option<String> {
-        String::from_utf8(self.b0_255()?.to_vec()).ok()
+        let bytes = self.b0_255()?;
+        printable_ascii(bytes).then(|| String::from_utf8_lossy(bytes).into_owned())
     }
 
     fn b0_64k(&mut self) -> Option<&'a [u8]> {
@@ -212,6 +273,14 @@ impl Writer {
         Ok(self.bytes(bytes))
     }
 
+    /// STR0_255: refused unless every byte is printable ASCII.
+    fn str0_255(&mut self, text: &str) -> Result<&mut Self, &'static str> {
+        if !printable_ascii(text.as_bytes()) {
+            return Err("STR0_255 field not printable ASCII");
+        }
+        self.b0_255(text.as_bytes())
+    }
+
     fn count(&mut self, count: usize) -> Result<&mut Self, &'static str> {
         let count = u16::try_from(count).map_err(|_| "SEQ0_64K list over 65,535 items")?;
         Ok(self.u16(count))
@@ -235,13 +304,20 @@ impl Writer {
 pub trait ExtensionMessage: Sized {
     const EXTENSION: u16;
     const MESSAGE_TYPE: u8;
+    /// The channel bit: set only on 0x4C54's Mining messages, 0x06 and
+    /// 0x07 (wire type 0xCC54).
+    const CHANNEL: bool = false;
     fn encode(&self) -> Result<Vec<u8>, &'static str>;
     fn decode(payload: &[u8]) -> Option<Self>;
 
-    /// The whole frame, with the channel bit clear (none of these messages
-    /// is a channel message).
+    /// The whole frame, the channel bit as the message has it.
     fn frame(&self) -> Result<SerializedFrame, String> {
-        extension_frame(Self::EXTENSION, Self::MESSAGE_TYPE, false, &self.encode()?)
+        extension_frame(
+            Self::EXTENSION,
+            Self::MESSAGE_TYPE,
+            Self::CHANNEL,
+            &self.encode()?,
+        )
     }
 }
 
@@ -373,6 +449,71 @@ pub fn negotiation_answer(
     }
 }
 
+// What: RequestExtensions.Error for a client that did not ask for an
+// extension this end requires: the requested ids it does not support, and
+// the required one. A refusal before any request (the client went straight
+// to its first core message) answers request id 0.
+// Why: CHIP-2026-12, "Serving Bitcoin Cash" rules 1 and 2: a Template
+// Provider serving transaction data and a Full-Template Job Declaration
+// Server require 0x4C54 and say so with `required_extensions`.
+// Look here if: a client is refused without being told what to ask for.
+/// The refusal of a connection that lacks `required`.
+pub fn requirement_refusal(
+    request_id: u16,
+    requested: &[u16],
+    supported: impl Fn(u16) -> bool,
+    required: u16,
+) -> Result<SerializedFrame, String> {
+    let mut unsupported: Vec<u16> = Vec::new();
+    for extension in requested {
+        if !supported(*extension) && !unsupported.contains(extension) {
+            unsupported.push(*extension);
+        }
+    }
+    RequestExtensionsError {
+        request_id,
+        unsupported,
+        required: vec![required],
+    }
+    .frame()
+}
+
+/// The CashTokens merge-mining disclosure extension's id.
+pub const MERGE_DISCLOSURE: u16 = 0x4D4D;
+
+// What: how long a client waits for the answer to its RequestExtensions:
+// twice the time its SetupConnection took to be answered, at least 250 ms
+// and at most 10 s.
+// Why: CHIP-2026-12, "Handshake Rules" rule 3; a server must answer at once,
+// so a client that hears nothing in that time fails over instead of mining
+// without the extensions it needs.
+// Look here if: a slow link fails over on its first RequestExtensions, or a
+// silent server holds a client for long.
+/// The wait for an answer to RequestExtensions after a setup that took
+/// `setup_rtt`.
+pub fn negotiation_wait(setup_rtt: std::time::Duration) -> std::time::Duration {
+    use std::time::Duration;
+    setup_rtt
+        .saturating_mul(2)
+        .clamp(Duration::from_millis(250), Duration::from_secs(10))
+}
+
+// What: whether a frame of `extension` (the channel bit aside) must close
+// the connection because it was not granted: the Bitcoin Cash extensions
+// 0x4C54, 0x5052 and 0x4D4D are never sent unless granted. Any other
+// unknown extension's frame is discarded, as core Stratum V2 requires.
+// Why: CHIP-2026-12, "Handshake Rules" rule 5 (conformance NEG-05).
+// Look here if: a peer's ungranted extension frame is discarded instead of
+// closing, or an unknown extension's frame closes a connection.
+/// Whether `extension`'s frame breaks the protocol when `granted` says it
+/// was not granted.
+pub fn ungranted(extension: u16, granted: impl Fn(u16) -> bool) -> bool {
+    matches!(
+        extension,
+        LARGE_TEMPLATES | PAYOUT_OUTPUTS | MERGE_DISCLOSURE
+    ) && !granted(extension)
+}
+
 /// One TLV field after a message's own fields (sv2-spec 3.4.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tlv {
@@ -382,14 +523,15 @@ pub struct Tlv {
 }
 
 impl Tlv {
-    /// The Worker-Specific Hashrate Tracking field naming `worker`, cut to
-    /// at most 32 bytes between characters, as Knuth cuts it.
+    /// The Worker-Specific Hashrate Tracking field naming `worker`: its
+    /// printable ASCII characters, cut to at most 32 bytes.
     pub fn user_identity(worker: &str) -> Self {
-        let end = worker.floor_char_boundary(MAX_USER_IDENTITY);
+        let mut value = ascii_text(worker).into_bytes();
+        value.truncate(MAX_USER_IDENTITY);
         Self {
             extension: WORKER_HASHRATE,
             field: USER_IDENTITY_FIELD,
-            value: worker.as_bytes()[..end].to_vec(),
+            value,
         }
     }
 
@@ -424,10 +566,12 @@ impl Tlv {
 // field among `bytes`' TLV fields, other fields ignored. Bytes that are not
 // whole fields are malformed whether or not the extension was granted; a
 // field is read only when it was (`granted`), and one over 32 bytes refuses
-// the share (`user-identity-too-long`).
+// the share (`user-identity-too-long`). A granted name with a byte outside
+// printable ASCII is a protocol error.
 // Why: extension 0x0002 section 1.3 has servers ignore fields they did not
 // negotiate; Knuth closes on bytes that are not whole fields and refuses a
-// name over 32 bytes.
+// name over 32 bytes; sv2-spec PR #252 holds the name to STR0_255's
+// printable ASCII.
 // Look here if: a share with a worker name is refused or closes the
 // connection.
 /// The worker `bytes` (what follows a SubmitSharesExtended) names: `Ok(None)`
@@ -446,6 +590,9 @@ pub fn share_worker(bytes: &[u8], granted: bool) -> Result<Option<String>, Optio
         if field.value.len() > MAX_USER_IDENTITY {
             return Err(Some(USER_IDENTITY_TOO_LONG));
         }
+        if !printable_ascii(&field.value) {
+            return Err(None);
+        }
         if worker.is_none() {
             worker = Some(String::from_utf8_lossy(&field.value).into_owned());
         }
@@ -453,9 +600,60 @@ pub fn share_worker(bytes: &[u8], granted: bool) -> Result<Option<String>, Optio
     Ok(worker)
 }
 
-/// `text` cut to the 255 bytes a STR0_255 field holds, between characters.
-pub fn str0_255(text: &str) -> &str {
-    &text[..text.floor_char_boundary(255)]
+/// Whether every byte of `bytes` is printable ASCII (0x20 to 0x7E), as a
+/// STR0_255 must be (sv2-spec PR #252).
+pub fn printable_ascii(bytes: &[u8]) -> bool {
+    bytes.iter().all(|byte| (0x20..=0x7e).contains(byte))
+}
+
+/// The printable ASCII characters of `text`, in order; every other
+/// character is left out.
+pub fn ascii_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii() && printable_ascii(&[*c as u8]))
+        .collect()
+}
+
+// What: the STR0_255 this end writes from a name it was given (an
+// operator's name, a node's subversion): its printable ASCII characters,
+// cut to 255 bytes.
+// Why: sv2-spec PR #252 makes any other byte a protocol error at the
+// receiver, so a configured name with an accent must not close the link.
+// Look here if: a pool refuses a request whose operator name has non-ASCII
+// characters, or the name it writes differs from the one configured.
+/// `text` as a STR0_255 holds it: printable ASCII, at most 255 bytes.
+pub fn str0_255(text: &str) -> String {
+    let mut ascii = ascii_text(text);
+    ascii.truncate(255);
+    ascii
+}
+
+/// A core message's STR0_255 field (decoded by the reference codec, which
+/// takes any bytes) as text, or a protocol error for a byte outside
+/// printable ASCII.
+pub fn core_str0_255(bytes: &[u8]) -> Result<String, &'static str> {
+    if printable_ascii(bytes) {
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    } else {
+        Err("STR0_255 field not printable ASCII")
+    }
+}
+
+/// SetupConnection's STR0_255 fields must be printable ASCII (CHIP "Wire
+/// Encoding", sv2-spec PR #252); any other byte is a protocol error.
+pub fn setup_strings(
+    setup: &stratum_core::common_messages_sv2::SetupConnection<'_>,
+) -> Result<(), &'static str> {
+    for field in [
+        setup.endpoint_host.as_ref(),
+        setup.vendor.as_ref(),
+        setup.hardware_version.as_ref(),
+        setup.firmware.as_ref(),
+        setup.device_id.as_ref(),
+    ] {
+        core_str0_255(field)?;
+    }
+    Ok(())
 }
 
 /// RequestPayoutOutputs: the outputs a token's job must pay, asked for a
@@ -492,8 +690,8 @@ impl ExtensionMessage for RequestPayoutOutputs {
             .bytes(&self.prev_hash)
             .u32(self.nbits)
             .b0_255(&self.coinbase_script_head)?
-            .b0_255(self.operator_name.as_bytes())?
-            .b0_255(self.node_subversion.as_bytes())?;
+            .str0_255(&self.operator_name)?
+            .str0_255(&self.node_subversion)?;
         Ok(writer.done())
     }
 
@@ -588,7 +786,7 @@ impl ExtensionMessage for RequestPayoutOutputsError {
 
     fn encode(&self) -> Result<Vec<u8>, &'static str> {
         let mut writer = Writer::default();
-        writer.u32(self.request_id).b0_255(self.code.as_bytes())?;
+        writer.u32(self.request_id).str0_255(&self.code)?;
         Ok(writer.done())
     }
 
@@ -679,6 +877,281 @@ impl ExtensionMessage for ProvideMissingTransactionsPositions {
             request_id,
             positions,
         })
+    }
+}
+
+// What: the chunk messages of a coinbase field longer than its core B0_64K
+// (0x4C54 0x05, 0x06, 0x07, 0x08, 0x0A and 0x5052 0x07): the sequence's key,
+// then one B0_16M chunk. 0x06 and 0x07 are channel messages (wire type
+// 0xCC54). A chunk is never empty: the encoder refuses one, and the
+// receiver's sequence closes the connection on one (`chunks::Sequences`).
+// Why: CHIP-2026-12, "Large Templates and Large Coinbases" and
+// "0x07 PayoutOutputs.Chunk": each core field stays B0_64K and the rest of
+// the field travels ahead of it.
+// Look here if: a chunk's bytes differ from the CHIP's vectors.
+macro_rules! chunk_message {
+    ($(#[$doc:meta])* $name:ident, $extension:expr, $kind:expr, $channel:expr,
+     $($key:ident: $ty:ident),+) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        pub struct $name {
+            $(pub $key: $ty,)+
+            pub chunk: Vec<u8>,
+        }
+
+        impl ExtensionMessage for $name {
+            const EXTENSION: u16 = $extension;
+            const MESSAGE_TYPE: u8 = $kind;
+            const CHANNEL: bool = $channel;
+
+            fn encode(&self) -> Result<Vec<u8>, &'static str> {
+                if self.chunk.is_empty() {
+                    return Err("an empty chunk");
+                }
+                let mut writer = Writer::default();
+                $(writer.$ty(self.$key);)+
+                writer.b0_16m(&self.chunk)?;
+                Ok(writer.done())
+            }
+
+            fn decode(payload: &[u8]) -> Option<Self> {
+                let mut reader = Reader(payload);
+                $(let $key = reader.$ty()?;)+
+                let chunk = reader.b0_16m()?.to_vec();
+                reader.end(Self { $($key,)+ chunk })
+            }
+        }
+
+        impl $name {
+            /// The bytes ahead of the chunk: the key and the U24 length.
+            pub const HEAD: usize = 0 $(+ std::mem::size_of::<$ty>())+ + 3;
+        }
+    };
+}
+
+chunk_message!(
+    /// DeclareMiningJob.CoinbaseSuffix: part of a declared coinbase suffix,
+    /// before the DeclareMiningJob with the same request id.
+    DeclareMiningJobCoinbaseSuffix,
+    LARGE_TEMPLATES,
+    DECLARE_MINING_JOB_COINBASE_SUFFIX,
+    false,
+    request_id: u32
+);
+chunk_message!(
+    /// SetCustomMiningJob.CoinbaseOutputs: part of a custom job's outputs
+    /// (the CompactSize count first), before the SetCustomMiningJob with
+    /// the same channel and request id.
+    SetCustomMiningJobCoinbaseOutputs,
+    LARGE_TEMPLATES,
+    SET_CUSTOM_MINING_JOB_COINBASE_OUTPUTS,
+    true,
+    channel_id: u32,
+    request_id: u32
+);
+chunk_message!(
+    /// NewExtendedMiningJob.CoinbaseSuffix: part of a job's coinbase suffix,
+    /// before the NewExtendedMiningJob with the same channel and job id.
+    NewExtendedMiningJobCoinbaseSuffix,
+    LARGE_TEMPLATES,
+    NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX,
+    true,
+    channel_id: u32,
+    job_id: u32
+);
+chunk_message!(
+    /// SubmitSolution.CoinbaseTx: part of a winning coinbase, before the
+    /// SubmitSolution with the same template id.
+    SubmitSolutionCoinbaseTx,
+    LARGE_TEMPLATES,
+    SUBMIT_SOLUTION_COINBASE_TX,
+    false,
+    template_id: u64
+);
+chunk_message!(
+    /// AllocateMiningJobToken.CoinbaseOutputs: part of a token's outputs,
+    /// before the AllocateMiningJobToken.Success with the same request id.
+    AllocateMiningJobTokenCoinbaseOutputs,
+    LARGE_TEMPLATES,
+    ALLOCATE_MINING_JOB_TOKEN_COINBASE_OUTPUTS,
+    false,
+    request_id: u32
+);
+chunk_message!(
+    /// PayoutOutputs.Chunk: part of a payout answer's outputs, before the
+    /// RequestPayoutOutputs.Success or VerifyPayoutOutputs.Success with the
+    /// same request id. Sent only where 0x4C54 is granted too.
+    PayoutOutputsChunk,
+    PAYOUT_OUTPUTS,
+    PAYOUT_OUTPUTS_CHUNK,
+    false,
+    request_id: u32
+);
+
+/// TemplateLimits: the consensus bounds of one template, sent after its
+/// NewTemplate and before any of its transaction data. A fixed 36 bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TemplateLimits {
+    pub template_id: u64,
+    pub block_size_limit: u64,
+    pub max_tx_size: u64,
+    pub max_coinbase_size: u64,
+    pub min_tx_size: u32,
+}
+
+impl TemplateLimits {
+    // What: the bounds a client accepts: none is zero, no transaction or
+    // coinbase is larger than the block, and the smallest transaction fits
+    // in both. Anything else closes the connection.
+    // Why: CHIP-2026-12, "0x09 TemplateLimits" rule 3.
+    // Look here if: a provider's TemplateLimits is refused.
+    /// Whether these bounds are consistent; the reason they are not.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.block_size_limit == 0
+            || self.max_tx_size == 0
+            || self.max_coinbase_size == 0
+            || self.min_tx_size == 0
+        {
+            return Err("TemplateLimits with a zero limit");
+        }
+        if self.max_tx_size > self.block_size_limit {
+            return Err("TemplateLimits max_tx_size over the block size limit");
+        }
+        if self.max_coinbase_size > self.block_size_limit {
+            return Err("TemplateLimits max_coinbase_size over the block size limit");
+        }
+        if u64::from(self.min_tx_size) > self.max_tx_size
+            || u64::from(self.min_tx_size) > self.max_coinbase_size
+        {
+            return Err("TemplateLimits min_tx_size over a maximum");
+        }
+        Ok(())
+    }
+}
+
+impl ExtensionMessage for TemplateLimits {
+    const EXTENSION: u16 = LARGE_TEMPLATES;
+    const MESSAGE_TYPE: u8 = TEMPLATE_LIMITS;
+
+    fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        Ok(Writer::default()
+            .u64(self.template_id)
+            .u64(self.block_size_limit)
+            .u64(self.max_tx_size)
+            .u64(self.max_coinbase_size)
+            .u32(self.min_tx_size)
+            .done())
+    }
+
+    fn decode(payload: &[u8]) -> Option<Self> {
+        let mut reader = Reader(payload);
+        let template_id = reader.u64()?;
+        let block_size_limit = reader.u64()?;
+        let max_tx_size = reader.u64()?;
+        let max_coinbase_size = reader.u64()?;
+        let min_tx_size = reader.u32()?;
+        reader.end(Self {
+            template_id,
+            block_size_limit,
+            max_tx_size,
+            max_coinbase_size,
+            min_tx_size,
+        })
+    }
+}
+
+/// VerifyPayoutOutputs: a request to a node that did not issue the token
+/// to recompute its outputs; RequestPayoutOutputs's fields with the
+/// identity the token was allocated for after the token.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifyPayoutOutputs {
+    pub request: RequestPayoutOutputs,
+    /// AllocateMiningJobToken.user_identifier of the token.
+    pub user_identifier: String,
+}
+
+impl ExtensionMessage for VerifyPayoutOutputs {
+    const EXTENSION: u16 = PAYOUT_OUTPUTS;
+    const MESSAGE_TYPE: u8 = VERIFY_PAYOUT_OUTPUTS;
+
+    fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        let request = &self.request;
+        let mut writer = Writer::default();
+        writer
+            .u32(request.request_id)
+            .b0_255(&request.token)?
+            .str0_255(&self.user_identifier)?;
+        writer
+            .u64(request.available_payout_value)
+            .u32(request.height)
+            .bytes(&request.prev_hash)
+            .u32(request.nbits)
+            .b0_255(&request.coinbase_script_head)?
+            .str0_255(&request.operator_name)?
+            .str0_255(&request.node_subversion)?;
+        Ok(writer.done())
+    }
+
+    fn decode(payload: &[u8]) -> Option<Self> {
+        let mut reader = Reader(payload);
+        let request_id = reader.u32()?;
+        let token = reader.b0_255()?.to_vec();
+        let user_identifier = reader.str0_255()?;
+        let available_payout_value = reader.u64()?;
+        let height = reader.u32()?;
+        let prev_hash = reader.array()?;
+        let nbits = reader.u32()?;
+        let coinbase_script_head = reader.b0_255()?.to_vec();
+        let operator_name = reader.str0_255()?;
+        let node_subversion = reader.str0_255()?;
+        reader.end(Self {
+            request: RequestPayoutOutputs {
+                request_id,
+                token,
+                available_payout_value,
+                height,
+                prev_hash,
+                nbits,
+                coinbase_script_head,
+                operator_name,
+                node_subversion,
+            },
+            user_identifier,
+        })
+    }
+}
+
+/// VerifyPayoutOutputs.Success: RequestPayoutOutputs.Success's layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifyPayoutOutputsSuccess(pub RequestPayoutOutputsSuccess);
+
+impl ExtensionMessage for VerifyPayoutOutputsSuccess {
+    const EXTENSION: u16 = PAYOUT_OUTPUTS;
+    const MESSAGE_TYPE: u8 = VERIFY_PAYOUT_OUTPUTS_SUCCESS;
+
+    fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        self.0.encode()
+    }
+
+    fn decode(payload: &[u8]) -> Option<Self> {
+        RequestPayoutOutputsSuccess::decode(payload).map(Self)
+    }
+}
+
+/// VerifyPayoutOutputs.Error: RequestPayoutOutputs.Error's layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifyPayoutOutputsError(pub RequestPayoutOutputsError);
+
+impl ExtensionMessage for VerifyPayoutOutputsError {
+    const EXTENSION: u16 = PAYOUT_OUTPUTS;
+    const MESSAGE_TYPE: u8 = VERIFY_PAYOUT_OUTPUTS_ERROR;
+
+    fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        self.0.encode()
+    }
+
+    fn decode(payload: &[u8]) -> Option<Self> {
+        RequestPayoutOutputsError::decode(payload).map(Self)
     }
 }
 

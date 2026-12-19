@@ -4,8 +4,8 @@
 # which shows both addresses with QR codes and Open in wallet buttons.
 # The page is built from the addresses below.
 #
-# "bitcoincash:qze95tc2dqrnltvxfa5yhunwx5952f34fvw4g6365k" # BCH
-# "bitcoincash:zze95tc2dqrnltvxfa5yhunwx5952f34fvflmylut9" # CashTokens-aware
+# "bitcoincash:qq7zv4hntp8rfx55eryvtwu2znhn8j33c5arwcggwq" # BCH
+# "bitcoincash:zq7zv4hntp8rfx55eryvtwu2znhn8j33c56faxxw3n" # CashTokens-aware
 
 custom:
   - "https://cyberashven.github.io/pickaxe-miner/"

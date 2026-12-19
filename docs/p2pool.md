@@ -52,18 +52,95 @@ its tag and the first 8 hex digits of its SHA-256 (`v0.0.1-alpha build
 1a2b3c4d`).
 
 **Automatic updates are on by default**, as Claude updates itself: `pickaxe
-p2pool run` installs a newer release before starting P2Pool, and keeps the
-installed one if the update fails. With them off (`pickaxe p2pool set
---auto-update off`, or `a` on the screen), the screen says a newer release is
-available and `u` (or `pickaxe p2pool update`) installs it; P2Pool restarts
-on it.
+p2pool run` installs a newer signed release before starting P2Pool, and keeps
+the installed one if the update fails. While P2Pool runs, newer signed
+releases are swapped in too (see "Live updates"). With them off (`pickaxe
+p2pool set --auto-update off`, or `a` on the screen), the screen says a newer
+release is available and `u` (or `pickaxe p2pool update`) installs it; P2Pool
+restarts on it.
 
-What the check proves: the file is the one published beside its checksum in
-that repository, over HTTPS. It does not prove who built it: the checksum is
-not signed, and `v0.0.1-alpha`'s Windows archive was built locally rather
-than by P2Pool's release workflow. Building every platform in that workflow
-and publishing one signed or attested checksum file is the next step on
-P2Pool's side (release tooling only).
+### Signed releases
+
+Only a signed release installs by itself: a first install, an update at
+start, and turning auto-update on with a release waiting. A release is signed
+when it carries `SHA256SUMS.txt` and its Sigstore bundle
+(`SHA256SUMS.txt.sigstore.json`), the bundle verifies against P2Pool's
+release workflow (`.github/workflows/release-sign.yml` of
+CyberAshven/BitcoinCash-p2poolv2, run on `refs/heads/main` through GitHub
+Actions), and the archive's SHA-256 is the entry in the signed sums. A signed
+set may also carry `release.json` (store format, minimum Pickaxe), read from
+the same signed sums. A signature that is present but does not verify stops
+the install.
+
+Unsigned means the release has no such signature files. The check then
+proves only that the file is the one published beside its checksum in that
+repository, over HTTPS. It does not prove who built it, and `v0.0.1-alpha`'s
+Windows archive was built locally rather than by P2Pool's release workflow.
+An unsigned release never installs by itself: a first install fails and says
+to run `pickaxe p2pool update`, and a newer one stays on offer ("P2Pool TAG is
+unsigned; it installs only when you run `pickaxe p2pool update`"). The manual
+paths, `pickaxe p2pool update`, `u` on the screen and the window's Update
+P2Pool button, still install an unsigned release, after saying it is
+unsigned.
+
+### Live updates
+
+A running P2Pool updates in the background. `pickaxe p2pool run`, the
+window, `stratum-v2 serve --own-p2pool` and the node's service each run an
+update worker beside P2Pool; `pickaxe p2pool run --no-update` runs none.
+
+- **Schedule:** P2Pool is checked as it starts, then every 10 minutes while
+  it runs, through Pickaxe's own HTTP client and its proxy setting. When
+  GitHub's rate limit asks for a longer wait (common on Tor exits), the next
+  check waits that long. Each check reads `p2pool/settings.json` first: with
+  auto-update off, or a settings file that does not read, no request is made
+  and nothing installs. Turned back on, it checks at the next round. No
+  check is made while the running P2Pool does not answer its API (its BCH
+  node syncs, or P2Pool is down), since a new version can only be judged
+  against one that serves.
+- **Download:** only a signed release installs by itself (see "Signed
+  releases"). It is downloaded and unpacked into its own version folder
+  beside the running one, which keeps serving meanwhile. When the download
+  fails (the network drops, the disk fills, the proxy is down), the running
+  P2Pool and `installed.json` stay as they were, the status says "P2Pool TAG
+  did not download: REASON", and the next check tries again.
+- **Swap:** Pickaxe stops the running P2Pool with SIGTERM (and a kill after
+  10 seconds), starts the new binary with the same configuration and watches
+  its API.
+- **Health:** the new version is healthy once its API answers `/health`
+  within 120 seconds of the swap. Healthy means the process runs and its API
+  answers; its share chain may still be syncing. The status then says
+  "Updated P2Pool OLD to NEW".
+- **Rollback:** when the API does not answer within 120 seconds, or Pickaxe
+  cannot start the new version at all (its configuration or the store move
+  failed), Pickaxe goes back to the version before it and says "NEW did not
+  start; back on OLD". That build, its tag and SHA-256, is not tried again;
+  a rebuild on the same tag is, and so is a newer tag.
+- **Share-chain store:** when the new release's signed `release.json` names
+  another store format than the installed version's (a share-chain rule
+  change), or either one is unknown, the store
+  (`p2pool/store-<network>-<chain>.db`) is set aside as `<store>.previous`
+  before the new version starts, and the new version syncs a fresh one from
+  its peers. A standalone node has no peers, so it starts a new share chain,
+  as after a manual update. A rollback puts the old store back. Once the new
+  version has run healthy for a day, the store set aside is deleted. With
+  the same store format on both sides, the store stays in place.
+- **Pickaxe first:** a release whose `release.json` asks for a newer Pickaxe
+  (`min_pickaxe`) does not install; Pickaxe's own updater is asked to check
+  now instead.
+- **State:** `p2pool/update-state.json` keeps the swap under way, the build
+  that failed and the last sentence. A Pickaxe stopped during a swap judges
+  it again when it starts, with a fresh 120 seconds, unless another install
+  (by hand, or at start) replaced that version meanwhile; that swap is then
+  dropped.
+- **Stopping:** stopping Pickaxe waits at most 2 seconds for the update
+  worker. A stopped worker starts no download and no swap; a download
+  already under way is left to finish or time out, and changes nothing.
+
+The screen shows the last sentence on its "Update" line, `--no-tui` prints
+it as an "Update:" line each time it changes, and the ASIC dashboard shows
+it beside P2Pool's light once it differs from the one saved at start (until
+then, what the check at start found).
 
 ## Running
 
@@ -83,8 +160,9 @@ bchtest:...` writes `p2pool/<network>.toml` at each start:
   Pickaxe's own pool key is. P2Pool never makes keys; its public key goes in
   the file and the secret in the environment. Devices on this computer reach
   P2Pool at `stratum2+tcp://127.0.0.1:3361/<public key>`, shown on the screen.
-- **Ports:** Stratum V1 3360 and V2 3361 and the API 46860 on this computer
-  only; P2P 6860 on every interface (on this computer only when standalone).
+- **Ports:** Stratum V2 3361 and the API 46860 on this computer only (P2Pool
+  has no Stratum V1 port); P2P 6860 on every interface (on this computer
+  only when standalone).
   They differ from P2Pool's defaults so a node run by hand and Pickaxe's
   ASIC server can run beside it.
 - **Share chain:** Bitcoin Cash P2Pool uses a single share chain (post-fork
@@ -108,6 +186,16 @@ The secrets reach P2Pool as `P2POOL_STRATUM__SV2_AUTHORITY_SECRET_KEY`,
 `P2POOL_BITCOINRPC__USERNAME` and `P2POOL_BITCOINRPC__PASSWORD`: `P2POOL_`
 and the key path with `__` between levels, as P2Pool's loader reads them.
 (P2Pool's sample config names `P2POOL__STRATUM__...`, which it ignores.)
+
+## The node's service
+
+`stratum-v2 serve --own-p2pool --service` runs P2Pool with the ASIC server
+and no screen, for as long as the node that started it runs (see
+[What Pickaxe needs from a BCH node](node-requirements.md#the-always-on-p2pool-service)).
+It holds `p2pool/owner.lock`, so the window, `pickaxe p2pool run` and a
+second service never run a second P2Pool from the same folder; it saves its
+status in `p2pool/service-status.json`, which the window shows while the
+service runs.
 
 ## Finding other P2Pool servers
 
@@ -143,6 +231,20 @@ trying them. Nothing is checked on a timer while mining.
 **Standalone** (`pickaxe p2pool run --standalone`, the Non-custodial Pool):
 no peers dialed, the P2P port on `127.0.0.1` only so discovery cannot link
 another server in, and no waiting for a share chain.
+
+**Tor-only:** when the node runs with `-onlynet=onion`, start Pickaxe with
+`PICKAXE_P2POOL_ONLYNET=onion` and P2Pool follows it, so it does not show
+your IP address. P2Pool then listens on `127.0.0.1` only (Tor forwards
+inbound onion streams to it) and its configuration gets `onlynet =
+["onion"]` and `tor_control`, which is `127.0.0.1:9051` unless
+`PICKAXE_TOR_CONTROL` names another address. When `PICKAXE_PROXY` is set
+(`socks5h://127.0.0.1:9050`), it is written as `tor_proxy`; without it,
+P2Pool dials through its own onion service once the control port answers.
+The control port password, if there is one, goes in `PICKAXE_TOR_PASSWORD`
+and reaches P2Pool as `P2POOL_NETWORK__TOR_PASSWORD`, never in the file.
+Pickaxe makes no connection to any peer then, so the start check described
+below is skipped and the list is your peers, the seeds and the known servers
+as they are. Any other value of `PICKAXE_P2POOL_ONLYNET` is refused.
 
 `pickaxe p2pool peers` lists the three lists with each entry's last check;
 `pickaxe p2pool status` shows their counts; the screen's Chain line says
@@ -319,6 +421,7 @@ pickaxe stratum-v2 serve --config pool.json --network chipnet \
 | `--pool-fee`, `--pool-fee-address` (with `--public`) | `fee` (basis points), `fee_address` | at most 10%; paid in the coinbase, so `--pool-fee-mode work` or `both` is refused |
 | `--pool-tag` | `pool_signature`, the operator line of the P2Pool coinbase tag | never refused: P2Pool drops spaces and slashes at its ends, cuts it to what the node line leaves (at least 24 characters, 36 beside `BCHN 29.2.1`), and writes `Unknown` for none or for a name with other than letters, digits, spaces, `.`, `_` and `-` |
 | `--p2pool-donation PERCENT` | `donation` (basis points) | 0 to 10 in 0.5 steps; default 1, P2Pool's own |
+| (always written) | `donation_address`, where P2Pool's donation goes | the project address of the network (`bitcoincash:qq7zv4hntp8rfx55eryvtwu2znhn8j33c5arwcggwq` on mainnet); `--p2pool-donation 0` opts out |
 | `--p2pool-standalone` | its own share chain, P2P on this computer, no peers | without it, linked (P2Pool v2), as `p2pool run --standalone` (see "Finding other P2Pool servers") |
 | `--node-p2p HOST:PORT` | `node_p2p_address` | see Knuth below |
 
@@ -361,8 +464,6 @@ pickaxe stratum-v2 serve --config pool.json --network chipnet \
 - The desktop window (`pickaxe gui`) does not show P2Pool's screens yet.
 - `v0.0.1-alpha` predates P2Pool's `/miner` API and its template-refresh
   fix; a new release brings them to everyone running it.
-- A newer release that will not start is not rolled back by itself; the
-  screen shows it restarting, and `pickaxe p2pool rollback` returns.
 - `--node-zmq` takes a host on this computer or the home network, Tailscale
   addresses (100.64.0.0/10) included, but not Tailscale names (`*.ts.net`);
   give such a node's Tailscale address.

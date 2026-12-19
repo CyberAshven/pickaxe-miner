@@ -123,7 +123,11 @@ The screens use one accent color, numbers in the monospace font, and show
 the terminal's keys when the pointer rests on **Keyboard**.
 
 - Each token's hash rate, share, rewards and state, with
-  **Reconnect** for PHOTON.
+  **Reconnect** for PHOTON. Reconnect, like the terminal's `R`, dials the
+  next public Fulcrum server and returns to the current one only if no other
+  answers; a server you added stays first. It takes one press every 10
+  seconds. Without a press, a server that drops is dialed once more and
+  left for the next one if it fails again.
 - Ten minutes of hash rate, one lane per token, each on its own scale:
   tokens count different work, so their rates are never added.
 - Each GPU's rate, temperature, power, load and fan.

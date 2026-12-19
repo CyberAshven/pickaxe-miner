@@ -23,11 +23,13 @@ fn tip() -> Value {
         "headers":325908,"bestblockhash":"ab".repeat(32)})
 }
 
-pub(super) fn transaction(nonce: u32) -> Value {
+/// A one-input transaction spending output `vout` of a fixed parent, so
+/// each `vout` gives another transaction.
+pub(super) fn transaction(vout: u32) -> Value {
     let mut bytes = 2u32.to_le_bytes().to_vec();
     bytes.push(1);
     bytes.extend([1; 32]);
-    bytes.extend(nonce.to_le_bytes());
+    bytes.extend(vout.to_le_bytes());
     bytes.push(0);
     bytes.extend(u32::MAX.to_le_bytes());
     bytes.push(1);
@@ -452,7 +454,7 @@ fn golden_extended_coinbase_with_a_token() {
 /// The test token's root on the test template's
 /// miner job (its leaf binds the miner's script, with the 1% default's reward
 /// share of each win in its split).
-const GOLDEN_TOKEN_ROOT: &str = "99ef3cbb9b8f415273eaa41821ed37c5c1d0d5b15c4620b2379f4078e90b67c6";
+const GOLDEN_TOKEN_ROOT: &str = "2ee1e516a99d58a632f1605547a39db4da8f30a90f4de4d8a5f1d206a7046cf2";
 
 #[test]
 fn extended_coinbase_parts_preserve_nonempty_odd_and_even_merkle_trees() {
@@ -541,9 +543,9 @@ fn provider_keeps_inflight_solution_across_same_tip_refresh_only() {
 #[test]
 fn provider_retains_exact_block_transactions_across_multiple_refreshes() {
     let mut calls = initial_calls();
-    for nonce in [8, 9, 10] {
+    for vout in [8, 9, 10] {
         let mut template = rpc_template();
-        template["transactions"] = json!([transaction(nonce)]);
+        template["transactions"] = json!([transaction(vout)]);
         calls.extend([
             ("getblockchaininfo", Ok(tip())),
             ("getblocktemplate", Ok(template)),
@@ -728,6 +730,7 @@ fn provided_templates_are_checked_like_a_nodes() {
         transactions: bytes.clone(),
         merkle_path: &path,
         reserve: 122,
+        limits: None,
     };
     let template = BchTemplate::from_provided(base(&[3, 0x15, 0xf9, 0x04, 0xaa])).unwrap();
     assert_eq!(template.height, 325_909);
@@ -857,4 +860,28 @@ fn job_declaration_jobs_carry_the_commitment_and_the_pool_rule_accepts_them() {
     declared.extend(extranonce);
     declared.extend(&parts.suffix);
     assert_eq!(local.bytes, declared);
+}
+
+// What: on Chipnet the minimum-difficulty point follows the new block's
+// interval: 1200 s for block 332,450, the last ten-minute block, and 120 s
+// for every block from 332,451 on. A normal-bits header at the point is
+// valid and one second past it is not.
+// Why: Faster Blocks made BCHN's gap twice the new block's interval, so a
+// fixed 1200 s let devices mine 18 minutes of headers the node refuses as
+// bad-diffbits.
+// Look here if: a Chipnet block is refused as bad-diffbits, or the
+// minimum-difficulty job comes late.
+#[test]
+fn chipnet_minimum_difficulty_gap_follows_the_block_interval() {
+    let mut template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+    let parent = template.current_time;
+    template.parent_time = Some(parent);
+    for (height, gap) in [(332_450, 1_200), (332_451, 120), (332_452, 120)] {
+        template.height = height;
+        assert_eq!(template.min_difficulty_gap(), gap, "{height}");
+        assert!(!template.stale_bits(parent + gap - 1), "{height}");
+        assert!(!template.stale_bits(parent + gap), "{height}");
+        assert!(template.stale_bits(parent + gap + 1), "{height}");
+        assert_eq!(template.stale_from(), Some(parent + gap + 1), "{height}");
+    }
 }

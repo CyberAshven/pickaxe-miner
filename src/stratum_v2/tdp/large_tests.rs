@@ -73,6 +73,7 @@ pub(in crate::stratum_v2::tdp) fn template(
             transactions,
             merkle_path: &path,
             reserve: 122,
+            limits: None,
         })
         .unwrap(),
     )
@@ -575,6 +576,19 @@ fn the_client_refuses_a_push_that_breaks_the_rules() {
     late.page(&page(2)).unwrap();
     assert!(late.kept(&kept(1, vec![0xff, 0x01])).is_err());
     assert!(based().page(&page(3)).is_err());
+    // An empty page closes the connection (CHIP "Chunking Rules" rule 1,
+    // TD-01); a push has started once its first page or Kept is taken.
+    let empty = RequestTransactionDataTransactions {
+        template_id: 2,
+        transactions: Vec::new(),
+    }
+    .encode()
+    .unwrap();
+    assert!(based().page(&empty).is_err());
+    let mut started = based();
+    assert!(!started.started(2));
+    started.page(&page(2)).unwrap();
+    assert!(started.started(2));
     let whole = |received: &mut Received, path: &[Hash], last: Vec<Vec<u8>>| {
         received.finish(2, last.into_iter().map(Arc::from).collect(), path)
     };

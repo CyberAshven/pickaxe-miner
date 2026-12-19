@@ -57,7 +57,14 @@ pub const PICKAXE_SIGSTORE: Option<SigstorePolicy> = Some(SigstorePolicy {
 });
 
 /// Keyless Sigstore/Cosign policy for P2Pool's releases (`p2pool::release`).
-pub const P2POOL_SIGSTORE: Option<SigstorePolicy> = None;
+pub const P2POOL_SIGSTORE: Option<SigstorePolicy> = Some(SigstorePolicy {
+    oidc_issuer: "https://token.actions.githubusercontent.com",
+    repository_uri: "https://github.com/CyberAshven/BitcoinCash-p2poolv2",
+    repository_id: "1492386698",
+    owner_id: "130158492",
+    workflow_path: ".github/workflows/release-sign.yml",
+    allowed_refs: &["refs/heads/main"],
+});
 
 /// The checksum file a release publishes beside its archives, and the
 /// older name it may have.
@@ -77,6 +84,12 @@ pub fn bundle_name(sums: &str) -> String {
 /// releases.
 pub fn has_key() -> bool {
     !TRUSTED_KEYS.is_empty() || PICKAXE_SIGSTORE.is_some()
+}
+
+/// Whether this build trusts any key or Sigstore workflow for P2Pool's
+/// releases.
+pub fn p2pool_has_key() -> bool {
+    !P2POOL_TRUSTED_KEYS.is_empty() || P2POOL_SIGSTORE.is_some()
 }
 
 /// What a release's signature says.
@@ -134,18 +147,18 @@ impl Unsigned {
     pub fn why(&self) -> &'static str {
         match self {
             Self::NoKey => {
-                "this build of Pickaxe has no signing key to check releases with, so it cannot \
-                 tell a release the owner made from one anyone with access to the GitHub \
-                 account could publish"
+                "this build has no signing key or release workflow to check this release with, \
+                 so it cannot tell a release the owner made from one anyone with access to the \
+                 GitHub account could publish"
             }
             Self::NoSignature => {
-                "the release has no signature from Pickaxe's signing key or release workflow, so \
-                 it cannot be told from an unverified upload"
+                "the release has no signature from the signing key or release workflow this build \
+                 trusts, so it cannot be told from an unverified upload"
             }
             Self::UnknownKey => "the release is signed with a key this build does not trust",
             Self::UntrustedIdentity => {
-                "the release's Sigstore certificate is not from Pickaxe's release workflow on \
-                 GitHub-hosted runners"
+                "the release's Sigstore certificate is not from the release workflow this build \
+                 trusts on GitHub-hosted runners"
             }
             Self::BadSignature => {
                 "the release's signature does not match its checksum file: the file was changed \
@@ -405,7 +418,18 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
     fn this_build_trusts_sigstore_release_workflow() {
         assert!(TRUSTED_KEYS.is_empty() && P2POOL_TRUSTED_KEYS.is_empty());
         assert!(PICKAXE_SIGSTORE.is_some());
-        assert!(P2POOL_SIGSTORE.is_none());
+        assert_eq!(
+            P2POOL_SIGSTORE,
+            Some(SigstorePolicy {
+                oidc_issuer: "https://token.actions.githubusercontent.com",
+                repository_uri: "https://github.com/CyberAshven/BitcoinCash-p2poolv2",
+                repository_id: "1492386698",
+                owner_id: "130158492",
+                workflow_path: ".github/workflows/release-sign.yml",
+                allowed_refs: &["refs/heads/main"],
+            })
+        );
+        assert!(p2pool_has_key());
         assert!(has_key());
         assert_eq!(signature_name("SHA256SUMS.txt"), "SHA256SUMS.txt.minisig");
         assert_eq!(
@@ -522,6 +546,25 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
                 Some(&policy),
             ),
             Trust::Unsigned(Unsigned::NoSignature)
+        );
+    }
+
+    #[test]
+    fn p2pool_policy_refuses_pickaxes_own_release_bundle() {
+        const V006_BUNDLE: &str = include_str!("testdata/v0.0.6-attestation.sigstore.json");
+        const V006_LINUX_X86_64_SHA256: &str =
+            "4cc4911e48384e17e2dc4e2b98fedc0c4fe5640ed1c5d5c5a39de7a3d95e2573";
+        let bundle = Bundle::from_json(V006_BUNDLE).unwrap();
+        let digest = sigstore_verify::types::Sha256Hash::from_hex(V006_LINUX_X86_64_SHA256)
+            .expect("valid v0.0.6 sha256");
+        assert_eq!(
+            verify_bundle_with_policy(
+                digest,
+                &bundle,
+                "pickaxe-miner-v0.0.6",
+                &P2POOL_SIGSTORE.unwrap()
+            ),
+            Trust::Unsigned(Unsigned::UntrustedIdentity)
         );
     }
 
