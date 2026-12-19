@@ -65,6 +65,7 @@ impl LiveJob {
 /// Seconds since the Unix epoch, for the Faster Blocks clock check. Tests
 /// see the epoch itself, before every activation, so a fixture chain is
 /// never asked for timestamps whatever the date the tests run on.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn unix_now() -> u64 {
     if cfg!(test) {
         return 0;
@@ -75,6 +76,7 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 /// The timestamps (bytes 68..72) of raw 80-byte headers laid end to end.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn raw_header_times(headers_hex: &str) -> Result<Vec<u32>, String> {
     let headers = hex::decode(headers_hex).map_err(|error| format!("block headers: {error}"))?;
     let (whole, rest) = headers.as_chunks::<80>();
@@ -91,6 +93,7 @@ pub(crate) fn raw_header_times(headers_hex: &str) -> Result<Vec<u32>, String> {
 }
 
 /// Recomputes a job's age, target and reward for a Faster Blocks switch.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn apply_faster_blocks(job: &mut LiveJob, switch: Option<u32>) -> Result<(), String> {
     let derived = derive_photon_state(
         &job.commitment_hex,
@@ -269,7 +272,7 @@ pub(crate) fn live_job_from_fulcrum_values_for_deployment(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
