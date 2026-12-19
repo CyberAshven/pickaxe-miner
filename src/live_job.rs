@@ -200,7 +200,13 @@ pub(crate) fn live_job_from_fulcrum_values_for_deployment(
     let token_amount = token_amount_str
         .parse::<u128>()
         .map_err(|_| format!("bad token amount: {token_amount_str}"))?;
-    let derived = derive_photon_state(&commitment_hex, token_amount, height, baton_height)?;
+    let derived = derive_photon_state(
+        &commitment_hex,
+        token_amount,
+        height,
+        baton_height,
+        deployment.faster_blocks_height,
+    )?;
 
     Ok(LiveJob {
         url: url.to_string(),

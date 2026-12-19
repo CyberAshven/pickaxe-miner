@@ -69,6 +69,9 @@ pub struct PhotonDeployment {
     pub redeem_script_hex: &'static str,
     pub covenant_address: &'static str,
     pub proof_rule: ProofRule,
+    /// First block of the chain's Faster Blocks (60-tick) schedule, when
+    /// known; see [`baton_age`].
+    pub faster_blocks_height: Option<u32>,
 }
 
 pub const MAINNET_PHOTON: PhotonDeployment = PhotonDeployment {
@@ -78,6 +81,7 @@ pub const MAINNET_PHOTON: PhotonDeployment = PhotonDeployment {
     redeem_script_hex: REDEEM_SCRIPT_HEX,
     covenant_address: MAINNET_COVENANT_ADDRESS,
     proof_rule: ProofRule::Positive,
+    faster_blocks_height: None,
 };
 
 /// Retired mainnet v0 deployment; see [`MAINNET_V0_CATEGORY_HEX`].
@@ -88,6 +92,7 @@ pub const MAINNET_V0_PHOTON: PhotonDeployment = PhotonDeployment {
     redeem_script_hex: MAINNET_V0_REDEEM_SCRIPT_HEX,
     covenant_address: "bitcoincash:rwdzcre3z37a59cwtx420xpwfl3lcfvj30cf7907reuh5txtqhrwqtx8rf5ms",
     proof_rule: ProofRule::Absolute,
+    faster_blocks_height: None,
 };
 
 pub const CHIPNET_PHOTON: PhotonDeployment = PhotonDeployment {
@@ -97,7 +102,35 @@ pub const CHIPNET_PHOTON: PhotonDeployment = PhotonDeployment {
     redeem_script_hex: CHIPNET_REDEEM_SCRIPT_HEX,
     covenant_address: CHIPNET_COVENANT_ADDRESS,
     proof_rule: ProofRule::Positive,
+    faster_blocks_height: Some(CHIPNET_FASTER_BLOCKS_HEIGHT),
 };
+
+/// Chipnet's first 60-tick block: `block_postactivation_height` of the
+/// May 2027 upgrade in BCHN's `getblockchaininfo`.
+pub const CHIPNET_FASTER_BLOCKS_HEIGHT: u32 = 332_451;
+
+// What: the baton age is the spending input's height-based relative lock
+// (BIP68), which Faster Blocks counts in ticks: a lock of n is final once the
+// blocks after the baton add up to 600 * n ticks. Blocks before
+// `faster_blocks_height` count 600 ticks, blocks from it on count 60. The age
+// is the ticks of blocks baton_height+1..=height over 600, which is
+// height - baton_height on a chain without the switch.
+// Why: a block count is up to ten times the age the node accepts, and the
+// node refuses such a claim as non-BIP68-final (Chipnet, baton at 329,956).
+// Look here if: mainnet activates Faster Blocks: set its height on the
+// mainnet deployments.
+pub fn baton_age(height: u32, baton_height: u32, faster_blocks_height: Option<u32>) -> u32 {
+    if baton_height == 0 || height <= baton_height {
+        return 0;
+    }
+    let Some(switch) = faster_blocks_height else {
+        return height - baton_height;
+    };
+    let (first, end) = (u64::from(baton_height) + 1, u64::from(height) + 1);
+    let switch = u64::from(switch).clamp(first, end);
+    let ticks = (switch - first) * 600 + (end - switch) * 60;
+    u32::try_from(ticks / 600).expect("age fits the block count")
+}
 
 impl PhotonDeployment {
     /// Refuses any deployment whose redeem script, P2SH32 lock, or Fulcrum hash disagree.
@@ -416,6 +449,7 @@ pub fn derive_photon_state(
     token_amount: u128,
     height: u32,
     baton_height: u32,
+    faster_blocks_height: Option<u32>,
 ) -> Result<PhotonDerivedState, String> {
     if commitment_hex.len() < 72 || !commitment_hex.len().is_multiple_of(2) {
         return Err("Live PHOTON baton commitment is missing or too short.".into());
@@ -424,11 +458,7 @@ pub fn derive_photon_state(
         return Err("Live PHOTON baton commitment is not hexadecimal.".into());
     }
 
-    let age = if baton_height == 0 {
-        0
-    } else {
-        height.saturating_sub(baton_height)
-    };
+    let age = baton_age(height, baton_height, faster_blocks_height);
     let previous_target = le_hex_to_biguint(&commitment_hex[8..72])?;
     let next_target = previous_target * (BigUint::from(age as u64) + BigUint::from(143u64))
         / BigUint::from(144u64);
@@ -467,6 +497,41 @@ fn biguint_to_le_hex32(value: &BigUint) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baton_age_counts_faster_blocks_ticks() {
+        // Without the switch the age is the block count.
+        assert_eq!(baton_age(1_000, 900, None), 100);
+        assert_eq!(baton_age(1_000, 0, None), 0);
+        assert_eq!(baton_age(900, 1_000, None), 0);
+        // Chipnet, 2026-12-19: the baton from 329,956 at tip 381,243 (51,288
+        // confirmations, 4,424,580 ticks). BCHN took sequence 7373 and
+        // refused 7374 as non-BIP68-final.
+        let chipnet = CHIPNET_PHOTON.faster_blocks_height;
+        assert_eq!(baton_age(381_243, 329_956, chipnet), 7_373);
+        // Before the switch a block is one age unit.
+        let switch = CHIPNET_FASTER_BLOCKS_HEIGHT;
+        assert_eq!(baton_age(switch - 1, switch - 101, chipnet), 100);
+        // The first 60-tick block adds no full unit.
+        assert_eq!(baton_age(switch, switch - 101, chipnet), 100);
+        // Nine more fast blocks make 600 ticks: one unit, not ten.
+        assert_eq!(baton_age(switch + 8, switch - 101, chipnet), 100);
+        assert_eq!(baton_age(switch + 9, switch - 101, chipnet), 101);
+        // A baton after the switch: ten blocks per unit.
+        assert_eq!(baton_age(switch + 14, switch + 5, chipnet), 0);
+        assert_eq!(baton_age(switch + 15, switch + 5, chipnet), 1);
+        // The derived state uses the same age.
+        let commitment = format!("00000000{}00", "11".repeat(31));
+        let state = derive_photon_state(
+            &commitment,
+            2_100_000_000_000_000,
+            381_243,
+            329_956,
+            chipnet,
+        )
+        .unwrap();
+        assert_eq!(state.age, 7_373);
+    }
 
     #[test]
     fn photon_deployments_match_their_redeem_scripts_and_fulcrum_hashes() {
@@ -516,14 +581,14 @@ mod tests {
         // The relaunch's initial baton commitment, published by the author.
         let commitment = "00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000000";
         let unconfirmed =
-            derive_photon_state(commitment, 2_100_000_000_000_000, 971_300, 0).unwrap();
+            derive_photon_state(commitment, 2_100_000_000_000_000, 971_300, 0, None).unwrap();
         assert_eq!(unconfirmed.age, 0);
         assert_eq!(
             unconfirmed.target_le_hex,
             "e2388ee3388ee3388ee3388ee3388ee3388ee3388ee3388ee338fe0000000000"
         );
         let aged =
-            derive_photon_state(commitment, 2_100_000_000_000_000, 971_400, 971_300).unwrap();
+            derive_photon_state(commitment, 2_100_000_000_000_000, 971_400, 971_300, None).unwrap();
         assert_eq!(aged.age, 100);
         assert_eq!(
             aged.target_le_hex,
@@ -535,7 +600,7 @@ mod tests {
     fn photon_target_derivation_preserves_reference_little_endian_math() {
         let previous_target = "ae9b80bd66e57a8a081b68832ee48cf7f1be0d06ab3e33a34c1e61f014000000";
         let commitment = format!("00000000{previous_target}");
-        let state = derive_photon_state(&commitment, 2_100_000_000_000_000, 1_000, 1_000)
+        let state = derive_photon_state(&commitment, 2_100_000_000_000_000, 1_000, 1_000, None)
             .expect("reference-shaped PHOTON state");
 
         assert_eq!(state.age, 0);

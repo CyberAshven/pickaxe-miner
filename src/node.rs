@@ -547,6 +547,7 @@ fn finalize_native_photon_snapshot(
         second_baton.token_amount,
         height,
         second_baton.height,
+        deployment.faster_blocks_height,
     )?;
     let job = LiveJob {
         url: redact_url(url),
