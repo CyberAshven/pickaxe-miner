@@ -504,6 +504,36 @@ fn fetch_native_chain_tip(url: &str) -> Result<(u32, String), String> {
     Ok((height, bestblock))
 }
 
+/// The timestamps of blocks first..=last from the node: `getblockhash` for
+/// the last, then verbose `getblockheader` back along `previousblockhash`,
+/// which every node interface answers.
+fn native_block_times(url: &str, first: u32, last: u32) -> Result<Vec<u32>, String> {
+    let hash = rpc_call(url, "getblockhash", json!([last]))?;
+    let mut hash = hash
+        .as_str()
+        .ok_or("getblockhash returned a non-string result")?
+        .to_owned();
+    let mut times = Vec::with_capacity((last - first + 1) as usize);
+    for height in (first..=last).rev() {
+        let header = rpc_call(url, "getblockheader", json!([hash, true]))?;
+        times.push(
+            header
+                .get("time")
+                .and_then(Value::as_u64)
+                .and_then(|time| u32::try_from(time).ok())
+                .ok_or_else(|| format!("getblockheader omitted the time of block {height}"))?,
+        );
+        if height > first {
+            hash = header
+                .get("previousblockhash")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("getblockheader omitted the parent of block {height}"))?
+                .to_owned();
+        }
+    }
+    Ok(times)
+}
+
 /// Validates and publishes the native PHOTON snapshot.
 fn finalize_native_photon_snapshot(
     url: &str,
@@ -542,12 +572,19 @@ fn finalize_native_photon_snapshot(
         return Err("native PHOTON baton changed during consistency check".into());
     }
 
+    let switch = crate::protocol::faster_blocks_switch(
+        deployment,
+        height,
+        bestblock,
+        crate::live_job::unix_now(),
+        |first, last| native_block_times(url, first, last),
+    )?;
     let derived = derive_photon_state(
         &second_baton.commitment_hex,
         second_baton.token_amount,
         height,
         second_baton.height,
-        deployment.faster_blocks_height,
+        switch,
     )?;
     let job = LiveJob {
         url: redact_url(url),
@@ -3965,6 +4002,35 @@ mod gbt_tests {
     // published).
     // Why: the operator wants Pickaxe proven compatible with Knuth.
     // Look here if: a Knuth release changes what it answers.
+    #[test]
+    fn native_block_times_walk_back_from_the_last_block() {
+        let (url, server) = serve_json_rpc_sequence(vec![
+            ("getblockhash", json!("cc".repeat(32))),
+            (
+                "getblockheader",
+                json!({"time": 1_300, "previousblockhash": "bb".repeat(32)}),
+            ),
+            (
+                "getblockheader",
+                json!({"time": 1_200, "previousblockhash": "aa".repeat(32)}),
+            ),
+            ("getblockheader", json!({"time": 1_100})),
+        ]);
+        assert_eq!(
+            native_block_times(&url, 10, 12),
+            Ok(vec![1_300, 1_200, 1_100])
+        );
+        server.join().unwrap();
+
+        // A header without its parent ends the walk with an error.
+        let (url, server) = serve_json_rpc_sequence(vec![
+            ("getblockhash", json!("cc".repeat(32))),
+            ("getblockheader", json!({"time": 1_300})),
+        ]);
+        assert!(native_block_times(&url, 11, 12).is_err());
+        server.join().unwrap();
+    }
+
     // What: the reads every interface offers, checked live against one
     // node URL (`grpcs://` bchd, `grpc://` or `capnp://` Knuth, or
     // JSON-RPC): the node's report, its tip by height and hash, the tip's

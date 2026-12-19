@@ -72,6 +72,9 @@ pub struct PhotonDeployment {
     /// First block of the chain's Faster Blocks (60-tick) schedule, when
     /// known; see [`baton_age`].
     pub faster_blocks_height: Option<u32>,
+    /// The chain's Faster Blocks activation time (median time past); see
+    /// [`faster_blocks_switch`].
+    pub faster_blocks_activation_time: u32,
 }
 
 pub const MAINNET_PHOTON: PhotonDeployment = PhotonDeployment {
@@ -82,6 +85,7 @@ pub const MAINNET_PHOTON: PhotonDeployment = PhotonDeployment {
     covenant_address: MAINNET_COVENANT_ADDRESS,
     proof_rule: ProofRule::Positive,
     faster_blocks_height: None,
+    faster_blocks_activation_time: MAINNET_FASTER_BLOCKS_ACTIVATION_TIME,
 };
 
 /// Retired mainnet v0 deployment; see [`MAINNET_V0_CATEGORY_HEX`].
@@ -93,6 +97,7 @@ pub const MAINNET_V0_PHOTON: PhotonDeployment = PhotonDeployment {
     covenant_address: "bitcoincash:rwdzcre3z37a59cwtx420xpwfl3lcfvj30cf7907reuh5txtqhrwqtx8rf5ms",
     proof_rule: ProofRule::Absolute,
     faster_blocks_height: None,
+    faster_blocks_activation_time: MAINNET_FASTER_BLOCKS_ACTIVATION_TIME,
 };
 
 pub const CHIPNET_PHOTON: PhotonDeployment = PhotonDeployment {
@@ -103,11 +108,20 @@ pub const CHIPNET_PHOTON: PhotonDeployment = PhotonDeployment {
     covenant_address: CHIPNET_COVENANT_ADDRESS,
     proof_rule: ProofRule::Positive,
     faster_blocks_height: Some(CHIPNET_FASTER_BLOCKS_HEIGHT),
+    faster_blocks_activation_time: CHIPNET_FASTER_BLOCKS_ACTIVATION_TIME,
 };
 
 /// Chipnet's first 60-tick block: `block_postactivation_height` of the
 /// May 2027 upgrade in BCHN's `getblockchaininfo`.
 pub const CHIPNET_FASTER_BLOCKS_HEIGHT: u32 = 332_451;
+/// CHIP-2025-03 activation: 2026-11-15 12:00 UTC on Chipnet, 2027-05-15
+/// 12:00 UTC on mainnet (BCHN `upgrade2027ActivationTime`, Knuth
+/// `bch_cantor_activation_time`).
+pub const CHIPNET_FASTER_BLOCKS_ACTIVATION_TIME: u32 = 1_794_744_000;
+pub const MAINNET_FASTER_BLOCKS_ACTIVATION_TIME: u32 = 1_810_382_400;
+/// Blocks a found switch must lie below the tip before it is remembered:
+/// BCHN finalizes 6000 ticks, 100 blocks of 60 ticks.
+const FASTER_BLOCKS_SETTLED: u32 = 100;
 
 // What: the baton age is the spending input's height-based relative lock
 // (BIP68), which Faster Blocks counts in ticks: a lock of n is final once the
@@ -117,8 +131,7 @@ pub const CHIPNET_FASTER_BLOCKS_HEIGHT: u32 = 332_451;
 // height - baton_height on a chain without the switch.
 // Why: a block count is up to ten times the age the node accepts, and the
 // node refuses such a claim as non-BIP68-final (Chipnet, baton at 329,956).
-// Look here if: mainnet activates Faster Blocks: set its height on the
-// mainnet deployments.
+// Look here if: the switch is wrong; [`faster_blocks_switch`] finds it.
 pub fn baton_age(height: u32, baton_height: u32, faster_blocks_height: Option<u32>) -> u32 {
     if baton_height == 0 || height <= baton_height {
         return 0;
@@ -130,6 +143,116 @@ pub fn baton_age(height: u32, baton_height: u32, faster_blocks_height: Option<u3
     let switch = u64::from(switch).clamp(first, end);
     let ticks = (switch - first) * 600 + (end - switch) * 60;
     u32::try_from(ticks / 600).expect("age fits the block count")
+}
+
+// What: the chain's first 60-tick block, from block timestamps. BCHN
+// (CHIP-2025-03, MR !2184) and Knuth decide it the same way: block h runs at
+// 60 ticks once the median time past of block h - 1 (the median of its 11
+// timestamps) reaches the activation time, and the median time past never
+// falls along a chain. `timestamps(first, last)` gives the times of blocks
+// first..=last: any node (getblockheader) or Fulcrum server
+// (blockchain.block.headers) answers it. The answer is kept for the tip it
+// was read at, and for good once the switch is FASTER_BLOCKS_SETTLED deep.
+// Why: the activation is a time, so its height is known only once the chain
+// passes it; a missed switch makes every claim non-BIP68-final.
+// Look here if: a claim is refused as non-BIP68-final around an activation.
+pub fn faster_blocks_switch(
+    deployment: &PhotonDeployment,
+    tip: u32,
+    tip_hash: &str,
+    now: u64,
+    mut timestamps: impl FnMut(u32, u32) -> Result<Vec<u32>, String>,
+) -> Result<Option<u32>, String> {
+    if deployment.faster_blocks_height.is_some() {
+        return Ok(deployment.faster_blocks_height);
+    }
+    let activation = deployment.faster_blocks_activation_time;
+    // A median time past at the activation needs blocks timed at or after
+    // it, and no block is timed more than two hours past the network clock;
+    // a day leaves room for a host clock that is off.
+    if tip == 0 || now + 86_400 < u64::from(activation) {
+        return Ok(None);
+    }
+    let memory = || {
+        found_switches()
+            .lock()
+            .map_err(|_| "Faster Blocks memory is poisoned")
+    };
+    match memory()?.get(&activation) {
+        Some(FoundSwitch::Settled(switch)) => return Ok(Some(*switch)),
+        Some(FoundSwitch::AtTip { hash, switch }) if hash.eq_ignore_ascii_case(tip_hash) => {
+            return Ok(*switch);
+        }
+        _ => {}
+    }
+    let mut reached = |height: u32| -> Result<bool, String> {
+        let first = height.saturating_sub(10);
+        let mut times = timestamps(first, height)?;
+        if times.len() != (height - first + 1) as usize {
+            return Err(format!(
+                "Faster Blocks: asked for the times of blocks {first}..={height}, got {}",
+                times.len()
+            ));
+        }
+        times.sort_unstable();
+        Ok(times[times.len() / 2] >= activation)
+    };
+    // Block tip is fast when block tip - 1 reached the activation.
+    let switch = if !reached(tip - 1)? {
+        None
+    } else {
+        // Step down in doubling strides to a block below the activation,
+        // then halve the gap to the first block that reached it.
+        let (mut below, mut high, mut stride) = (None, tip - 1, 1u32);
+        while high > 0 {
+            let probe = high.saturating_sub(stride);
+            if !reached(probe)? {
+                below = Some(probe);
+                break;
+            }
+            high = probe;
+            stride = stride.saturating_mul(2);
+        }
+        match below {
+            // Even block 0 reached it: every block is fast.
+            None => Some(1),
+            Some(mut low) => {
+                while high - low > 1 {
+                    let middle = low + (high - low) / 2;
+                    if reached(middle)? {
+                        high = middle;
+                    } else {
+                        low = middle;
+                    }
+                }
+                Some(high + 1)
+            }
+        }
+    };
+    let found = match switch {
+        Some(switch) if tip - (switch - 1) >= FASTER_BLOCKS_SETTLED => FoundSwitch::Settled(switch),
+        _ => FoundSwitch::AtTip {
+            hash: tip_hash.to_owned(),
+            switch,
+        },
+    };
+    memory()?.insert(activation, found);
+    Ok(switch)
+}
+
+/// What [`faster_blocks_switch`] last found for an activation time.
+enum FoundSwitch {
+    /// Deep enough below the tip not to move.
+    Settled(u32),
+    /// Good while the tip stays `hash`.
+    AtTip { hash: String, switch: Option<u32> },
+}
+
+fn found_switches() -> &'static std::sync::Mutex<std::collections::HashMap<u32, FoundSwitch>> {
+    static FOUND: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u32, FoundSwitch>>,
+    > = std::sync::OnceLock::new();
+    FOUND.get_or_init(Default::default)
 }
 
 impl PhotonDeployment {
@@ -497,6 +620,113 @@ fn biguint_to_le_hex32(value: &BigUint) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deployment whose chain switches when the median time past reaches
+    /// `activation`; each test uses its own time, so what one test leaves in
+    /// the switch memory cannot answer another.
+    fn switching(activation: u32) -> PhotonDeployment {
+        PhotonDeployment {
+            faster_blocks_height: None,
+            faster_blocks_activation_time: activation,
+            ..MAINNET_PHOTON
+        }
+    }
+
+    /// Block h is timed 1000 * h, so its median time past is 1000 * (h - 5)
+    /// from height 10 on.
+    fn chain_times(first: u32, last: u32) -> Result<Vec<u32>, String> {
+        Ok((first..=last).map(|height| 1_000 * height).collect())
+    }
+
+    fn unread(_: u32, _: u32) -> Result<Vec<u32>, String> {
+        panic!("no timestamp needed")
+    }
+
+    #[test]
+    fn faster_blocks_switch_follows_the_median_time_past() {
+        // A known switch needs no timestamps.
+        assert_eq!(
+            faster_blocks_switch(&CHIPNET_PHOTON, 400_000, "aa", 0, unread),
+            Ok(Some(CHIPNET_FASTER_BLOCKS_HEIGHT))
+        );
+        // More than a day before the activation by the clock, nothing is
+        // read; a second later the chain is asked.
+        let deployment = switching(1_086_500);
+        assert_eq!(
+            faster_blocks_switch(&deployment, 2_000, "aa", 1_000_099, unread),
+            Ok(None)
+        );
+        assert_eq!(
+            faster_blocks_switch(&deployment, 2_000, "aa", 1_000_100, chain_times),
+            Ok(Some(1_093))
+        );
+        // Block 1005 is the first whose median time past (1_000_000) reaches
+        // 1_000_000, so block 1006 is the first fast one.
+        let deployment = switching(1_000_000);
+        let switch =
+            |tip, hash: &str| faster_blocks_switch(&deployment, tip, hash, 1_000_000, chain_times);
+        assert_eq!(switch(1_005, "05"), Ok(None));
+        assert_eq!(switch(1_006, "06"), Ok(Some(1_006)));
+        assert_eq!(switch(1_007, "07"), Ok(Some(1_006)));
+        assert_eq!(switch(1_050, "50"), Ok(Some(1_006)));
+        // The same tip is answered from memory, another tip is read again.
+        assert_eq!(
+            faster_blocks_switch(&deployment, 1_050, "50", 1_000_000, unread),
+            Ok(Some(1_006))
+        );
+        assert_eq!(
+            faster_blocks_switch(&deployment, 1_005, "05b", 1_000_000, chain_times),
+            Ok(None)
+        );
+        assert_eq!(
+            faster_blocks_switch(&deployment, 1_005, "05b", 1_000_000, unread),
+            Ok(None)
+        );
+        // Block 0 reaching the activation makes every block fast.
+        assert_eq!(
+            faster_blocks_switch(&switching(0), 50, "aa", 0, chain_times),
+            Ok(Some(1))
+        );
+        // A short answer is an error, not a guess.
+        assert!(
+            faster_blocks_switch(&switching(3_000_000), 50, "aa", u64::MAX / 2, |_, _| Ok(
+                vec![1]
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn faster_blocks_switch_is_remembered_once_settled() {
+        // The switch is block 2006; block 2005 is the last 600-tick one.
+        let deployment = switching(2_000_000);
+        let reads = std::cell::Cell::new(0);
+        let counted = |first, last| {
+            reads.set(reads.get() + 1);
+            chain_times(first, last)
+        };
+        // 99 blocks above block 2005: kept only for that tip.
+        assert_eq!(
+            faster_blocks_switch(&deployment, 2_104, "a", 2_000_000, counted),
+            Ok(Some(2_006))
+        );
+        let first = reads.get();
+        assert!(first > 0);
+        assert_eq!(
+            faster_blocks_switch(&deployment, 2_104, "b", 2_000_000, counted),
+            Ok(Some(2_006))
+        );
+        assert_eq!(reads.get(), 2 * first);
+        // 100 blocks above it: kept for every tip.
+        assert_eq!(
+            faster_blocks_switch(&deployment, 2_105, "c", 2_000_000, chain_times),
+            Ok(Some(2_006))
+        );
+        assert_eq!(
+            faster_blocks_switch(&deployment, 2_500, "d", 2_000_000, unread),
+            Ok(Some(2_006))
+        );
+    }
 
     #[test]
     fn baton_age_counts_faster_blocks_ticks() {

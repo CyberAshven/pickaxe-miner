@@ -547,6 +547,33 @@ impl ElectrumSession {
         if !job.tip_hash.eq_ignore_ascii_case(&tip_hash) {
             return Err("Fulcrum PHOTON snapshot tip identity is inconsistent".into());
         }
+        let switch = crate::protocol::faster_blocks_switch(
+            self.deployment,
+            job.height,
+            &tip_hash,
+            crate::live_job::unix_now(),
+            |first, last| {
+                let reply =
+                    self.rpc("blockchain.block.headers", json!([first, last - first + 1]))?;
+                // Protocol 1.4 joins the headers in "hex"; 1.6 lists them.
+                let joined = match (reply.get("hex"), reply.get("headers")) {
+                    (Some(Value::String(hex)), _) => hex.clone(),
+                    (_, Some(Value::Array(list))) => list
+                        .iter()
+                        .map(|header| {
+                            header
+                                .as_str()
+                                .ok_or("blockchain.block.headers listed a non-string header")
+                        })
+                        .collect::<Result<String, _>>()?,
+                    _ => return Err("blockchain.block.headers returned no headers".into()),
+                };
+                crate::live_job::raw_header_times(&joined)
+            },
+        )?;
+        if switch != self.deployment.faster_blocks_height {
+            crate::live_job::apply_faster_blocks(&mut job, switch)?;
+        }
         job.relay_fee_sats_per_kb = self.fee_policy.map_or(1_000, |(_, fee)| fee);
         Ok(LiveStateSnapshot { tip_hash, job })
     }

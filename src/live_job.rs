@@ -62,6 +62,49 @@ impl LiveJob {
     }
 }
 
+/// Seconds since the Unix epoch, for the Faster Blocks clock check. Tests
+/// see the epoch itself, before every activation, so a fixture chain is
+/// never asked for timestamps whatever the date the tests run on.
+pub(crate) fn unix_now() -> u64 {
+    if cfg!(test) {
+        return 0;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// The timestamps (bytes 68..72) of raw 80-byte headers laid end to end.
+pub(crate) fn raw_header_times(headers_hex: &str) -> Result<Vec<u32>, String> {
+    let headers = hex::decode(headers_hex).map_err(|error| format!("block headers: {error}"))?;
+    let (whole, rest) = headers.as_chunks::<80>();
+    if whole.is_empty() || !rest.is_empty() {
+        return Err(format!(
+            "block headers have {} bytes, not a multiple of 80",
+            headers.len()
+        ));
+    }
+    Ok(whole
+        .iter()
+        .map(|header| u32::from_le_bytes([header[68], header[69], header[70], header[71]]))
+        .collect())
+}
+
+/// Recomputes a job's age, target and reward for a Faster Blocks switch.
+pub(crate) fn apply_faster_blocks(job: &mut LiveJob, switch: Option<u32>) -> Result<(), String> {
+    let derived = derive_photon_state(
+        &job.commitment_hex,
+        job.token_amount,
+        job.height,
+        job.baton_height,
+        switch,
+    )?;
+    job.age = derived.age;
+    job.target_le_hex = derived.target_le_hex;
+    job.reward_raw = derived.reward_raw;
+    Ok(())
+}
+
 pub(crate) fn fulcrum_header_height(header: &Value) -> Result<u32, String> {
     header
         .get("height")
@@ -224,4 +267,24 @@ pub(crate) fn live_job_from_fulcrum_values_for_deployment(
         target_le_hex: derived.target_le_hex,
         reward_raw: derived.reward_raw,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_header_times_read_the_timestamp_fields() {
+        // The genesis block, timed 2009-01-03 18:15:05 UTC.
+        let genesis = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c";
+        assert_eq!(raw_header_times(genesis), Ok(vec![1_231_006_505]));
+        assert_eq!(
+            raw_header_times(&genesis.repeat(2)),
+            Ok(vec![1_231_006_505; 2])
+        );
+        assert!(raw_header_times(&genesis[..158]).is_err());
+        assert!(raw_header_times(&format!("{genesis}00")).is_err());
+        assert!(raw_header_times("").is_err());
+        assert!(raw_header_times("zz").is_err());
+    }
 }
