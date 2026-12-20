@@ -125,6 +125,9 @@ pub struct ServerOptions {
     /// Declaration); `None` mines the pool's own jobs.
     pub job_declaration: Option<crate::config::SavedDeclaration>,
     pub p2pool_prepare_api: Option<String>,
+    /// The pool's second node, `stratum2+tcp://HOST:PORT/KEY`, which checks
+    /// each payout answer the pool gives declared jobs; `None` checks none.
+    pub jd_verify_node: Option<String>,
     /// The Job Declaration modes an ASIC pool accepts; `None` accepts none.
     pub accept_job_declaration: Option<crate::config::SavedAccept>,
     /// Pools solo mining falls back on while the node gives no work, each a
@@ -155,6 +158,7 @@ impl Default for ServerOptions {
             template_port: None,
             job_declaration: None,
             p2pool_prepare_api: None,
+            jd_verify_node: None,
             accept_job_declaration: None,
             fallback_pools: Vec::new(),
             asic_token: None,
@@ -427,6 +431,11 @@ pub fn asic_serve_command(
         template_provider: Vec::new(),
         p2pool_prepare_api: options.p2pool_prepare_api.clone().filter(|_| {
             matches!(server, ServerSetup::JoinP2Pool { .. }) && options.job_declaration.is_some()
+        }),
+        // A pool's second node checks the pool's payout answers; P2Pool
+        // prepares its payouts over HTTP instead.
+        jd_verify_node: options.jd_verify_node.clone().filter(|_| {
+            matches!(server, ServerSetup::JoinPool { .. }) && options.job_declaration.is_some()
         }),
         // P2Pool's screens: a joined P2Pool node's API follows from its
         // address (see `p2pool_screens_api`).
@@ -916,6 +925,8 @@ enum SettingsRow {
     PoolAddress,
     PoolKey,
     P2PoolApi,
+    /// Join a pool's second node, which checks the pool's payouts.
+    VerifyNode,
     PoolFee,
     FeeFrom,
     FeeAddress,
@@ -982,6 +993,7 @@ enum TextField {
     PoolAddress,
     PoolKey,
     P2PoolApi,
+    VerifyNode,
     FeeAddress,
     PoolName,
     /// The Advanced section's text rows.
@@ -1075,6 +1087,8 @@ struct SetupFlow {
     /// Join a pool's Job Declaration; `None` is off.
     job_declaration: Option<crate::config::SavedDeclaration>,
     p2pool_prepare_api: String,
+    /// Empty: no second node checks the pool's payouts.
+    jd_verify_node: String,
     /// With P2Pool as the pool type, run your own P2Pool node
     /// with your node (true) or join someone's P2Pool node (false).
     own_p2pool: bool,
@@ -1366,6 +1380,7 @@ impl SetupFlow {
             pool_user: String::new(),
             job_declaration: None,
             p2pool_prepare_api: String::new(),
+            jd_verify_node: String::new(),
             own_p2pool: false,
             accept_jd: None,
             fallback_pools: Vec::new(),
@@ -2644,6 +2659,7 @@ impl SetupFlow {
                 [SettingsRow::Backups, SettingsRow::PoolUser]
                     .into_iter()
                     .chain(self.job_declaration.map(|_| SettingsRow::NodeZmq))
+                    .chain(self.job_declaration.map(|_| SettingsRow::VerifyNode))
                     .chain([
                         SettingsRow::Donation,
                         SettingsRow::StartDifficulty,
@@ -2794,6 +2810,11 @@ impl SetupFlow {
                 !v.is_empty()
                     && self.pool_kind == PoolKind::P2PoolV2
                     && !self.own_p2pool
+                    && self.job_declaration.is_some()
+            }),
+            jd_verify_node: Some(self.jd_verify_node.trim().to_owned()).filter(|v| {
+                !v.is_empty()
+                    && self.pool_kind != PoolKind::P2PoolV2
                     && self.job_declaration.is_some()
             }),
             accept_job_declaration: self.accept_jd,
@@ -3153,6 +3174,10 @@ impl SetupFlow {
                 .p2pool_prepare_api
                 .clone()
                 .filter(|_| mode == SavedMode::AsicJoin),
+            jd_verify_node: options
+                .jd_verify_node
+                .clone()
+                .filter(|_| mode == SavedMode::AsicJoin),
             accept_job_declaration: None,
             fallback_pools: Vec::new(),
             asic_token: None,
@@ -3303,6 +3328,7 @@ impl SetupFlow {
         self.pool_user.clear();
         self.job_declaration = None;
         self.p2pool_prepare_api.clear();
+        self.jd_verify_node.clear();
         self.accept_jd = None;
         self.fallback_pools.clear();
         self.asic_target = 0;
@@ -3350,6 +3376,7 @@ impl SetupFlow {
         self.pool_user = server.pool_user.clone().unwrap_or_default();
         self.job_declaration = server.job_declaration;
         self.p2pool_prepare_api = server.p2pool_prepare_api.clone().unwrap_or_default();
+        self.jd_verify_node = server.jd_verify_node.clone().unwrap_or_default();
         self.accept_jd = server.accept_job_declaration;
         self.fallback_pools = server.fallback_pools.clone();
         self.node_zmq = server.node_zmq.clone().unwrap_or_default();
@@ -4278,6 +4305,9 @@ impl SetupFlow {
                 SettingsRow::P2PoolApi => {
                     self.begin_edit(TextField::P2PoolApi, self.p2pool_prepare_api.clone())
                 }
+                SettingsRow::VerifyNode => {
+                    self.begin_edit(TextField::VerifyNode, self.jd_verify_node.clone())
+                }
                 SettingsRow::FeeAddress => {
                     let value = self.pool_fee_address.clone();
                     self.begin_edit(TextField::FeeAddress, value);
@@ -4803,6 +4833,14 @@ impl SetupFlow {
             TextField::P2PoolApi => {
                 crate::config::validate_p2pool_preparation_url(&value)?;
                 self.p2pool_prepare_api = value;
+                Ok(String::new())
+            }
+            // Empty clears it: no second node checks the payouts.
+            TextField::VerifyNode => {
+                if !value.is_empty() {
+                    crate::config::validate_verify_node(&value)?;
+                }
+                self.jd_verify_node = value;
                 Ok(String::new())
             }
             TextField::FeeAddress => {
@@ -7235,6 +7273,7 @@ fn settings_kind(state: &SetupFlow, row: SettingsRow) -> ItemKind {
         SettingsRow::PoolAddress
         | SettingsRow::PoolKey
         | SettingsRow::P2PoolApi
+        | SettingsRow::VerifyNode
         | SettingsRow::FeeAddress
         | SettingsRow::PoolName
         | SettingsRow::Sv1Port
@@ -7416,6 +7455,16 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
                 TextField::P2PoolApi,
                 &state.p2pool_prepare_api,
                 "HTTPS URL of the node's /jd_prepare",
+            ),
+            "[Enter]",
+        ),
+        SettingsRow::VerifyNode => (
+            "Verifying node",
+            edit_value(
+                state,
+                TextField::VerifyNode,
+                &state.jd_verify_node,
+                "off; or the pool's second node, stratum2+tcp://HOST:PORT/KEY",
             ),
             "[Enter]",
         ),

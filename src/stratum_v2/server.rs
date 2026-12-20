@@ -2324,9 +2324,11 @@ fn serve_declarator(
     receiver: &mut Receiver,
     first: stratum_core::codec_sv2::SerializedFrame,
     declarator: &Declarator,
+    peer: &str,
     shared: &Shared,
 ) -> Result<(), String> {
     let mut session = DeclaratorSession::new(declarator);
+    session.set_peer(peer.to_owned());
     let result = (|| {
         let mut next = Some(first);
         let mut raised = false;
@@ -2365,9 +2367,9 @@ fn serve_declarator(
             // Requested Payout Outputs (0x5052): PayoutOutputsStale once
             // the pool's donation or fee changes (`DeclaratorSession::poll`).
             responses.frames.extend(session.poll(declarator)?.frames);
-            // A Full-Template session's frames may take 16 MiB
-            // (`Limits::JD`); a Coinbase-only one keeps a device's limits.
-            if session.full_template() && !raised {
+            // A session that declares templates or negotiates 0x4C54 may take
+            // 16 MiB frames (`Limits::JD`).
+            if (session.full_template() || session.large_templates()) && !raised {
                 sender.set_limits(Limits::JD);
                 receiver.set_limits(Limits::JD);
                 raised = true;
@@ -2422,6 +2424,10 @@ fn serve_device(
     device: u64,
     served: &mut Served,
 ) -> Result<(), String> {
+    let peer = stream
+        .peer_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "unknown".to_owned());
     let session = Session::accept(stream, &public, &config.authority_secret)?;
     let (mut sender, mut receiver) = session.split();
     let result = (|| {
@@ -2431,6 +2437,7 @@ fn serve_device(
             rand::random(),
             config.share_target,
         )?;
+        mining.set_peer(peer.clone());
         mining.set_public(config.public.clone());
         mining.set_host(config.host.map(crate::donation::host::HostFee::address));
         mining.set_declarator(config.declarator.clone());
@@ -2454,6 +2461,7 @@ fn serve_device(
         let mut availability = JobAvailability::new(phase);
         let mut accepted = 0u64;
         let mut rejected = 0u64;
+        let mut raised = false;
         while !shared.stop.load(Ordering::Relaxed) {
             let current_job = || {
                 shared
@@ -2543,7 +2551,14 @@ fn serve_device(
                         stats.device_stats.forget(device);
                         stats.jd_server.get_or_insert_with(Default::default).clients += 1;
                     }
-                    return serve_declarator(&mut sender, &mut receiver, frame, declarator, shared);
+                    return serve_declarator(
+                        &mut sender,
+                        &mut receiver,
+                        frame,
+                        declarator,
+                        &peer,
+                        shared,
+                    );
                 }
                 // A node failure or tip change may have occurred while waiting
                 // for a device frame; resample before validating that frame.
@@ -2564,6 +2579,11 @@ fn serve_device(
                     .as_secs();
                 let now = u32::try_from(now).map_err(|_| "system time exceeds header range")?;
                 let responses = mining.receive(frame, now)?;
+                if mining.large_templates() && !raised {
+                    sender.set_limits(Limits::JD);
+                    receiver.set_limits(Limits::JD);
+                    raised = true;
+                }
                 // Validated BCH work repays the original job's quota.
                 if config.token_donation.is_none() {
                     if let Some((target, payout)) = responses.accepted_work {
@@ -2817,6 +2837,9 @@ fn serve_device(
                 // acknowledged share missing from the dashboard snapshot.
                 for frame in responses.frames {
                     sender.send(frame)?;
+                }
+                if responses.close {
+                    break;
                 }
             }
         }

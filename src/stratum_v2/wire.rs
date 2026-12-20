@@ -6,6 +6,13 @@ use super::{
         share_work, Channel, ChannelKind, Job, Share, TokenWin, ValidatedShare,
         DEVICE_EXTRANONCE_SIZE, VERSION_ROLLING_MASK,
     },
+    chunks::{self, Sequences},
+    extensions::{
+        format_extensions, negotiation_answer, requirement_refusal, ungranted, ExtensionMessage,
+        NewExtendedMiningJobCoinbaseSuffix, RequestExtensions, SetCustomMiningJobCoinbaseOutputs,
+        CORE_FIELD_MAX, LARGE_TEMPLATES, NEGOTIATION, REQUEST_EXTENSIONS,
+        SET_CUSTOM_MINING_JOB_COINBASE_OUTPUTS, WORKER_HASHRATE,
+    },
     jd::{
         codec::parse_outputs,
         server::{Custom, Declarator},
@@ -13,7 +20,7 @@ use super::{
         ForwardShare, COMPACT_DEVICE_EXTRANONCE, CUSTOM_JOB_BIT, JD_ROLLABLE,
     },
     telemetry::ShareEvent,
-    template::{meets_target, BchTemplate, CoinbaseParts, Hash},
+    template::{meets_target, BchTemplate, CoinbaseParts, Hash, MAX_TX_SIZE},
 };
 use crate::config::MiningNetwork;
 use crate::donation::bch::BchPayout;
@@ -116,6 +123,11 @@ pub struct MiningSession {
     /// The client was granted Worker-Specific Hashrate Tracking (0x0002):
     /// its extended shares may name their worker.
     worker_hashrate: bool,
+    /// The client was granted BCH Large Templates (0x4C54): custom-job
+    /// outputs and extended-job suffixes may exceed 65,535 bytes via 0x06/0x07.
+    large_templates: bool,
+    custom_outputs: Sequences<(u32, u32)>,
+    peer: Option<String>,
     /// Leaf log lines (JSON) for jobs on a public
     /// pool's standard channels, taken by the server for its leaf log.
     pub leaf_log: Vec<String>,
@@ -124,6 +136,7 @@ pub struct MiningSession {
 #[derive(Default)]
 pub struct Responses {
     pub frames: Vec<SerializedFrame>,
+    pub close: bool,
     pub blocks: Vec<ValidatedShare>,
     /// Accepted shares that win merge-mined tokens, whether or
     /// not they are also blocks.
@@ -186,8 +199,24 @@ impl MiningSession {
             donation_share: None,
             merge_disclosure: false,
             worker_hashrate: false,
+            large_templates: false,
+            custom_outputs: Sequences::new(Some(8)),
+            peer: None,
             leaf_log: Vec::new(),
         })
+    }
+
+    pub fn set_peer(&mut self, peer: String) {
+        self.peer = Some(peer);
+    }
+
+    fn peer_label(&self) -> &str {
+        self.peer.as_deref().unwrap_or("unknown")
+    }
+
+    /// Whether the client negotiated 0x4C54 (its frames may then take 16 MiB).
+    pub fn large_templates(&self) -> bool {
+        self.large_templates
     }
 
     // Disclosure to miners
@@ -454,7 +483,7 @@ impl MiningSession {
                 immediates.insert(channel.id, immediate);
                 continue;
             }
-            frames.extend(job_frames(channel, immediate)?);
+            frames.extend(job_frames(channel, immediate, self.large_templates)?);
         }
         for (group, members) in self
             .groups
@@ -466,6 +495,7 @@ impl MiningSession {
                 &members.members,
                 &self.channels,
                 &immediates,
+                self.large_templates,
             )?);
         }
         // Each channel's leaves after its job.
@@ -513,7 +543,7 @@ impl MiningSession {
             if let Some(reason) = channel.take_token_refusal() {
                 self.token_refusal = Some(reason);
             }
-            frames.extend(job_frames(channel, true)?);
+            frames.extend(job_frames(channel, true, self.large_templates)?);
             retargeted.push(channel.id);
         }
         // Each new job's leaves.
@@ -525,45 +555,86 @@ impl MiningSession {
 
     pub fn receive(&mut self, mut frame: SerializedFrame, now: u32) -> Result<Responses, String> {
         let header = frame.header();
-        // The extensions negotiation (type 0x0001).
-        // What: RequestExtensions after setup grants the merge-mining
-        // disclosure (0x4D4D) and Worker-Specific Hashrate Tracking (0x0002)
-        // when asked, in the order asked; a request for neither gets
-        // RequestExtensions.Error naming what was asked and requiring
-        // nothing. Every other extension frame (an extension this server
-        // does not implement or did not grant, or 0x0001 with the channel
-        // bit) is discarded.
-        // Why: sv2-spec 3.2.1 has a receiver ignore extension messages it
-        // does not know; Knuth answers and discards the same way, so a
-        // Knuth or SRI proxy that asks for 0x0002 keeps its connection.
-        // Look here if: a client that negotiates extensions is closed, or a
-        // worker name is read without the grant.
+        // The extensions negotiation (type 0x0001) and BCH extensions (0x4C54,
+        // 0x4D4D, 0x5052). CHIP Handshake Rules rule 5 closes the connection on
+        // any frame of an ungranted BCH extension while discarding truly unknown
+        // non-BCH extensions and 0x0001 with the channel bit.
         let extension = header.ext_type_without_channel_msg();
         if extension != 0 {
-            use super::extensions::{
-                negotiation_answer, ExtensionMessage, RequestExtensions, NEGOTIATION,
-                REQUEST_EXTENSIONS, WORKER_HASHRATE,
-            };
             use super::merge::disclosure::EXTENSION as DISCLOSURE;
-            if extension != NEGOTIATION
-                || header.msg_type() != REQUEST_EXTENSIONS
-                || header.channel_msg()
+            if extension == NEGOTIATION
+                && header.msg_type() == REQUEST_EXTENSIONS
+                && !header.channel_msg()
             {
+                if self.setup_flags.is_none() {
+                    return Err("extensions requested before setup".into());
+                }
+                let request = RequestExtensions::decode(frame.payload())
+                    .ok_or("malformed extensions request")?;
+                let supported = |ext| matches!(ext, DISCLOSURE | WORKER_HASHRATE | LARGE_TEMPLATES);
+                if self.work_selection
+                    && !self.large_templates
+                    && !request.requested.contains(&LARGE_TEMPLATES)
+                {
+                    eprintln!(
+                        "Warning: SV2 mining server refused {}: RequestExtensions (work selection) did not include 0x4C54 (requested: {})",
+                        self.peer_label(),
+                        format_extensions(&request.requested)
+                    );
+                    return Ok(Responses {
+                        frames: vec![requirement_refusal(
+                            request.request_id,
+                            &request.requested,
+                            supported,
+                            LARGE_TEMPLATES,
+                        )?],
+                        close: true,
+                        ..Responses::default()
+                    });
+                }
+                self.merge_disclosure |= request.requested.contains(&DISCLOSURE);
+                self.worker_hashrate |= request.requested.contains(&WORKER_HASHRATE);
+                self.large_templates |= request.requested.contains(&LARGE_TEMPLATES);
+                return Ok(Responses {
+                    frames: vec![negotiation_answer(&request, supported)?],
+                    ..Responses::default()
+                });
+            }
+            if ungranted(extension, |ext| {
+                (ext == LARGE_TEMPLATES && self.large_templates)
+                    || (ext == DISCLOSURE && self.merge_disclosure)
+            }) {
+                return Err("client sent a frame of an extension it was not granted".into());
+            }
+            if extension == LARGE_TEMPLATES {
+                if header.msg_type() != SET_CUSTOM_MINING_JOB_COINBASE_OUTPUTS
+                    || !header.channel_msg()
+                {
+                    return Err("unexpected large templates message on mining connection".into());
+                }
+                let chunk = SetCustomMiningJobCoinbaseOutputs::decode(frame.payload())
+                    .ok_or("malformed SetCustomMiningJob.CoinbaseOutputs")?;
+                // CHIP 0x06 rule 3: Standard Channel must close the connection.
+                if !self
+                    .channels
+                    .get(&chunk.channel_id)
+                    .is_some_and(|channel| channel.kind == ChannelKind::Extended)
+                {
+                    return Err(
+                        "SetCustomMiningJob.CoinbaseOutputs for non-extended channel".into(),
+                    );
+                }
+                self.custom_outputs
+                    .chunk(
+                        (chunk.channel_id, chunk.request_id),
+                        &chunk.chunk,
+                        MAX_TX_SIZE,
+                        0,
+                    )
+                    .map_err(|error| format!("client sent {error}"))?;
                 return Ok(Responses::default());
             }
-            if self.setup_flags.is_none() {
-                return Err("extensions requested before setup".into());
-            }
-            let request =
-                RequestExtensions::decode(frame.payload()).ok_or("malformed extensions request")?;
-            self.merge_disclosure |= request.requested.contains(&DISCLOSURE);
-            self.worker_hashrate |= request.requested.contains(&WORKER_HASHRATE);
-            return Ok(Responses {
-                frames: vec![negotiation_answer(&request, |extension| {
-                    matches!(extension, DISCLOSURE | WORKER_HASHRATE)
-                })?],
-                ..Responses::default()
-            });
+            return Ok(Responses::default());
         }
         let mut frames = Vec::new();
         let mut blocks = Vec::new();
@@ -848,7 +919,26 @@ impl MiningSession {
             // shares are credited to the wrong job.
             Mining::SetCustomMiningJob(request) => {
                 let (channel_id, request_id) = (request.channel_id, request.request_id);
-                let outcome = self.custom_job(&request, now);
+                if self.work_selection && !self.large_templates {
+                    eprintln!(
+                        "Warning: SV2 mining server refused {}: sent SetCustomMiningJob before negotiating 0x4C54",
+                        self.peer_label()
+                    );
+                    return Ok(Responses {
+                        frames: vec![requirement_refusal(0, &[], |_| false, LARGE_TEMPLATES)?],
+                        close: true,
+                        ..Responses::default()
+                    });
+                }
+                let outputs = self
+                    .custom_outputs
+                    .end(
+                        (channel_id, request_id),
+                        request.coinbase_tx_outputs.as_ref(),
+                        MAX_TX_SIZE,
+                    )
+                    .map_err(|error| format!("client sent {error}"))?;
+                let outcome = self.custom_job(&request, &outputs, now);
                 custom_job = Some(outcome.map(|_| ()));
                 frames.push(match outcome {
                     Ok(job_id) => mining(Mining::SetCustomMiningJobSuccess(
@@ -871,6 +961,7 @@ impl MiningSession {
         }
         Ok(Responses {
             frames,
+            close: false,
             blocks,
             token_wins,
             share_event,
@@ -884,7 +975,12 @@ impl MiningSession {
 
     /// The checks of a Coinbase-only custom job, in the order of
     /// their error codes, and the job id of one that passes.
-    fn custom_job(&mut self, request: &SetCustomMiningJob, now: u32) -> Result<u32, &'static str> {
+    fn custom_job(
+        &mut self,
+        request: &SetCustomMiningJob,
+        outputs: &[u8],
+        now: u32,
+    ) -> Result<u32, &'static str> {
         let declarator = self
             .declarator
             .clone()
@@ -909,7 +1005,7 @@ impl MiningSession {
         // A declared job's token (Full-Template) says so; the token book
         // checks the flag is the token's own.
         if PxToken::decode(request.token.as_ref()).is_some_and(|token| token.declared) {
-            return self.declared_job(request, now, &declarator, &payout, &context);
+            return self.declared_job(request, outputs, now, &declarator, &payout, &context);
         }
         if request.prev_hash.as_ref() != context.previous_hash.as_slice() {
             return Err("stale-chain-tip");
@@ -920,7 +1016,9 @@ impl MiningSession {
         if (request.version ^ context.version) & !VERSION_ROLLING_MASK != 0 {
             return Err("invalid-version");
         }
-        if request.ntime_start < context.min_time || request.ntime_start > now.saturating_add(600) {
+        if request.ntime_start < context.min_time
+            || request.ntime_start > context.max_block_time(self.network, now)
+        {
             return Err("invalid-ntime-start");
         }
         // On Chipnet, the bits its start time needs: not normal
@@ -940,7 +1038,6 @@ impl MiningSession {
         if !matches!(request.coinbase_tx_version, 1 | 2) {
             return Err("invalid-coinbase-tx-version");
         }
-        let outputs = request.coinbase_tx_outputs.as_ref();
         let mut head = request.coinbase_tx_version.to_le_bytes().to_vec();
         head.push(1);
         head.extend_from_slice(&[0; 32]);
@@ -950,7 +1047,8 @@ impl MiningSession {
         let mut suffix = request.coinbase_tx_input_n_sequence.to_le_bytes().to_vec();
         suffix.extend_from_slice(outputs);
         suffix.extend_from_slice(&request.coinbase_tx_locktime.to_le_bytes());
-        if head.len() + extranonce + suffix.len() < 65 {
+        let whole_coinbase = head.len() + extranonce + suffix.len();
+        if whole_coinbase < 65 || whole_coinbase as u64 > MAX_TX_SIZE {
             return Err("invalid-coinbase-tx");
         }
         let merkle_path = request
@@ -1017,6 +1115,7 @@ impl MiningSession {
     fn declared_job(
         &mut self,
         request: &SetCustomMiningJob,
+        outputs: &[u8],
         now: u32,
         declarator: &Declarator,
         payout: &str,
@@ -1039,7 +1138,9 @@ impl MiningSession {
         if (request.version ^ template.version) & !VERSION_ROLLING_MASK != 0 {
             return Err("invalid-version");
         }
-        if request.ntime_start < context.min_time || request.ntime_start > now.saturating_add(600) {
+        if request.ntime_start < context.min_time
+            || request.ntime_start > context.max_block_time(self.network, now)
+        {
             return Err("invalid-ntime-start");
         }
         // The bits its start time needs, as above.
@@ -1056,7 +1157,7 @@ impl MiningSession {
         if request.coinbase_tx_input_n_sequence != shape.sequence {
             return Err("invalid-coinbase-tx-input-n-sequence");
         }
-        if request.coinbase_tx_outputs.as_ref() != shape.outputs_bytes.as_slice() {
+        if outputs != shape.outputs_bytes.as_slice() {
             return Err("invalid-coinbase-tx-outputs");
         }
         if request.coinbase_tx_locktime != shape.locktime {
@@ -1337,7 +1438,7 @@ impl MiningSession {
                 },
             ))?,
         }];
-        frames.extend(job_frames(&channel, false)?);
+        frames.extend(job_frames(&channel, false, self.large_templates)?);
         self.maximum_targets.insert(channel.id, maximum);
         let id = channel.id;
         self.channels.insert(channel.id, channel);
@@ -1459,9 +1560,13 @@ impl MiningSession {
     }
 }
 
-fn job_frames(channel: &Channel, immediate: bool) -> Result<Vec<SerializedFrame>, String> {
+fn job_frames(
+    channel: &Channel,
+    immediate: bool,
+    large_templates: bool,
+) -> Result<Vec<SerializedFrame>, String> {
     let job = channel.job().ok_or("channel has no job")?;
-    frames_for(channel.id, channel.kind, job, immediate)
+    frames_for(channel.id, channel.kind, job, immediate, large_templates)
 }
 
 /// One job frame for a group's members when they hold the same
@@ -1472,6 +1577,7 @@ fn group_frames(
     members: &BTreeSet<u32>,
     channels: &BTreeMap<u32, Channel>,
     immediates: &BTreeMap<u32, bool>,
+    large_templates: bool,
 ) -> Result<Vec<SerializedFrame>, String> {
     let members: Vec<&Channel> = members.iter().filter_map(|id| channels.get(id)).collect();
     let first = members
@@ -1492,7 +1598,7 @@ fn group_frames(
     if !shared {
         let mut frames = Vec::new();
         for channel in members {
-            frames.extend(job_frames(channel, immediate(channel))?);
+            frames.extend(job_frames(channel, immediate(channel), large_templates)?);
         }
         return Ok(frames);
     }
@@ -1501,6 +1607,7 @@ fn group_frames(
         ChannelKind::Extended,
         first,
         members.iter().all(|channel| immediate(channel)),
+        large_templates,
     )
 }
 
@@ -1510,7 +1617,9 @@ fn frames_for(
     kind: ChannelKind,
     job: &Job,
     immediate: bool,
+    large_templates: bool,
 ) -> Result<Vec<SerializedFrame>, String> {
+    let mut frames = Vec::new();
     let new = match kind {
         ChannelKind::Standard => Mining::NewMiningJob(NewMiningJob {
             channel_id,
@@ -1519,36 +1628,53 @@ fn frames_for(
             version: job.template.version,
             merkle_root: (&job.standard_coinbase.merkle_root).into(),
         }),
-        ChannelKind::Extended => Mining::NewExtendedMiningJob(NewExtendedMiningJob {
-            channel_id,
-            job_id: job.id,
-            ntime_start: Sv2Option::new(immediate.then_some(job.template.current_time)),
-            version: job.template.version,
-            // None for a token that fixes the version.
-            version_rolling_allowed: job.template.version_mask() != 0,
-            merkle_path: job
-                .parts
-                .merkle_path
-                .iter()
-                .map(|hash| hash.into())
-                .collect::<Vec<_>>()
-                .try_into()
-                .map_err(|_| "merkle path too long")?,
-            coinbase_tx_prefix: job
-                .parts
-                .prefix
-                .as_slice()
-                .try_into()
-                .map_err(|_| "coinbase prefix too long")?,
-            coinbase_tx_suffix: job
-                .parts
-                .suffix
-                .as_slice()
-                .try_into()
-                .map_err(|_| "coinbase suffix too long")?,
-        }),
+        ChannelKind::Extended => {
+            let tail = if job.parts.suffix.len() > CORE_FIELD_MAX {
+                if !large_templates {
+                    return Err("coinbase suffix exceeds 65,535 bytes without 0x4C54".into());
+                }
+                let (split_chunks, tail) =
+                    chunks::split(&job.parts.suffix, NewExtendedMiningJobCoinbaseSuffix::HEAD);
+                for chunk in split_chunks {
+                    frames.push(
+                        NewExtendedMiningJobCoinbaseSuffix {
+                            channel_id,
+                            job_id: job.id,
+                            chunk: chunk.to_vec(),
+                        }
+                        .frame()?,
+                    );
+                }
+                tail
+            } else {
+                job.parts.suffix.as_slice()
+            };
+            Mining::NewExtendedMiningJob(NewExtendedMiningJob {
+                channel_id,
+                job_id: job.id,
+                ntime_start: Sv2Option::new(immediate.then_some(job.template.current_time)),
+                version: job.template.version,
+                // None for a token that fixes the version.
+                version_rolling_allowed: job.template.version_mask() != 0,
+                merkle_path: job
+                    .parts
+                    .merkle_path
+                    .iter()
+                    .map(|hash| hash.into())
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .map_err(|_| "merkle path too long")?,
+                coinbase_tx_prefix: job
+                    .parts
+                    .prefix
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "coinbase prefix too long")?,
+                coinbase_tx_suffix: tail.try_into().map_err(|_| "coinbase suffix too long")?,
+            })
+        }
     };
-    let mut frames = vec![mining(new)?];
+    frames.push(mining(new)?);
     if !immediate {
         frames.push(mining(Mining::SetNewPrevHash(SetNewPrevHash {
             channel_id,
@@ -2199,6 +2325,21 @@ mod tests {
         server.set_declarator(Some(declarator.clone()));
         let reply = server.receive(setup(flags), NOW).unwrap();
         assert_eq!(reply.frames[0].header().msg_type(), 1, "setup accepted");
+        if flags & 0b010 != 0 {
+            let negotiated = server
+                .receive(
+                    RequestExtensions {
+                        request_id: 1,
+                        requested: vec![LARGE_TEMPLATES],
+                    }
+                    .frame()
+                    .unwrap(),
+                    NOW,
+                )
+                .unwrap();
+            assert!(!negotiated.close);
+            assert!(server.large_templates());
+        }
         let mut frames = server
             .receive(
                 mining(Mining::OpenExtendedMiningChannel(
@@ -3505,17 +3646,28 @@ mod tests {
             })
         );
         assert!(!refusing.worker_hashrate);
-        // Discarded: another extension's frame, a Knuth JD extension's, the
-        // negotiation with the channel bit, and a client's 0x4D4D frame;
-        // the connection stays.
+        // Discarded: unknown non-BCH extension and negotiation with the channel
+        // bit. Ungranted BCH extensions (0x4C54, 0x5052, 0x4D4D) must close
+        // the connection per CHIP Handshake Rules rule 5.
         for frame in [
             extension_frame(0x0003, 0x00, false, &[1, 2, 3]).unwrap(),
-            extension_frame(0x5052, 0x00, false, &[]).unwrap(),
             extension_frame(NEGOTIATION, 0x00, true, &[5, 0, 1, 0, 2, 0]).unwrap(),
-            extension_frame(0x4D4D, 0x00, true, &[]).unwrap(),
         ] {
             let responses = refusing.receive(frame, NOW).unwrap();
             assert!(responses.frames.is_empty());
+        }
+        for frame in [
+            extension_frame(
+                LARGE_TEMPLATES,
+                SET_CUSTOM_MINING_JOB_COINBASE_OUTPUTS,
+                true,
+                &[],
+            )
+            .unwrap(),
+            extension_frame(0x5052, 0x00, false, &[]).unwrap(),
+            extension_frame(0x4D4D, 0x00, true, &[]).unwrap(),
+        ] {
+            assert!(refusing.receive(frame, NOW).is_err());
         }
         assert!(!refusing.worker_hashrate);
         assert!(refusing
@@ -3614,5 +3766,229 @@ mod tests {
             let strict = submit_share(&standard, ChannelKind::Standard, 7, 7);
             assert!(server.receive(strict, NOW).is_ok());
         }
+    }
+
+    #[test]
+    fn large_coinbase_0x06_0x07_and_work_selection_refusals() {
+        use super::super::extensions::{
+            ExtensionMessage, NewExtendedMiningJobCoinbaseSuffix, RequestExtensions,
+            RequestExtensionsError, SetCustomMiningJobCoinbaseOutputs, CORE_FIELD_MAX,
+            LARGE_TEMPLATES, NEGOTIATION, NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX,
+            REQUEST_EXTENSIONS_ERROR, SET_CUSTOM_MINING_JOB_COINBASE_OUTPUTS,
+        };
+
+        // 1. Work-selection without 0x4C54 is refused on both RequestExtensions
+        //    (without 0x4C54 or empty) and SetCustomMiningJob before negotiation.
+        for req in [vec![0x0002u16], Vec::new()] {
+            let mut s = session();
+            s.set_declarator(Some(
+                Arc::new(super::super::jd::server::tests::declarator()),
+            ));
+            s.receive(setup(0b110), NOW).unwrap();
+            let mut reply = s
+                .receive(
+                    RequestExtensions {
+                        request_id: 9,
+                        requested: req,
+                    }
+                    .frame()
+                    .unwrap(),
+                    NOW,
+                )
+                .unwrap();
+            assert!(reply.close);
+            let err = RequestExtensionsError::decode(reply.frames[0].payload()).unwrap();
+            assert_eq!(reply.frames[0].header().ext_type(), NEGOTIATION);
+            assert_eq!(
+                reply.frames[0].header().msg_type(),
+                REQUEST_EXTENSIONS_ERROR
+            );
+            assert_eq!(err.required, vec![LARGE_TEMPLATES]);
+        }
+        {
+            let declarator = Arc::new(super::super::jd::server::tests::declarator());
+            let mut s = session();
+            s.set_public(Some(declarator.public.clone()));
+            s.set_declarator(Some(declarator.clone()));
+            s.receive(setup(0b110), NOW).unwrap();
+            let job = CustomJob::valid(&declarator);
+            let mut reply = s.receive(job.frame(1), NOW).unwrap();
+            assert!(reply.close);
+            let err = RequestExtensionsError::decode(reply.frames[0].payload()).unwrap();
+            assert_eq!(err.request_id, 0);
+            assert_eq!(err.required, vec![LARGE_TEMPLATES]);
+        }
+
+        // 2. 0x06 on a Standard Channel, without the channel bit, or after
+        //    SetCustomMiningJob closes the connection; 9th open sequence closes.
+        let chunk_for = |ch: u32, req: u32, bytes: Vec<u8>| {
+            SetCustomMiningJobCoinbaseOutputs {
+                channel_id: ch,
+                request_id: req,
+                chunk: bytes,
+            }
+            .frame()
+            .unwrap()
+        };
+        let mut std_server = session();
+        std_server.receive(setup(0b101), NOW).unwrap();
+        std_server
+            .receive(
+                RequestExtensions {
+                    request_id: 1,
+                    requested: vec![LARGE_TEMPLATES],
+                }
+                .frame()
+                .unwrap(),
+                NOW,
+            )
+            .unwrap();
+        let std_ch = open_device(&mut std_server, ChannelKind::Standard);
+        assert!(std_server
+            .receive(chunk_for(std_ch.channel, 1, vec![1]), NOW)
+            .is_err());
+        let (mut server, _declarator, channel, _) = jd_session(0b110);
+        let bad_bit = extension_frame(
+            LARGE_TEMPLATES,
+            SET_CUSTOM_MINING_JOB_COINBASE_OUTPUTS,
+            false,
+            chunk_for(channel, 1, vec![1]).payload(),
+        )
+        .unwrap();
+        assert!(server.receive(bad_bit, NOW).is_err());
+        // 8 open sequences allowed; 9th closes.
+        let (mut capped, _, cap_ch, _) = jd_session(0b110);
+        for req in 0..8u32 {
+            assert!(capped.receive(chunk_for(cap_ch, req, vec![1]), NOW).is_ok());
+        }
+        assert!(capped.receive(chunk_for(cap_ch, 8, vec![1]), NOW).is_err());
+
+        // 3. 0x06 chunking at 65,536 B (outputs > CORE_FIELD_MAX) succeeds, and
+        //    a chunk after SetCustomMiningJob closes.
+        let (mut server, declarator2, ch, _) = jd_session(0b110);
+        let mut job = CustomJob::valid(&declarator2);
+        // Rebuild exact list: existing valid outputs + OP_RETURN outputs (each
+        // script <= 10,000 B per codec MAX_SCRIPT) totaling exactly 65,536 B.
+        let mut outs = parse_outputs(&job.outputs).unwrap();
+        let mut large_outputs = super::super::jd::codec::serialize_outputs(&outs);
+        while large_outputs.len() < CORE_FIELD_MAX + 1 {
+            let need = (CORE_FIELD_MAX + 1) - large_outputs.len();
+            // Each output adds 8 B value + 3 B CompactSize (for len >= 0xfd) + script.
+            let script_len = if need > 10_011 { 9_000 } else { need - 11 };
+            assert!((0xfd..=10_000).contains(&script_len));
+            outs.push((0, vec![0x6a; script_len]));
+            large_outputs = super::super::jd::codec::serialize_outputs(&outs);
+        }
+        assert_eq!(large_outputs.len(), CORE_FIELD_MAX + 1);
+        let (head, tail) = large_outputs.split_at(1);
+        assert!(server.receive(chunk_for(ch, 4, head.to_vec()), NOW).is_ok());
+        job.outputs = tail.to_vec();
+        let reply = server.receive(job.frame(ch), NOW).unwrap();
+        assert_eq!(
+            reply.frames[0].header().msg_type(),
+            MESSAGE_TYPE_SET_CUSTOM_MINING_JOB_SUCCESS,
+            "chunked 65,536 B outputs accepted"
+        );
+        // Chunk for the same (channel, request_id) after SetCustomMiningJob closes.
+        assert!(server.receive(chunk_for(ch, 4, vec![1]), NOW).is_err());
+
+        // Whole coinbase over MAX_TX_SIZE is rejected.
+        let (mut big, declarator3, bch, _) = jd_session(0b110);
+        let mut over = CustomJob::valid(&declarator3);
+        let over_bytes = vec![0x6a; MAX_TX_SIZE as usize];
+        big.receive(chunk_for(bch, 4, over_bytes), NOW).unwrap();
+        over.outputs = Vec::new();
+        let mut over_reply = big.receive(over.frame(bch), NOW).unwrap();
+        let over_err: SetCustomMiningJobError =
+            binary_sv2::from_bytes(over_reply.frames[0].payload()).unwrap();
+        assert_eq!(over_err.error_code.as_ref(), b"invalid-coinbase-tx");
+
+        // 4. frames_for emits 0xCC54 0x07 chunks only when suffix > 65,535 B.
+        let mut tpl = (*server.current.as_ref().unwrap().2).clone();
+        tpl.height = 332_451;
+        let base_job = Job {
+            id: 42,
+            generation: 1,
+            kind: super::super::channel::JobKind::Own,
+            target: [0xff; 32],
+            template: Arc::new(tpl),
+            standard_coinbase: super::super::template::Coinbase {
+                bytes: vec![0; 100],
+                merkle_root: [0; 32],
+            },
+            parts: CoinbaseParts {
+                prefix: vec![0; 16],
+                suffix: vec![0x55; CORE_FIELD_MAX],
+                merkle_path: Vec::new(),
+            },
+            payout: BchPayout::default(),
+            aux: None,
+        };
+        let exact = frames_for(7, ChannelKind::Extended, &base_job, true, true).unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].header().ext_type_without_channel_msg(), 0);
+        assert!(exact[0].header().channel_msg());
+        let mut over_job = base_job;
+        over_job.parts.suffix.push(0x55);
+        assert!(frames_for(7, ChannelKind::Extended, &over_job, true, false).is_err());
+        let mut chunked = frames_for(7, ChannelKind::Extended, &over_job, true, true).unwrap();
+        assert_eq!(chunked.len(), 2);
+        assert_eq!(
+            chunked[0].header().ext_type_without_channel_msg(),
+            LARGE_TEMPLATES
+        );
+        assert!(chunked[0].header().channel_msg());
+        assert_eq!(
+            chunked[0].header().msg_type(),
+            NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX
+        );
+        let decoded = NewExtendedMiningJobCoinbaseSuffix::decode(chunked[0].payload()).unwrap();
+        let ext_job: NewExtendedMiningJob = binary_sv2::from_bytes(chunked[1].payload()).unwrap();
+        let mut joined = decoded.chunk;
+        joined.extend_from_slice(ext_job.coinbase_tx_suffix.as_ref());
+        assert_eq!(joined, over_job.parts.suffix);
+
+        // 5. ntime_start uses active Faster Blocks future_time_limit (720 s on
+        //    Chipnet past height 332,450 vs 7200 s before).
+        let (mut fb_srv, fb_decl, fb_ch, _) = jd_session(0b110);
+        let mut fb_tpl = (*fb_srv.current.as_ref().unwrap().2).clone();
+        fb_tpl.height = 332_451;
+        fb_tpl.min_time = NOW;
+        fb_tpl.current_time = NOW;
+        fb_tpl.parent_time = None;
+        let mut fb_prefix = fb_tpl.height_push();
+        fb_prefix.extend_from_slice(b"jd");
+        fb_srv.set_job(2, 2, Arc::new(fb_tpl)).unwrap();
+        let mut at_720 = CustomJob::valid(&fb_decl);
+        at_720.prefix = fb_prefix.clone();
+        at_720.ntime_start = NOW + 720;
+        let ok_reply = fb_srv.receive(at_720.frame(fb_ch), NOW).unwrap();
+        assert_eq!(
+            ok_reply.frames[0].header().msg_type(),
+            MESSAGE_TYPE_SET_CUSTOM_MINING_JOB_SUCCESS
+        );
+        let mut at_721 = CustomJob::valid(&fb_decl);
+        at_721.prefix = fb_prefix;
+        at_721.ntime_start = NOW + 721;
+        let mut bad_reply = fb_srv.receive(at_721.frame(fb_ch), NOW).unwrap();
+        let err: SetCustomMiningJobError =
+            binary_sv2::from_bytes(bad_reply.frames[0].payload()).unwrap();
+        assert_eq!(
+            err.error_code.as_ref(),
+            ERROR_CODE_SET_CUSTOM_MINING_JOB_INVALID_NTIME_START.as_bytes()
+        );
+        // Mainnet switches from 7200 s to 720 s at MAINNET_FASTER_BLOCKS_ACTIVATION_TIME.
+        let activation = crate::protocol::MAINNET_FASTER_BLOCKS_ACTIVATION_TIME;
+        let mut mainnet_tpl = (*fb_srv.current.as_ref().unwrap().2).clone();
+        mainnet_tpl.min_time = activation; // mtp == activation - 1
+        assert_eq!(
+            mainnet_tpl.max_block_time(MiningNetwork::Mainnet, activation),
+            activation + 7_200
+        );
+        mainnet_tpl.min_time = activation + 1; // mtp == activation
+        assert_eq!(
+            mainnet_tpl.max_block_time(MiningNetwork::Mainnet, activation),
+            activation + 720
+        );
     }
 }
