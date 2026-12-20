@@ -1,5 +1,7 @@
 // Offline candidate: pinned UltrafastSecp256k1 device arithmetic with Pickaxe's
 // existing u32 buffer layout. No signing identities or intermediates leave GPU.
+// UltrafastSecp256k1 is MIT licensed (Vano Chkheidze): LICENSE-UFSECP-CORE in
+// this folder, copied beside LICENSE in every release archive.
 #pragma once
 #include "secp256k1.cuh"
 

@@ -628,7 +628,7 @@ jobs:
           if [[ -f README.md ]]; then
             cp README.md "dist/${package}/"
           fi
-          for license in LICENSE LICENSE-*; do
+          for license in LICENSE LICENSE-* cuda/LICENSE-UFSECP-CORE; do
             if [[ -f "${license}" ]]; then
               cp "${license}" "dist/${package}/"
             fi
@@ -697,6 +697,7 @@ jobs:
             Get-ChildItem -File -Filter 'LICENSE*' | ForEach-Object {
               Copy-Item -LiteralPath $_.FullName -Destination $packageDir
             }
+            Copy-Item -LiteralPath 'cuda/LICENSE-UFSECP-CORE' -Destination $packageDir
             $archive = Join-Path 'dist' ($packageName + '.zip')
             Compress-Archive -Path (Join-Path $packageDir '*') -DestinationPath $archive -Force
             Remove-Item -LiteralPath $packageDir -Recurse -Force
@@ -768,6 +769,7 @@ jobs:
           Get-ChildItem -File -Filter 'LICENSE*' | ForEach-Object {
             Copy-Item -LiteralPath $_.FullName -Destination $packageDir
           }
+          Copy-Item -LiteralPath 'cuda/LICENSE-UFSECP-CORE' -Destination $packageDir
 
           $archive = Join-Path 'dist' ($packageName + '.zip')
           Compress-Archive -Path (Join-Path $packageDir '*') -DestinationPath $archive -Force
