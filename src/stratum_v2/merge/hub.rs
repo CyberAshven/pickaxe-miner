@@ -24,7 +24,7 @@
 
 use super::{
     registry::{MergeToken, TEST_TOKEN},
-    safa_auxpow::{self, build_claim, Chain, ClaimTerms, Deployment, Vault},
+    safa_auxpow::{self, build_claim_with_leaf_target, Chain, ClaimTerms, Deployment, Vault},
     set::{SetEntry, ThreadChoice, TokenSet, TokenState},
     split::Split,
     verify::{verify, ClaimView},
@@ -377,13 +377,12 @@ impl TokenHub {
             .iter()
             .filter(|vault| !won.contains(&(deployment.category, vault.state_hash())))
             .filter(|vault| vault.value >= claim_reserve(deployment))
+            .filter(|vault| deployment.reward(vault.tokens) > 0)
             .filter_map(|vault| {
                 let state = vault.state()?;
-                let delta = height
-                    .checked_sub(state.height)
-                    .filter(|delta| *delta > 0)?;
+                let dt = safa_auxpow::tick_delta(self.network, state.height, height)?;
                 let bits =
-                    safa_auxpow::claim_target_bits(state.target_bits, delta, deployment.threads)?;
+                    safa_auxpow::claim_target_bits(state.target_bits, dt, deployment.threads)?;
                 let state = TokenState::new(deployment.lock_hash, vault.state_hash(), bits).ok()?;
                 Some((vault, state))
             })
@@ -601,6 +600,7 @@ impl TokenHub {
                         });
                         let (donation, fee) = split_scripts(self.network, win, &item.split);
                         row["commitment"] = vault.map(|vault| hex::encode(vault.commitment)).into();
+                        row["target_bits"] = format!("{:08x}", item.leaf.target_bits).into();
                         row["payout_script"] = hex::encode(&payout).into();
                         row["donation_script"] = donation.map(hex::encode).into();
                         row["fee_script"] = fee.map(hex::encode).into();
@@ -792,7 +792,9 @@ fn advance_claim(
                 .unwrap_or(0)
                 .max(row["next_attempt"].as_u64().unwrap_or(0));
             let height = row["height"].as_u64().unwrap_or(u64::MAX);
-            if now < due || u64::from(tip) < height {
+            if now < due
+                || height > u64::from(safa_auxpow::last_claimable_height(deployment.network, tip))
+            {
                 return false;
             }
             if thread.is_none() {
@@ -830,8 +832,36 @@ fn advance_claim(
                 donation: script("donation_script"),
                 fee: script("fee_script"),
             };
+            let leaf_target_bits = match &row["target_bits"] {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(text)
+                    if text.len() == 8 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                {
+                    match u32::from_str_radix(text, 16) {
+                        Ok(bits) => Some(bits),
+                        Err(_) => {
+                            row["status"] = "failed".into();
+                            row["error"] = "the win's target_bits is unreadable".into();
+                            return true;
+                        }
+                    }
+                }
+                _ => {
+                    row["status"] = "failed".into();
+                    row["error"] = "the win's target_bits is unreadable".into();
+                    return true;
+                }
+            };
             let proof = script("proof").unwrap_or_default();
-            let claim = match build_claim(deployment, vault, &proof, &terms, 1, None) {
+            let claim = match build_claim_with_leaf_target(
+                deployment,
+                vault,
+                &proof,
+                &terms,
+                leaf_target_bits,
+                1,
+                None,
+            ) {
                 Ok(claim) => claim,
                 Err(error) => {
                     row["status"] = "failed".into();
@@ -870,7 +900,7 @@ fn advance_claim(
             // What: while the thread's vault is still in the claim's state
             // but not the claim's output, the claim is asked for first: in
             // the mempool or a block, it is left alone. Gone, it is sent
-            // again: at once and without counting a try when a market trade
+            // again: at once and without counting a try when a top-up
             // moved the vault's outpoint (the claim spent the old one), as
             // a retry when the vault is where the claim found it.
             // Why: treating every such round as a dropped claim resent live
@@ -883,7 +913,7 @@ fn advance_claim(
                     Ok(false) if row["vault_outpoint"] != outpoint_text(vault).as_str() => {
                         row["status"] = "proven".into();
                         row["next_attempt"] = now.into();
-                        row["error"] = "a trade moved the vault; the claim is built again".into();
+                        row["error"] = "a top-up moved the vault; the claim is built again".into();
                     }
                     Ok(false) => {
                         retry(row, now, "the claim left the mempool; it is sent again");
@@ -1165,7 +1195,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("pickaxe-safa-{name}-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let deployment = super::super::safa_auxpow::tests::deployment(42_000_000_000);
+        let deployment = super::super::safa_auxpow::tests::test_deployment();
         let hub = TokenHub::safa(
             MiningNetwork::Chipnet,
             path.clone(),
@@ -1255,7 +1285,7 @@ mod tests {
         assert!(TokenHub::safa(
             MiningNetwork::Mainnet,
             PathBuf::from("unused.json"),
-            super::super::safa_auxpow::tests::deployment(42_000_000_000),
+            super::super::safa_auxpow::tests::test_deployment(),
             ClaimDelay::default(),
             Vec::new(),
         )
@@ -1342,7 +1372,7 @@ mod tests {
             TokenHub::safa(
                 MiningNetwork::Chipnet,
                 path.clone(),
-                super::super::safa_auxpow::tests::deployment(42_000_000_000),
+                super::super::safa_auxpow::tests::test_deployment(),
                 ClaimDelay { min: 0, max: 0 },
                 Vec::new(),
             )
@@ -1403,6 +1433,7 @@ mod tests {
         assert!(hub.off().is_none(), "{:?}", hub.off());
         let row = &journal_rows(&path)[0];
         assert_eq!(row["commitment"], hex::encode(vault.commitment));
+        assert_eq!(row["target_bits"], "20011f5e");
         assert!(row["payout_script"].as_str().is_some());
         assert!(
             row["donation_script"].as_str().is_some(),
@@ -1418,7 +1449,7 @@ mod tests {
         chain.tip = height;
         hub.safa_tick(&mut chain, now).unwrap();
         assert_eq!(chain.sent.len(), 1);
-        let deployment = super::super::safa_auxpow::tests::deployment(42_000_000_000);
+        let deployment = super::super::safa_auxpow::tests::test_deployment();
         assert_eq!(check_claim(&deployment, &vault, &chain.sent[0]), Ok(()));
         let row = &journal_rows(&path)[0];
         assert_eq!(row["status"], "broadcast");
