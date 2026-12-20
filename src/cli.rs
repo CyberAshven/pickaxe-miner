@@ -630,6 +630,19 @@ pub enum StratumV2Command {
         /// commitments are prepared there, using the allocated pool token.
         #[arg(long, value_name = "URL", requires = "job_declaration")]
         p2pool_prepare_api: Option<String>,
+        /// Check every payout the pool answers (SV2 Requested Payout
+        /// Outputs) with a second node of the same pool, one that did not
+        /// issue the job tokens: stratum2+tcp://HOST:PORT/KEY. Your node's
+        /// jobs use a payout only when that node computes the same outputs
+        /// byte for byte; a different answer falls back as a refused job
+        /// does. Off by default.
+        #[arg(
+            long,
+            value_name = "URL",
+            requires = "job_declaration",
+            conflicts_with = "p2pool_prepare_api"
+        )]
+        jd_verify_node: Option<String>,
         /// The API of the P2Pool node joined at the first --upstream, for
         /// P2Pool's screens on `p`: http://HOST:PORT, the node's [api] port.
         /// Default: the --p2pool-prepare-api node's, or port 46884 on the

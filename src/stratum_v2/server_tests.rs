@@ -385,6 +385,7 @@ impl Running {
                 mode,
                 pickaxe_donation: donation.map(|rate| Arc::new(std::sync::RwLock::new(rate))),
                 operator_name: String::new(),
+                verify: None,
             }),
             Vec::new(),
         )
@@ -416,6 +417,7 @@ impl Running {
                 mode,
                 pickaxe_donation: None,
                 operator_name: String::new(),
+                verify: None,
             }),
             Vec::new(),
         )
@@ -3978,6 +3980,7 @@ fn a_pool_without_job_declaration_leaves_the_local_server_without_work() {
             mode: super::jd::JdMode::FullTemplate,
             pickaxe_donation: None,
             operator_name: String::new(),
+            verify: None,
         }],
         stop.clone(),
     );

@@ -415,6 +415,7 @@ fn serve(
         job_declaration,
         p2pool_prepare_api,
         p2pool_api,
+        jd_verify_node,
         ..
     } = action
     else {
@@ -434,6 +435,19 @@ fn serve(
         crate::p2pool::http::validate_preparation_url(api)?;
         if !declaring || pools.is_empty() || !fallbacks.is_empty() {
             return Err("P2Pool own templates need an upstream, Job Declaration and no pool-template fallback".into());
+        }
+    }
+    // The pool's second node, which checks its payout answers
+    // (VerifyPayoutOutputs): its address with its key, as a pool's.
+    let jd_verify_node = jd_verify_node.as_deref().map(verify_node).transpose()?;
+    if let Some(verify) = &jd_verify_node {
+        if pools
+            .iter()
+            .any(|pool| crate::config::same_sv2_endpoint(&pool.address, &verify.address))
+        {
+            return Err(
+                "--jd-verify-node must be a different address than the declaring pool".into(),
+            );
         }
     }
     // The pool name under Job Declaration
@@ -756,6 +770,7 @@ fn serve(
                     && !super::sv1::names_donation(&pool.identity))
                 .then(|| donation.clone()),
                 operator_name: operator_name.clone(),
+                verify: jd_verify_node.clone(),
             })
             .collect();
         if p2pool_prepare_api.is_some() {
@@ -1649,6 +1664,19 @@ fn donation_route(
 /// Base58Check of version 1 and the 32-byte x-only key, the form this server
 /// prints for its own. The identity, shared by all the pools, defaults to the
 /// payout address, which solo SV2 pools pay; it is never printed.
+/// The pool's second node from `--jd-verify-node`:
+/// stratum2+tcp://HOST:PORT/KEY, the key in the address as a pool's.
+fn verify_node(address: &str) -> Result<super::jd::verify::VerifyNode, String> {
+    let (address, key) =
+        super::split_pool_address(address).map_err(|error| format!("--jd-verify-node: {error}"))?;
+    let key = key.ok_or(
+        "--jd-verify-node needs the node's key in its address: stratum2+tcp://HOST:PORT/KEY",
+    )?;
+    let authority = authority_key(&key)
+        .map_err(|_| "--jd-verify-node's key is not an SV2 authority public key")?;
+    Ok(super::jd::verify::VerifyNode { address, authority })
+}
+
 fn pool_upstreams(
     config: &RuntimeConfig,
     addresses: &[String],
