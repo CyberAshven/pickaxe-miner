@@ -4690,7 +4690,7 @@ name = "pickaxe_miner"
 version = "0.0.9"
 dependencies = [
  "asic-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "capnp",
  "capnp-rpc",
  "clap",
