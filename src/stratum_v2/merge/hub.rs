@@ -1172,7 +1172,7 @@ mod tests {
     }
 
     fn safa_vault(thread: u32, height: u32, target_bits: u32, value: u64) -> Vault {
-        use super::super::safa_auxpow::{tests::chipnet_block, ThreadState};
+        use super::super::safa_auxpow::ThreadState;
         Vault {
             outpoint: super::super::OutPoint {
                 txid: double_sha256(&[0x77, thread as u8]),
@@ -1184,7 +1184,6 @@ mod tests {
                 thread,
                 height,
                 target_bits,
-                ref_bits: chipnet_block().2,
             }
             .encode(),
             confirmed: true,

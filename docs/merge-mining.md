@@ -751,7 +751,7 @@ One JSON object, at most 1 MiB:
   must fit in `i64::MAX`.
 - The redeem script fixes the covenant. Pickaxe derives the vaults' P2SH32
   lock (`aa20 HASH256(redeem) 87`), the leaves' `lock_hash` and the fee
-  constant `K = 582 + the redeem script's push length + its length`.
+  constant `K = 578 + the redeem script's push length + its length`.
 - P2Pool's `cargo safa params` prints the redeem script with `fee_k`,
   `redeem_script_bytes`, `locking_bytecode` and `lock_hash`. When the file
   carries any of them, they must agree.
@@ -765,8 +765,8 @@ One JSON object, at most 1 MiB:
 ### Threads and jobs
 
 - A vault (one per thread) is a covenant output holding fungible tokens,
-  satoshis and one mutable NFT whose 16-byte commitment is the thread's
-  state: thread, state height, target bits, ref bits (each u32 LE).
+  satoshis and one mutable NFT whose 12-byte commitment is the thread's
+  state: thread, state height, target bits (each u32 LE).
 - The hub reads the vaults from Fulcrum (`blockchain.scripthash.listunspent`
   with tokens, on the lock's script hash) every 20 seconds.
 - A coinbase holds one leaf per category, so a job carries one thread. A
@@ -815,8 +815,8 @@ transaction.
 | version | 2 |
 | inputs | exactly one, the vault, sequence `0xfffffffe` |
 | unlocking | minimal pushes: the split preimage (69 bytes, or empty), `payout_hash` (32), `leaf_bits` (4-byte LE canonical compact target), the `AuxProof` v2, the redeem script |
-| output 0 | the vault: its own script; its category with a mutable NFT whose commitment is the next state (thread, coinbase height, `next_target_bits`, the header's nBits); its tokens less the era reward; its satoshis less the fee and 800 per share output |
-| outputs 1.. | the miner's share (to `payout_hash`), the donation's, the fee's, in that order, each only when above 0, each exactly 800 satoshis and fungible tokens only |
+| output 0 | the vault: its own script; its category with a mutable NFT whose commitment is the next state (thread, coinbase height, `next_target_bits`); its tokens less the era reward; its satoshis less the fee and exact satoshis paid to the share outputs |
+| outputs 1.. | the miner's share (to `payout_hash`), the donation's, the fee's, in that order, each only when above 0, each 0 to 800 satoshis and fungible tokens only (builder defaults to 800) |
 | lock time | a lock height at or above `ceil(ticks(height) / 600)` (CHIP-2025-03; never a time) |
 
 - The reward starts at `first_reward` and halves each time the vault's
@@ -824,29 +824,34 @@ transaction.
   / 2`, `supply_per_thread / 4`, ...), ending at 0. Without a market there
   is no satoshi-value dust drop on splits: every positive share output is
   paid.
-- Anyone may top up a vault's satoshis (keeping the same state); only a
-  claim spends the state.
+- Anyone may top up a vault's satoshis (keeping the same state and
+  strictly increasing its satoshis by at least 1 whole satoshi; the live
+  relay fee on the top-up transaction deters spam); only a claim spends
+  the state.
 - The claim target uses SplitCap-ASERT (`HL = 21,600` ticks, 6 hours;
   uncapped `dt` for the claim, `dt` capped at `86,400` ticks, 1 day, for
   the next vault state). A claim's `leaf_bits` may be at or harder than
   `T_claim`, and `next_target_bits` is always computed from the state and
   `dt`.
-- The vault pays `S` to `3S` satoshis, `S = K + |proof|`. Pickaxe pays `S`
-  (1 sat/byte of the bound; the claim is always smaller than `S`).
+- The covenant permits `0` to `3S` satoshis of fee (`S = K + |proof|`),
+  `0` to `800` satoshis per share output, and no hardcoded floor on the
+  surviving vault, leaving relay minimums to node policy and fractional
+  satoshis. Pickaxe's builder keeps 2026 relay defaults: it pays `S`
+  (1 sat/byte of the bound; the claim is always smaller than `S`), puts
+  800 satoshis on each share output, and refuses a claim that would leave
+  the vault fewer than 800 satoshis or BCHN's dust,
+  `3 × (output size + 148)` (744 for the 12-byte-state vault output, so
+  800 rules).
 - The covenant requires that every share output (miner, donation, fee)
   pays a script of at most 35 bytes (P2PKH, P2SH20 or P2SH32, as `K`
-  assumes). It also requires the vault to keep at least 800 satoshis, the
-  fee coming from its cash alone.
-- Pickaxe refuses a claim that would leave the vault fewer than 800
-  satoshis or BCHN's dust, `3 × (output size + 148)` (756 for the largest
-  vault output, so 800 rules). It also refuses a claim whose unlocking
-  bytecode exceeds 10,000 bytes.
+  assumes). Pickaxe also refuses a claim whose unlocking bytecode exceeds
+  10,000 bytes.
 - An operator whose fee script were longer than 35 bytes could not take
   tSAFA's fee slot. Pickaxe never has one: payout, donation and pool fee
   addresses are CashAddrs (25, 23 or 35-byte scripts). `--safa-deployment`
   still refuses to start if any of them is longer.
-- The header's nBits must pass the ASERT band at the coinbase height, or the
-  fallback band (see Token-level rules).
+- The header's nBits must pass the ASERT band at the coinbase height (the
+  4-week fallback band has been removed).
 
 ### The claimer
 
@@ -905,10 +910,10 @@ apart from the builder:
 - the one input and its five pushes, ending in this redeem script;
 - output 0's script, category, capability and next state (`next_target_bits`);
 - CHIP-2025-03 CLTV lock height, `leaf_bits <= T_claim`, the leaf and proof,
-  the tick-based ASERT and fallback bands (`4,032 * 600` ticks);
-- the era reward, the shares and their outputs;
-- the `S` to `3S` fee, the size bound, the vault's 800 satoshis and dust,
-  and share scripts of at most 35 bytes.
+  and the tick-based ASERT band (4-week fallback removed);
+- the era reward, the shares and their outputs (0 to 800 satoshis each);
+- the `0` to `3S` fee, the size bound, and share scripts of at most 35
+  bytes (with no hardcoded vault satoshi floor in the covenant).
 
 Every claim the builder makes passes it before it is broadcast.
 
@@ -922,11 +927,11 @@ Every claim the builder makes passes it before it is broadcast.
   threads, 525,000,000,000,000 tokens per thread, 5,000,000,000 first
   reward, never broadcast.
 - Pickaxe's loader reproduces P2Pool's values from that file's redeem
-  script (1,459 bytes):
-  - `K` 2,044;
-  - the lock `aa200717694e…bb906787`;
-  - `lock_hash` `35b00c2d…d8ea`;
-  - the vault address `bchtest:rvr3w62w…`.
+  script (1,394 bytes):
+  - `K` 1,975;
+  - the lock `aa20ba1313fb…3e605b3387`;
+  - `lock_hash` `7ed57cc7…c1e7`;
+  - the vault address `bchtest:rwapxylm…`.
 - `safa_auxpow::tests::the_fixture_claim_matches_p2pools` builds a claim for
   it from fixed inputs. With `PICKAXE_SAFA_EXPORT=DIR`, it writes P2Pool's
   `cargo safa claim` inputs there (`deployment.json`, `claim.json`) beside
