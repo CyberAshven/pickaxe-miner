@@ -38,4 +38,6 @@ interacting with it over a network.
    please give it a name of its own. Term 1 (attribution) still applies.
 
 Third-party components keep their own licenses (for example
-LICENSE-UFSECP-CORE and the files under third_party/).
+cuda/LICENSE-UFSECP-CORE, for the UltrafastSecp256k1 arithmetic in
+cuda/ultrafast_compat.cuh, and the files under third_party/). Release
+archives carry LICENSE-UFSECP-CORE beside LICENSE.
