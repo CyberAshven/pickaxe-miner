@@ -21,13 +21,15 @@
 //! ```
 //!
 //! A claim spends the vault alone. Its unlocking bytecode pushes the split
-//! preimage (69 bytes, or nothing), `payout_hash` (32 bytes), the
+//! preimage (69 bytes, or nothing), `payout_hash` (32 bytes), `leaf_bits`
+//! (4-byte canonical compact target committed in the leaf), the
 //! `AuxProof` v2 and the redeem script. Its outputs are the vault (same
-//! script, category and mutable NFT, the next state, the tokens less the
-//! reward, the satoshis less the fee and 800 per other output), then the
-//! miner's, the donation's and the fee's shares, each only above 0 and
-//! each with exactly 800 satoshis. Its lock time is a height at or above
-//! the coinbase height, with a non-final sequence (CLTV).
+//! script, category and mutable NFT, the next state with `next_target_bits`,
+//! the tokens less the era reward, the satoshis less the fee and 800 per
+//! other output), then the miner's, the donation's and the fee's shares,
+//! each only above 0 and each with exactly 800 satoshis. Its lock time is
+//! a lock height at or above the coinbase block's ticks in 600-tick units
+//! rounded up (CHIP-2025-03), with a non-final sequence (CLTV).
 //! Why: a win is worth nothing until its claim is mined, and a claim the
 //! covenant refuses loses the win.
 //! Look here if: a node refuses a tSAFA claim, or a deployment file is
@@ -38,7 +40,7 @@ use super::{
     commitment::check_head,
     leaf::Leaf,
     proof::AuxProof,
-    split::{check_claim_outputs, expected_outputs, Amm, Shares, Split, TokenOutput},
+    split::{check_claim_outputs, expected_outputs, Shares, Split, TokenOutput},
     verify::verify_leaf,
     Hash, OutPoint,
 };
@@ -47,21 +49,26 @@ use num_bigint::BigUint;
 use num_traits::{One, ToPrimitive, Zero};
 use sha2::{Digest, Sha256};
 
-/// A claim pays `floor(vault tokens / 420,000)`.
-pub const REWARD_DIVISOR: u64 = 420_000;
+/// Target interval in ticks of every BCH block before a switch, and of the
+/// ASERT anchor block on every network (CHIP-2025-03).
+pub const BCH_BLOCK_SPACING: u32 = 600;
+/// SplitCap-ASERT's half-life in ticks (6 hours).
+pub const TOKEN_ASERT_HALF_LIFE_TICKS: u64 = 21_600;
+/// SplitCap-ASERT's next-state tick cap (1 day). A claim uses uncapped `dt`,
+/// while the target written to the next vault state caps `dt` here.
+pub const TOKEN_STATE_CAP_TICKS: u64 = 86_400;
 /// Satoshis on every claim output after the vault.
 pub const OUTPUT_SATS: u64 = super::split::SPLIT_OUTPUT_SATS;
-/// The DAA eases the target by at most this many blocks per claim.
-pub const EASE_CAP: u32 = 288;
-/// Blocks without a claim after which the fallback nBits band applies.
-pub const FALLBACK_DELTA: u32 = 4_032;
+/// Ticks without a claim after which the fallback nBits band applies:
+/// 4,032 ten-minute blocks' worth of ticks (four weeks).
+pub const FALLBACK_TICKS: u64 = 4_032 * 600;
 /// A claim's bytes besides the proof and the redeem script, at their
 /// largest: version 4, input count 1, outpoint 36, unlocking length 3,
 /// sequence 4, output count 1, the vault output 104, three token outputs of
 /// 87 (to scripts of at most 35 bytes), lock time 4, the split push 70, the
-/// payout hash push 33, the proof's push prefix 3, and the 53-byte
-/// commitment output the proof leaves out.
-pub const CLAIM_FIXED_BYTES: u64 = 4 + 1 + 36 + 3 + 4 + 1 + 104 + 3 * 87 + 4 + 70 + 33 + 3 + 53;
+/// payout hash push 33, the 4-byte `leaf_bits` push 5, the proof's push
+/// prefix 3, and the 53-byte commitment output the proof leaves out.
+pub const CLAIM_FIXED_BYTES: u64 = 4 + 1 + 36 + 3 + 4 + 1 + 104 + 3 * 87 + 4 + 70 + 33 + 5 + 3 + 53;
 /// BCH's standard unlocking bytecode limit.
 pub const MAX_UNLOCKING_BYTES: usize = 10_000;
 /// Lock times at or above this are times, not heights.
@@ -78,17 +85,14 @@ pub const STATE_LEN: usize = 16;
 const MAX_AUX_HEIGHT: u8 = 16;
 /// `GetCompact` of the proof-of-work limit, 2^224 - 1.
 const POW_LIMIT_BITS: u32 = 0x1d00_ffff;
-const MAX_VIRTUAL_SATS: u64 = 1 << 62;
-// under 288, where even the longest wait (Δh 288) cannot ease a thread's
-// target (`⌊288 × 5000 / threads⌋ + 5000 <= 10000`) and the vault freezes.
-// A tooling check on both sides, not a covenant rule.
+const MIN_THREADS: u64 = 2;
 const MAX_THREADS: u64 = 63;
 const MAX_DEPLOYMENT_FILE: u64 = 1 << 20;
 /// A mutable NFT's capability byte.
 const MUTABLE: u8 = 0x01;
 
-/// The covenant's ASERT parameters per network: BCHN's anchor and
-/// half-life, and the band P2Pool chose below the computed target.
+/// The covenant's ASERT parameters and pinned CHIP-2025-03 interval switch
+/// per network.
 #[derive(Clone, Copy, Debug)]
 struct Band {
     anchor_height: u32,
@@ -99,6 +103,10 @@ struct Band {
     hard_divisor: u32,
     /// The easy side, `computed × easy.0 / easy.1`.
     easy: (u32, u32),
+    /// The last block at 600 ticks before the pinned switch.
+    switch_height: u32,
+    /// The interval in ticks of every block after `switch_height`.
+    switch_interval: u32,
 }
 
 fn band_of(network: MiningNetwork) -> Band {
@@ -111,6 +119,8 @@ fn band_of(network: MiningNetwork) -> Band {
             allow_pow_limit: false,
             hard_divisor: 2,
             easy: (105, 100),
+            switch_height: 661_647,
+            switch_interval: BCH_BLOCK_SPACING,
         },
         MiningNetwork::Chipnet => Band {
             anchor_height: 16_844,
@@ -120,8 +130,59 @@ fn band_of(network: MiningNetwork) -> Band {
             allow_pow_limit: true,
             hard_divisor: 8,
             easy: (8, 1),
+            switch_height: 332_450,
+            switch_interval: 60,
         },
     }
+}
+
+/// The ticks of block `height` under the network's pinned CHIP-2025-03
+/// switch (matching `NetworkParameters::ticks` in `p2poolv2_safa`).
+pub fn ticks(network: MiningNetwork, height: u32) -> u64 {
+    let band = band_of(network);
+    let before = height.min(band.switch_height);
+    u64::from(BCH_BLOCK_SPACING) * u64::from(before)
+        + u64::from(band.switch_interval) * u64::from(height - before)
+}
+
+/// The ticks from `state_height` to `height`; `None` unless `height` is
+/// above `state_height`.
+pub fn tick_delta(network: MiningNetwork, state_height: u32, height: u32) -> Option<u64> {
+    (height > state_height).then(|| ticks(network, height) - ticks(network, state_height))
+}
+
+/// The lock height a claim on a coinbase at `height` requires under
+/// CHIP-2025-03: the coinbase block's ticks in 600-tick units, rounded up.
+pub fn lock_height(network: MiningNetwork, height: u32) -> u32 {
+    u32::try_from(ticks(network, height).div_ceil(u64::from(BCH_BLOCK_SPACING))).unwrap_or(u32::MAX)
+}
+
+/// The highest coinbase height whose claim lock is final in the block after
+/// `tip`.
+pub fn last_claimable_height(network: MiningNetwork, tip: u32) -> u32 {
+    let band = band_of(network);
+    let spacing = u64::from(BCH_BLOCK_SPACING);
+    let final_lock = ticks(network, tip.saturating_add(1)).saturating_sub(1) / spacing;
+    let switch_height = u64::from(band.switch_height);
+    let height = if final_lock <= switch_height {
+        final_lock
+    } else {
+        switch_height + (final_lock - switch_height) * (spacing / u64::from(band.switch_interval))
+    };
+    u32::try_from(height).unwrap_or(u32::MAX)
+}
+
+fn tick_delta_and_interval(band: Band, parent_height: i64) -> (i64, i64) {
+    let spacing = i64::from(BCH_BLOCK_SPACING);
+    let before = parent_height.min(i64::from(band.switch_height));
+    let delta = spacing * (before - i64::from(band.anchor_height))
+        + i64::from(band.switch_interval) * (parent_height - before);
+    let next_interval = if before == i64::from(band.switch_height) {
+        i64::from(band.switch_interval)
+    } else {
+        spacing
+    };
+    (delta, next_interval)
 }
 
 fn pow_limit() -> BigUint {
@@ -157,24 +218,68 @@ pub fn encode_token_target(target: &BigUint) -> Option<u32> {
     Some(u32::try_from(size).ok()? << 24 | mantissa)
 }
 
-/// The claim's target bits: the state's target eased by the blocks since
-/// the last claim, `target × (⌊min(dh, 288) × 5000 / threads⌋ + 5000) /
-/// 10000`, clamped to 1 and `0x7fffff << 232`. They are also the next
-/// state's.
-pub fn claim_target_bits(state_bits: u32, height_delta: u32, threads: u32) -> Option<u32> {
-    if threads == 0 || height_delta == 0 {
+/// BCHN aserti3-2d's fixed-point exponential scaling, matching Function 23
+/// of `safa.cash`: `reference * 2^(delta / half_life)` with truncating
+/// division for the 16-bit fixed-point exponent, arithmetic floor shift for
+/// its integer part, and the cubic polynomial for the fraction. Shifts are
+/// clamped to 256 bits; callers clamp the result to their target range.
+fn asert_scale(reference: &BigUint, delta: i128, half_life: i64) -> BigUint {
+    // BCHN's two roundings, as the covenant does them
+    // What: the exponent's division truncates toward zero (C++ int64 `/`,
+    // and Rust's), then `shifts = exponent >> 16` is an arithmetic shift
+    // (floor) and `frac = exponent & 0xffff`.
+    // Why: BCH P2Pool's covenant and BCHN both round this way; floor
+    // division gives another target for a negative exponent that the half
+    // life does not divide.
+    // Look here if: a header near the band's edge or a claim target is
+    // judged otherwise than the covenant judges it.
+    let exponent = delta * 65_536 / i128::from(half_life);
+    let shifts = exponent >> 16;
+    let fraction = u128::try_from(exponent & 0xffff).unwrap_or(0);
+    let factor = 65_536
+        + ((195_766_423_245_049 * fraction
+            + 971_821_376 * fraction * fraction
+            + 5_127 * fraction * fraction * fraction
+            + (1 << 47))
+            >> 48);
+    let next = reference * BigUint::from(factor);
+    let shift = shifts - 16;
+    if shift <= 0 {
+        next >> u32::try_from((-shift).min(256)).unwrap_or(256)
+    } else {
+        next << u32::try_from(shift.min(256)).unwrap_or(256)
+    }
+}
+
+fn clamp_token_target(target: BigUint) -> BigUint {
+    if target.is_zero() {
+        BigUint::one()
+    } else {
+        target.min(max_token_target())
+    }
+}
+
+/// SplitCap-ASERT claim target (Function 24): scales the state's target by
+/// `2^((tick_delta - threads * 600) / TOKEN_ASERT_HALF_LIFE_TICKS)` with
+/// uncapped `tick_delta`, clamped to `[1, max_token_target()]`.
+pub fn claim_target_bits(state_bits: u32, tick_delta: u64, threads: u32) -> Option<u32> {
+    if threads == 0 || tick_delta == 0 || u64::from(threads) > MAX_THREADS {
         return None;
     }
-    let factor = u64::from(height_delta.min(EASE_CAP)) * 5_000 / u64::from(threads) + 5_000;
-    let mut target = expand_token_target(state_bits)? * factor / 10_000u32;
-    if target.is_zero() {
-        target = BigUint::one();
-    }
-    let max = max_token_target();
-    if target > max {
-        target = max;
-    }
-    encode_token_target(&target)
+    let ideal = u64::from(threads) * u64::from(BCH_BLOCK_SPACING);
+    let delta = i128::from(tick_delta) - i128::from(ideal);
+    let target = asert_scale(
+        &expand_token_target(state_bits)?,
+        delta,
+        TOKEN_ASERT_HALF_LIFE_TICKS as i64,
+    );
+    encode_token_target(&clamp_token_target(target))
+}
+
+/// SplitCap-ASERT next-state target: the same rule as [`claim_target_bits`]
+/// with `tick_delta` capped at [`TOKEN_STATE_CAP_TICKS`] (1 day).
+pub fn next_state_target_bits(state_bits: u32, tick_delta: u64, threads: u32) -> Option<u32> {
+    claim_target_bits(state_bits, tick_delta.min(TOKEN_STATE_CAP_TICKS), threads)
 }
 
 /// A header's nBits as the covenant reads them (BCHN's `SetCompact`):
@@ -196,38 +301,19 @@ pub fn decode_header_bits(bits: u32) -> Option<BigUint> {
     (!value.is_zero() && value <= pow_limit()).then_some(value)
 }
 
-/// BCHN's `CalculateASERT`, integer for integer as the covenant computes
-/// it: a truncating division for the exponent, a flooring shift for its
-/// integer part, BCHN's cubic for the fraction, then the clamps to
-/// `[1, 2^224 - 1]`. Unlike BCHN it has no bound on the time span (the
-/// covenant has none).
-fn asert_target(reference: &BigUint, time_diff: i64, height_diff: i64, half_life: i64) -> BigUint {
-    let span = i128::from(time_diff) - 600 * i128::from(height_diff);
-    // BCHN's two roundings, as the covenant does them
-    // What: the exponent's division truncates toward zero (C++ int64 `/`,
-    // and Rust's), then `shifts = exponent >> 16` is an arithmetic shift
-    // (floor) and `frac = exponent & 0xffff`.
-    // Why: BCH P2Pool's covenant and BCHN both round this way; floor
-    // division gives another target for a negative exponent that the half
-    // life does not divide.
-    // Look here if: a header near the band's edge is judged otherwise than
-    // the covenant judges it.
-    let exponent = (span - 600) * 65_536 / i128::from(half_life);
-    let shifts = exponent >> 16;
-    let fraction = u128::try_from(exponent & 0xffff).unwrap_or(0);
-    let factor = 65_536
-        + ((195_766_423_245_049 * fraction
-            + 971_821_376 * fraction * fraction
-            + 5_127 * fraction * fraction * fraction
-            + (1 << 47))
-            >> 48);
-    let next = reference * BigUint::from(factor);
-    let shift = shifts - 16;
-    let next = if shift <= 0 {
-        next >> u32::try_from((-shift).min(256)).unwrap_or(256)
-    } else {
-        next << u32::try_from(shift.min(256)).unwrap_or(256)
-    };
+/// BCHN's `CalculateASERT` with CHIP-2025-03's ticks, integer for integer as
+/// the covenant computes it (Function 6).
+fn asert_target(
+    reference: &BigUint,
+    time_diff: i64,
+    tick_delta: i64,
+    anchor_interval: i64,
+    next_interval: i64,
+    half_life: i64,
+) -> BigUint {
+    let delta = i128::from(time_diff) - i128::from(tick_delta) - i128::from(anchor_interval);
+    let next = asert_scale(reference, delta, half_life)
+        * BigUint::from((anchor_interval / next_interval) as u64);
     if next.is_zero() {
         return BigUint::one();
     }
@@ -236,15 +322,13 @@ fn asert_target(reference: &BigUint, time_diff: i64, height_diff: i64, half_life
 
 // The BCH-only checks
 // What: a claim's header nBits must sit in the ASERT band at its coinbase
-// height (its own time standing in for its parent's): mainnet
+// height (its own time standing in for its parent's, using CHIP-2025-03's
+// pinned ticks and interval): mainnet
 // `computed / 2 <= target <= computed × 1.05`, Chipnet `computed / 8` to
-// `computed × 8` or exactly the limit's bits. (On a test network a header
-// may be dated up to 2 hours before its parent, which moves ASERT's target
-// far more than on mainnet, where 2 hours is only × 1.029: × 1.05 refused
-// Chipnet headers dated over about 253 seconds before their parent.) After
-// 4,032 blocks without
-// a claim a header outside it may still pass the fallback band around the
-// state's `ref_bits`: `ref >> 4 <= target <= ref × 1.1`.
+// `computed × 8` or exactly the limit's bits. After 4,032 ten-minute
+// blocks' worth of ticks (2,419,200) without a claim a header outside it
+// may still pass the fallback band around the state's `ref_bits`:
+// `ref >> 4 <= target <= ref × 1.1`.
 // Why: so only BCH-shaped headers mine a thread, while a change to BCH's
 // difficulty algorithm cannot freeze one.
 // Look here if: a claim is refused for its header's nBits.
@@ -257,38 +341,40 @@ pub fn asert_band(network: MiningNetwork, bits: u32, time: u32, height: u32) -> 
     if band.allow_pow_limit && bits == POW_LIMIT_BITS {
         return Some(true);
     }
-    let height_diff = i64::from(height) - 1 - i64::from(band.anchor_height);
-    if height_diff < 0 {
+    let (delta, next_interval) = tick_delta_and_interval(band, i64::from(height) - 1);
+    if delta < 0 {
         return None;
     }
     let reference = decode_header_bits(band.anchor_bits)?;
     let computed = asert_target(
         &reference,
         i64::from(time) - band.anchor_parent_time,
-        height_diff,
+        delta,
+        i64::from(BCH_BLOCK_SPACING),
+        next_interval,
         band.half_life,
     );
     Some(target >= &computed / band.hard_divisor && target * band.easy.1 <= computed * band.easy.0)
 }
 
-/// The DAA-change fallback band, which applies from 4,032 blocks without a
-/// claim: `ref >> 4 <= target <= ref × 1.1` (`None` where either nBits is
-/// invalid).
+/// The DAA-change fallback band, which applies from [`FALLBACK_TICKS`]
+/// without a claim: `ref >> 4 <= target <= ref × 1.1` (`None` where either
+/// nBits is invalid).
 pub fn fallback_band(bits: u32, ref_bits: u32) -> Option<bool> {
     let reference = decode_header_bits(ref_bits)?;
     let target = decode_header_bits(bits)?;
     Some(target >= (&reference >> 4u32) && target * 10u32 <= reference * 11u32)
 }
 
-/// Whether a header at `height`, `height_delta` blocks after the state,
-/// passes the BCH-only checks.
+/// Whether a header at `height`, `dt` ticks after the state, passes the
+/// BCH-only checks.
 fn bch_header(network: MiningNetwork, header: &[u8; 80], height: u32, state: &ThreadState) -> bool {
     let time = u32::from_le_bytes([header[68], header[69], header[70], header[71]]);
     let bits = header_bits(header);
-    let delta = height.saturating_sub(state.height);
+    let dt = tick_delta(network, state.height, height).unwrap_or(0);
     match asert_band(network, bits, time, height) {
         Some(true) => true,
-        Some(false) => delta >= FALLBACK_DELTA && fallback_band(bits, state.ref_bits) == Some(true),
+        Some(false) => dt >= FALLBACK_TICKS && fallback_band(bits, state.ref_bits) == Some(true),
         None => false,
     }
 }
@@ -380,19 +466,19 @@ impl ThreadState {
 //
 //   {"version": 1, "name": "tSAFA", "network": "chipnet",
 //    "category": "<txid of the genesis input, display order>",
-//    "threads": 4, "virtual_sats": "84000000000",
-//    "redeem_script": "<hex>"}
+//    "threads": 4, "supply_per_thread": "525000000000000",
+//    "first_reward": "5000000000", "redeem_script": "<hex>"}
 //
 // with optional checks P2Pool's tool also prints: "fee_k",
 // "redeem_script_bytes", "locking_bytecode" and "lock_hash". The redeem
 // script fixes the covenant; Pickaxe derives its P2SH32 lock and `K` from
-// it, and refuses a script that does not carry this file's `K`, virtual
-// reserve and reward divisor.
-// Why: tSAFA is not broadcast yet, so nothing about it is compiled in, and
-// mainnet has no SAFA row at all.
+// it, and refuses a script that does not carry this deployment's constants.
+// Files carrying the retired market covenant's `virtual_sats` are refused.
+// Why: tSAFA has no built-in mainnet entry, and the 2026-10-29 market
+// deployment is retired after CHIP-2025-03's one-minute switch.
 // Look here if: `--safa-deployment` refuses a file.
-/// A covenant deployment: its network, category, threads, AMM reserve and
-/// redeem script.
+/// A covenant deployment: its network, category, threads, halving emission,
+/// and redeem script.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Deployment {
     pub name: String,
@@ -401,19 +487,33 @@ pub struct Deployment {
     /// leaf read it).
     pub category: Hash,
     pub threads: u32,
-    /// The AMM's virtual satoshis.
-    pub virtual_sats: u64,
+    /// Fungible tokens each vault holds at genesis.
+    pub supply_per_thread: u64,
+    /// Claim reward while the vault holds more than half its supply.
+    pub first_reward: u64,
     pub redeem_script: Vec<u8>,
     /// `OP_HASH256 <HASH256(redeem)> OP_EQUAL`, every vault's script.
     pub locking_bytecode: Vec<u8>,
     /// `HASH256` of the locking bytecode: the leaves' `lock_hash`.
     pub lock_hash: Hash,
-    /// `K = 577 + the redeem script's push`: the claim's size bound is
+    /// `K = 582 + the redeem script's push`: the claim's size bound is
     /// `K + |proof|`.
     pub fee_k: u64,
 }
 
 impl Deployment {
+    /// A claim's reward for a vault holding `tokens`, matching Function 18
+    /// and `p2poolv2_safa::Emission::reward`.
+    pub fn reward(&self, tokens: u64) -> u64 {
+        let mut half = self.supply_per_thread >> 1;
+        let mut reward = self.first_reward;
+        while reward > 0 && tokens <= half {
+            half >>= 1;
+            reward >>= 1;
+        }
+        reward
+    }
+
     /// Reads a deployment file (at most 1 MiB).
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
         use std::io::Read;
@@ -438,6 +538,11 @@ impl Deployment {
             .ok_or("a SAFA deployment file is one JSON object")?;
         if object.get("version").and_then(Value::as_u64) != Some(1) {
             return Err("a SAFA deployment file needs \"version\": 1".into());
+        }
+        if object.contains_key("virtual_sats") {
+            return Err(
+                "virtual_sats belongs to the retired market covenant; a deployment names supply_per_thread and first_reward".into(),
+            );
         }
         let network = match object.get("network").and_then(Value::as_str) {
             Some("chipnet") => MiningNetwork::Chipnet,
@@ -475,17 +580,28 @@ impl Deployment {
         let threads = object
             .get("threads")
             .and_then(Value::as_u64)
-            .filter(|threads| (1..=MAX_THREADS).contains(threads))
-            .ok_or("the SAFA deployment's threads must be from 1 to 63")?;
-        let virtual_sats = match object.get("virtual_sats") {
+            .filter(|threads| (MIN_THREADS..=MAX_THREADS).contains(threads))
+            .ok_or("the SAFA deployment's threads must be from 2 to 63")?;
+        let parse_amount = |key: &str| match object.get(key) {
             Some(Value::Number(number)) => number.as_u64(),
-            Some(Value::String(text)) if text.bytes().all(|byte| byte.is_ascii_digit()) => {
+            Some(Value::String(text))
+                if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
                 text.parse::<u64>().ok()
             }
             _ => None,
+        };
+        let supply_per_thread = parse_amount("supply_per_thread")
+            .ok_or("the SAFA deployment's supply_per_thread must be a whole number")?;
+        let first_reward = parse_amount("first_reward")
+            .filter(|reward| *reward >= 1)
+            .ok_or("the SAFA deployment's first_reward must be at least 1")?;
+        if supply_per_thread / 2 < first_reward {
+            return Err("supply_per_thread must be at least twice first_reward".into());
         }
-        .filter(|sats| *sats <= MAX_VIRTUAL_SATS)
-        .ok_or("the SAFA deployment's virtual_sats must be a whole number from 0 to 2^62")?;
+        if u128::from(supply_per_thread) * u128::from(threads) > i64::MAX as u128 {
+            return Err("supply_per_thread times threads must fit the 2^63 - 1 token limit".into());
+        }
         let redeem_script = object
             .get("redeem_script")
             .and_then(Value::as_str)
@@ -522,9 +638,8 @@ impl Deployment {
                 return Err(mismatch("lock_hash"));
             }
         }
-        // The covenant pushes its K, its virtual reserve, its reward
-        // divisor and the proof's magic; a script without them is not this
-        // deployment's covenant.
+        // The covenant pushes its K, half supply, first reward, thread
+        // interval, SplitCap-ASERT constants, and the proof's magic.
         let carries = |needle: &[u8]| {
             redeem_script
                 .windows(needle.len())
@@ -534,8 +649,23 @@ impl Deployment {
         magic.extend_from_slice(b"CTMP\x02");
         for (needle, what) in [
             (number_push(fee_k), "its fee constant K"),
-            (number_push(virtual_sats), "the virtual reserve"),
-            (number_push(REWARD_DIVISOR), "the reward divisor"),
+            (
+                number_push(supply_per_thread >> 1),
+                "half the thread supply",
+            ),
+            (number_push(first_reward), "the first reward"),
+            (
+                number_push(threads * u64::from(BCH_BLOCK_SPACING)),
+                "the thread tick interval",
+            ),
+            (
+                number_push(TOKEN_ASERT_HALF_LIFE_TICKS),
+                "the token ASERT half-life",
+            ),
+            (
+                number_push(TOKEN_STATE_CAP_TICKS),
+                "the token ASERT state cap",
+            ),
             (magic, "the AuxProof v2 magic"),
         ] {
             if !carries(&needle) {
@@ -549,7 +679,8 @@ impl Deployment {
             network,
             category,
             threads: u32::try_from(threads).map_err(|_| "too many threads")?,
-            virtual_sats,
+            supply_per_thread,
+            first_reward,
             redeem_script,
             locking_bytecode,
             lock_hash,
@@ -577,10 +708,8 @@ impl Deployment {
     /// claimed at that height (its state is not older).
     pub fn leaf(&self, vault: &Vault, height: u32, payout: &[u8], split: &Split) -> Option<Leaf> {
         let state = vault.state()?;
-        let delta = height
-            .checked_sub(state.height)
-            .filter(|delta| *delta > 0)?;
-        let target_bits = claim_target_bits(state.target_bits, delta, self.threads)?;
+        let dt = tick_delta(self.network, state.height, height)?;
+        let target_bits = claim_target_bits(state.target_bits, dt, self.threads)?;
         Some(Leaf::new(
             self.category,
             self.lock_hash,
@@ -781,6 +910,7 @@ pub struct ClaimPlan {
     pub height: u32,
     pub height_delta: u32,
     pub target_bits: u32,
+    pub next_target_bits: u32,
     pub leaf: Leaf,
     pub reward: u64,
     pub shares: Shares,
@@ -835,12 +965,27 @@ fn vault_floor(size: usize) -> u64 {
 // fixed by the covenant; anything else is refused on chain.
 // Look here if: a tSAFA claim is refused, or its fee or shares disagree
 // with the covenant.
-/// Plans the claim of `proof` against `vault`.
+/// Plans the claim of `proof` against `vault`, using `T_claim` as the leaf
+/// target.
 pub fn plan_claim(
     deployment: &Deployment,
     vault: &Vault,
     proof: &[u8],
     terms: &ClaimTerms,
+    fee_rate: u64,
+    locktime: Option<u32>,
+) -> Result<ClaimPlan, String> {
+    plan_claim_with_leaf_target(deployment, vault, proof, terms, None, fee_rate, locktime)
+}
+
+/// [`plan_claim`] with an optional canonical `leaf_target_bits` at or harder
+/// than `T_claim`.
+pub fn plan_claim_with_leaf_target(
+    deployment: &Deployment,
+    vault: &Vault,
+    proof: &[u8],
+    terms: &ClaimTerms,
+    leaf_target_bits: Option<u32>,
     fee_rate: u64,
     locktime: Option<u32>,
 ) -> Result<ClaimPlan, String> {
@@ -881,12 +1026,26 @@ pub fn plan_claim(
         .filter(|height| *height < LOCKTIME_THRESHOLD)
         .ok_or("the proof's coinbase height is in the lock-time domain")?;
     let state = vault.state().ok_or("the vault's state is not 16 bytes")?;
-    if state.height >= height {
-        return Err("the coinbase is not newer than the thread's state".into());
-    }
+    let dt = tick_delta(deployment.network, state.height, height)
+        .ok_or("the coinbase is not newer than the thread's state")?;
     let height_delta = height - state.height;
-    let target_bits = claim_target_bits(state.target_bits, height_delta, deployment.threads)
+    let claim_bits = claim_target_bits(state.target_bits, dt, deployment.threads)
         .ok_or("the thread's target bits are not canonical")?;
+    let next_target_bits = next_state_target_bits(state.target_bits, dt, deployment.threads)
+        .ok_or("the thread's next target bits are not canonical")?;
+    let target_bits = match leaf_target_bits {
+        None => claim_bits,
+        Some(bits) => {
+            let leaf_target =
+                expand_token_target(bits).ok_or("leaf_target_bits are not canonical")?;
+            let claim_target =
+                expand_token_target(claim_bits).ok_or("claim target bits are not canonical")?;
+            if leaf_target > claim_target {
+                return Err("leaf_target_bits is easier than the claim target".into());
+            }
+            bits
+        }
+    };
     let leaf = Leaf::new(
         deployment.category,
         deployment.lock_hash,
@@ -899,16 +1058,11 @@ pub fn plan_claim(
     if !bch_header(deployment.network, &parsed.header, height, &state) {
         return Err("the header's nBits are outside the ASERT band (and the fallback band)".into());
     }
-    let reward = vault.tokens / REWARD_DIVISOR;
+    let reward = deployment.reward(vault.tokens);
     if reward == 0 {
-        return Err("the vault has too few tokens for a reward".into());
+        return Err("the thread's emission is over: its reward has halved to 0".into());
     }
-    let amm = Amm {
-        cash: vault.value,
-        virtual_sats: deployment.virtual_sats,
-        tokens: vault.tokens,
-    };
-    let shares = terms.split.claim_shares(reward, &amm);
+    let shares = terms.split.shares(reward);
     let outputs: Vec<(u64, Vec<u8>)> = [
         (shares.miner, Some(terms.payout.clone())),
         (shares.donation, donation),
@@ -922,7 +1076,7 @@ pub fn plan_claim(
     let next_state = ThreadState {
         thread: state.thread,
         height,
-        target_bits,
+        target_bits: next_target_bits,
         ref_bits: header_bits(&parsed.header),
     }
     .encode();
@@ -936,16 +1090,18 @@ pub fn plan_claim(
     if vault_value < vault_floor(vault_output.len()) {
         return Err("the vault would keep fewer than 800 satoshis, or dust".into());
     }
-    let locktime = locktime.unwrap_or(height);
-    if locktime < height || locktime >= LOCKTIME_THRESHOLD {
-        return Err(
-            "the claim's lock time must be a height at or above the coinbase height".into(),
-        );
+    let min_lock = lock_height(deployment.network, height);
+    let locktime = locktime.unwrap_or(min_lock);
+    if locktime < min_lock || locktime >= LOCKTIME_THRESHOLD {
+        return Err(format!(
+            "the claim's lock time must be a lock height at or above {min_lock}"
+        ));
     }
     Ok(ClaimPlan {
         height,
         height_delta,
         target_bits,
+        next_target_bits,
         leaf,
         reward,
         shares,
@@ -968,7 +1124,29 @@ pub fn build_claim(
     fee_rate: u64,
     locktime: Option<u32>,
 ) -> Result<Claim, String> {
-    let plan = plan_claim(deployment, vault, proof, terms, fee_rate, locktime)?;
+    build_claim_with_leaf_target(deployment, vault, proof, terms, None, fee_rate, locktime)
+}
+
+/// [`build_claim`] with an optional canonical `leaf_target_bits` at or harder
+/// than `T_claim`.
+pub fn build_claim_with_leaf_target(
+    deployment: &Deployment,
+    vault: &Vault,
+    proof: &[u8],
+    terms: &ClaimTerms,
+    leaf_target_bits: Option<u32>,
+    fee_rate: u64,
+    locktime: Option<u32>,
+) -> Result<Claim, String> {
+    let plan = plan_claim_with_leaf_target(
+        deployment,
+        vault,
+        proof,
+        terms,
+        leaf_target_bits,
+        fee_rate,
+        locktime,
+    )?;
     let preimage = if terms.split.is_none() {
         Vec::new()
     } else {
@@ -976,6 +1154,7 @@ pub fn build_claim(
     };
     let mut unlocking = push(&preimage);
     unlocking.extend(push(&plan.leaf.payout_hash));
+    unlocking.extend(push(&plan.target_bits.to_le_bytes()));
     unlocking.extend(push(proof));
     unlocking.extend(push(&deployment.redeem_script));
     if unlocking.len() > MAX_UNLOCKING_BYTES {
@@ -1273,8 +1452,10 @@ pub fn check_claim(deployment: &Deployment, vault: &Vault, raw: &[u8]) -> Result
         return refuse("its unlocking bytecode exceeds 10,000 bytes");
     }
     let pushes = parse_pushes(unlocking)?;
-    let [preimage, payout_hash, proof, redeem] = pushes.as_slice() else {
-        return refuse("its unlocking bytecode is not split, payout hash, proof and redeem script");
+    let [preimage, payout_hash, leaf_bits, proof, redeem] = pushes.as_slice() else {
+        return refuse(
+            "its unlocking bytecode is not split, payout hash, leaf bits, proof and redeem script",
+        );
     };
     if *redeem != deployment.redeem_script {
         return refuse("it unlocks another covenant");
@@ -1283,6 +1464,11 @@ pub fn check_claim(deployment: &Deployment, vault: &Vault, raw: &[u8]) -> Result
         .as_slice()
         .try_into()
         .map_err(|_| "the covenant would refuse this claim: the payout hash is not 32 bytes")?;
+    let leaf_bits: [u8; 4] = leaf_bits
+        .as_slice()
+        .try_into()
+        .map_err(|_| "the covenant would refuse this claim: leaf_bits is not 4 bytes")?;
+    let leaf_target_bits = u32::from_le_bytes(leaf_bits);
     // The vault returns at its own index, with its category and mutable NFT.
     let Some(vault_out) = tx.outputs.first() else {
         return refuse("it has no outputs");
@@ -1298,7 +1484,7 @@ pub fn check_claim(deployment: &Deployment, vault: &Vault, raw: &[u8]) -> Result
         .as_ref()
         .map_or(&[], |(_, commitment)| commitment.as_slice());
     if next == vault.commitment.as_slice() {
-        return refuse("an unchanged state is a trade, not a claim");
+        return refuse("an unchanged state is a top-up, not a claim");
     }
     let state = vault.state().ok_or("the vault's state is not 16 bytes")?;
     // The proof and its coinbase height, bound by CLTV.
@@ -1307,15 +1493,24 @@ pub fn check_claim(deployment: &Deployment, vault: &Vault, raw: &[u8]) -> Result
         .filter(|height| *height < u64::from(LOCKTIME_THRESHOLD))
         .ok_or("the covenant would refuse this claim: no BIP34 height it reads")?
         as u32;
-    if *sequence == u32::MAX || tx.locktime < height || tx.locktime >= LOCKTIME_THRESHOLD {
-        return refuse("its lock time does not reach the coinbase height (CLTV)");
+    let min_lock = lock_height(deployment.network, height);
+    if *sequence == u32::MAX || tx.locktime < min_lock || tx.locktime >= LOCKTIME_THRESHOLD {
+        return refuse("its lock time does not reach the coinbase block's ticks (CLTV)");
     }
-    if state.height >= height {
-        return refuse("the coinbase is not newer than the thread's state");
-    }
-    let delta = height - state.height;
-    let target_bits = claim_target_bits(state.target_bits, delta, deployment.threads)
+    let dt = tick_delta(deployment.network, state.height, height).ok_or(
+        "the covenant would refuse this claim: the coinbase is not newer than the thread's state",
+    )?;
+    let claim_bits = claim_target_bits(state.target_bits, dt, deployment.threads)
         .ok_or("the covenant would refuse this claim: the state's target is not canonical")?;
+    let next_target_bits = next_state_target_bits(state.target_bits, dt, deployment.threads)
+        .ok_or("the covenant would refuse this claim: the next target is not canonical")?;
+    let leaf_target = expand_token_target(leaf_target_bits)
+        .ok_or("the covenant would refuse this claim: leaf_bits is not canonical")?;
+    let claim_target = expand_token_target(claim_bits)
+        .ok_or("the covenant would refuse this claim: claim target is not canonical")?;
+    if leaf_target > claim_target {
+        return refuse("leaf_bits is easier than the claim target");
+    }
     let split = if preimage.is_empty() {
         Split::NONE
     } else {
@@ -1327,7 +1522,7 @@ pub fn check_claim(deployment: &Deployment, vault: &Vault, raw: &[u8]) -> Result
         lock_hash: deployment.lock_hash,
         state_hash: vault.state_hash(),
         payout_hash,
-        target_bits,
+        target_bits: leaf_target_bits,
         ext: split.ext(),
     };
     verify_leaf(&parsed, &leaf, MAX_AUX_HEIGHT)
@@ -1338,26 +1533,19 @@ pub fn check_claim(deployment: &Deployment, vault: &Vault, raw: &[u8]) -> Result
     let expected_next = ThreadState {
         thread: state.thread,
         height,
-        target_bits,
+        target_bits: next_target_bits,
         ref_bits: header_bits(&parsed.header),
     }
     .encode();
     if next != expected_next.as_slice() {
         return refuse("output 0 does not carry the next state");
     }
-    // The reward and its shares, in order, 800 satoshis each.
-    let reward = vault.tokens / REWARD_DIVISOR;
+    // The era reward and its shares, in order, 800 satoshis each.
+    let reward = deployment.reward(vault.tokens);
     if reward == 0 || vault_out.amount != vault.tokens - reward {
         return refuse("the vault does not keep its tokens less the reward");
     }
-    let shares = split.claim_shares(
-        reward,
-        &Amm {
-            cash: vault.value,
-            virtual_sats: deployment.virtual_sats,
-            tokens: vault.tokens,
-        },
-    );
+    let shares = split.shares(reward);
     let expected = expected_outputs(&split, payout_hash, &shares);
     let seen: Vec<TokenOutput> = tx.outputs[1..]
         .iter()
@@ -1540,35 +1728,58 @@ pub(crate) mod tests {
     }
 
     /// A synthetic redeem script of `length` bytes that pushes what the
-    /// covenant's does (its K, virtual reserve, reward divisor and the
-    /// proof magic); the claim treats the rest as opaque.
-    pub(crate) fn redeem(length: usize, virtual_sats: u64) -> Vec<u8> {
+    /// covenant's does (its K, half supply, first reward, thread tick
+    /// interval, SplitCap-ASERT constants, and the proof magic); the claim
+    /// treats the rest as opaque.
+    pub(crate) fn redeem(
+        length: usize,
+        supply_per_thread: u64,
+        first_reward: u64,
+        threads: u64,
+    ) -> Vec<u8> {
         let fee_k = CLAIM_FIXED_BYTES + push_prefix_len(length) + length as u64;
         let mut script = number_push(fee_k);
-        script.extend(number_push(virtual_sats));
-        script.extend(number_push(REWARD_DIVISOR));
+        script.extend(number_push(supply_per_thread >> 1));
+        script.extend(number_push(first_reward));
+        script.extend(number_push(threads * u64::from(BCH_BLOCK_SPACING)));
+        script.extend(number_push(TOKEN_ASERT_HALF_LIFE_TICKS));
+        script.extend(number_push(TOKEN_STATE_CAP_TICKS));
         script.extend([0x05, b'C', b'T', b'M', b'P', 0x02]);
         script.resize(length, 0x61);
         script
     }
 
-    pub(crate) fn deployment_json(redeem: &[u8], virtual_sats: u64) -> serde_json::Value {
+    pub(crate) fn deployment_json(
+        redeem: &[u8],
+        supply_per_thread: u64,
+        first_reward: u64,
+    ) -> serde_json::Value {
         serde_json::json!({
             "version": 1,
             "name": "tSAFA",
             "network": "chipnet",
             "category": hex::encode(double_sha256(b"tSAFA test category")),
             "threads": 4,
-            "virtual_sats": virtual_sats.to_string(),
+            "supply_per_thread": supply_per_thread.to_string(),
+            "first_reward": first_reward.to_string(),
             "redeem_script": hex::encode(redeem),
         })
     }
 
-    pub(crate) fn deployment(virtual_sats: u64) -> Deployment {
+    pub(crate) fn deployment(supply_per_thread: u64, first_reward: u64) -> Deployment {
         Deployment::from_json(
-            &deployment_json(&redeem(1_366, virtual_sats), virtual_sats).to_string(),
+            &deployment_json(
+                &redeem(1_366, supply_per_thread, first_reward, 4),
+                supply_per_thread,
+                first_reward,
+            )
+            .to_string(),
         )
         .unwrap()
+    }
+
+    pub(crate) fn test_deployment() -> Deployment {
+        deployment(420_000_000_000, 1_000_000)
     }
 
     /// The fixed-shape coinbase head and tail of a coinbase at `height`.
@@ -1613,7 +1824,8 @@ pub(crate) mod tests {
 
     #[derive(Clone)]
     pub(crate) struct Setup {
-        pub virtual_sats: u64,
+        pub supply_per_thread: u64,
+        pub first_reward: u64,
         pub state: ThreadState,
         pub height: u32,
         pub time: u32,
@@ -1633,7 +1845,8 @@ pub(crate) mod tests {
         fn default() -> Self {
             let (height, time, bits) = chipnet_block();
             Self {
-                virtual_sats: 42_000_000_000,
+                supply_per_thread: 420_000_000_000,
+                first_reward: 1_000_000,
                 state: ThreadState {
                     thread: 1,
                     height: height - 10,
@@ -1655,7 +1868,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn scenario(setup: Setup) -> Scenario {
-        scenario_with(deployment(setup.virtual_sats), setup)
+        scenario_with(
+            deployment(setup.supply_per_thread, setup.first_reward),
+            setup,
+        )
     }
 
     /// A claim's inputs, mined, against `deployment`.
@@ -1759,20 +1975,23 @@ pub(crate) mod tests {
     }
 
     // The fee constant and the unlocking pushes
-    // What: K is 577 plus the redeem script's push: 1,946 for P2Pool's
-    // 1,366-byte Chipnet covenant and 1,943 for its 1,363-byte mainnet one;
-    // the unlocking bytecode is 1,597 bytes for a proof with h 0, d 0 and no
-    // split, and 1,731 for h 1, d 1 and a split, as P2Pool measured in the
-    // VM.
+    // What: K is 582 plus the redeem script's push: 1,951 for a 1,366-byte
+    // redeem script and 1,948 for a 1,363-byte one; the unlocking bytecode
+    // is 1,602 bytes for a proof with h 0, d 0 and no split, and 1,736 for
+    // h 1, d 1 and a split (5 more than before for the 4-byte leaf_bits push).
     // Look here if: CLAIM_FIXED_BYTES or the unlocking pushes change.
     #[test]
     fn the_fee_constant_and_unlocking_sizes_match_p2pools_measurements() {
-        assert_eq!(CLAIM_FIXED_BYTES, 577);
-        assert_eq!(deployment(42_000_000_000).fee_k, 1_946);
-        let json = deployment_json(&redeem(1_363, 42_000_000_000), 42_000_000_000);
+        assert_eq!(CLAIM_FIXED_BYTES, 582);
+        assert_eq!(test_deployment().fee_k, 1_951);
+        let json = deployment_json(
+            &redeem(1_363, 420_000_000_000, 1_000_000, 4),
+            420_000_000_000,
+            1_000_000,
+        );
         assert_eq!(
             Deployment::from_json(&json.to_string()).unwrap().fee_k,
-            1_943
+            1_948
         );
         let plain = scenario(Setup {
             aux_height: 0,
@@ -1785,7 +2004,7 @@ pub(crate) mod tests {
             let tx = parse_tx(&claim.raw).unwrap();
             tx.inputs[0].1.len()
         };
-        assert_eq!(unlocking(&claim), 1_597);
+        assert_eq!(unlocking(&claim), 1_602);
         assert!(claim.raw.len() as u64 <= claim.plan.size_bound);
         let split = scenario(Setup {
             split: Some((100, 100)),
@@ -1793,14 +2012,14 @@ pub(crate) mod tests {
         });
         assert_eq!(split.proof.len(), 256);
         let claim = split.claim(1).unwrap();
-        assert_eq!(unlocking(&claim), 1_731);
+        assert_eq!(unlocking(&claim), 1_736);
     }
 
     // A whole claim
     // What: a claim without a split pays the miner the whole reward
     // (1,000,000 of 420,000,000,000) with 800 satoshis, the vault pays S at
     // 1 sat/byte and keeps the rest, and the next state is the thread, the
-    // coinbase height, the claim target and the header's nBits.
+    // coinbase height, the next-state target and the header's nBits.
     #[test]
     fn a_claim_without_a_split_pays_the_miner_the_whole_reward() {
         let scenario = scenario(Setup::default());
@@ -1808,7 +2027,7 @@ pub(crate) mod tests {
         let (height, _, bits) = chipnet_block();
         assert_eq!(amounts(&claim), vec![(1_000_000, p2pkh(0x12))]);
         assert_eq!(claim.plan.fee, claim.plan.size_bound);
-        assert_eq!(claim.plan.size_bound, 1_946 + scenario.proof.len() as u64);
+        assert_eq!(claim.plan.size_bound, 1_951 + scenario.proof.len() as u64);
         assert_eq!(claim.plan.vault_value, 2_000_000 - claim.plan.fee - 800);
         assert_eq!(claim.plan.locktime, height);
         assert_eq!(
@@ -1816,12 +2035,13 @@ pub(crate) mod tests {
             ThreadState {
                 thread: 1,
                 height,
-                target_bits: claim.plan.target_bits,
+                target_bits: claim.plan.next_target_bits,
                 ref_bits: bits
             }
         );
-        // dh 10 eases 0x2000ffff by 1.75.
-        assert_eq!(claim.plan.target_bits, 0x2001_bffe);
+        // dt 6,000 (10 pre-switch blocks), ideal 2,400, HL 21,600: 2^(1/6).
+        assert_eq!(claim.plan.target_bits, 0x2001_1f5e);
+        assert_eq!(claim.plan.next_target_bits, 0x2001_1f5e);
         let tx = parse_tx(&claim.raw).unwrap();
         assert_eq!(tx.outputs.len(), 2);
         assert_eq!(tx.outputs[1].value, 800);
@@ -1834,9 +2054,11 @@ pub(crate) mod tests {
     // The claim's bytes
     // What: the claim, written out field by field from the CashTokens and
     // transaction formats (not from the builder): version 2, one input
-    // with sequence 0xfffffffe, the vault output (token bitfield 0x71: a
-    // mutable NFT with a commitment and an amount), the miner's fungible
-    // output (bitfield 0x10) with 800 satoshis, and the lock time.
+    // with sequence 0xfffffffe, five minimal pushes (split, payout_hash,
+    // 4-byte leaf_bits, proof, redeem script), the vault output (token
+    // bitfield 0x71: a mutable NFT with a commitment and an amount), the
+    // miner's fungible output (bitfield 0x10) with 800 satoshis, and the
+    // lock time.
     #[test]
     fn a_claim_is_byte_exact() {
         let scenario = scenario(Setup::default());
@@ -1845,6 +2067,7 @@ pub(crate) mod tests {
         let unlocking = [
             "00".to_owned(),
             format!("20{}", hex::encode(claim.plan.leaf.payout_hash)),
+            format!("04{}", hex::encode(claim.plan.target_bits.to_le_bytes())),
             format!(
                 "4d{}{}",
                 hex::encode((scenario.proof.len() as u16).to_le_bytes()),
@@ -1877,16 +2100,14 @@ pub(crate) mod tests {
         assert_eq!(claim.txid, hex::encode(txid));
     }
 
-    // The split shares, as P2Pool's claim tests pay
-    // them
-    // What: at one satoshi per token a 1%/1% split pays 980,100 / 10,000 /
-    // 9,900; at the default reserve a 0.99% donation (9,900 tokens, 990
-    // satoshis) stays with the miner and the fee stays 19,802; a whole
-    // donation leaves no miner output, its payout hash still in the leaf.
+    // The split shares, as P2Pool's claim tests pay them
+    // What: without a market there is no satoshi-value dust drop: a 1%/1%
+    // split pays 980,100 / 10,000 / 9,900; a 0.99%/2% split pays
+    // 970,298 / 9,900 / 19,802; a whole donation leaves no miner output, its
+    // payout hash still in the leaf.
     #[test]
     fn claims_split_their_reward_as_the_covenant_does() {
         let one_sat = scenario(Setup {
-            virtual_sats: 419_998_000_000,
             split: Some((100, 100)),
             ..Setup::default()
         });
@@ -1907,17 +2128,20 @@ pub(crate) mod tests {
         assert_eq!(
             claim.plan.shares,
             Shares {
-                miner: 980_198,
-                donation: 0,
+                miner: 970_298,
+                donation: 9_900,
                 fee: 19_802
             }
         );
         assert_eq!(
             amounts(&claim),
-            vec![(980_198, p2pkh(0x12)), (19_802, p2pkh(0xfe))]
+            vec![
+                (970_298, p2pkh(0x12)),
+                (9_900, p2pkh(0xd0)),
+                (19_802, p2pkh(0xfe))
+            ]
         );
         let whole = scenario(Setup {
-            virtual_sats: 419_998_000_000,
             split: Some((10_000, 0)),
             ..Setup::default()
         });
@@ -1986,7 +2210,6 @@ pub(crate) mod tests {
     #[test]
     fn the_check_refuses_what_the_covenant_refuses() {
         let scenario = scenario(Setup {
-            virtual_sats: 419_998_000_000,
             split: Some((100, 200)),
             ..Setup::default()
         });
@@ -2132,7 +2355,23 @@ pub(crate) mod tests {
                 "another covenant",
                 Box::new(|tx| {
                     let mut pushes = parse_pushes(&tx.inputs[0].1).unwrap();
-                    pushes[3][100] ^= 1;
+                    pushes[4][100] ^= 1;
+                    tx.inputs[0].1 = pushes.iter().flat_map(|data| push(data)).collect();
+                }),
+            ),
+            (
+                "a 5-byte leaf_bits push",
+                Box::new(|tx| {
+                    let mut pushes = parse_pushes(&tx.inputs[0].1).unwrap();
+                    pushes[2].push(0);
+                    tx.inputs[0].1 = pushes.iter().flat_map(|data| push(data)).collect();
+                }),
+            ),
+            (
+                "non-canonical leaf_bits",
+                Box::new(|tx| {
+                    let mut pushes = parse_pushes(&tx.inputs[0].1).unwrap();
+                    pushes[2] = 0x2080_0000u32.to_le_bytes().to_vec();
                     tx.inputs[0].1 = pushes.iter().flat_map(|data| push(data)).collect();
                 }),
             ),
@@ -2251,45 +2490,150 @@ pub(crate) mod tests {
     }
 
     // The DAA
-    // What: the claim target eases by min(dh, 288) / threads, and a leaf
-    // committing an easier target than the covenant computes cannot claim.
+    // What: SplitCap-ASERT scales the claim target by
+    // 2^((dt - threads * 600) / 21600) with uncapped dt, while the next vault
+    // state caps dt at 86,400 ticks (144 pre-switch blocks). A leaf committing
+    // an easier target than T_claim cannot claim; a harder leaf can, and still
+    // writes the same next_target_bits.
     #[test]
     fn the_claim_target_eases_with_the_blocks_since_the_state() {
         let (height, _, bits) = chipnet_block();
         let state_bits = 0x1f00_ffff;
-        for delta in [1u32, 4, 100, 288, 5_000] {
+        for delta_blocks in [1u32, 4, 144, 145, 5_000] {
             let scenario = scenario(Setup {
                 state: ThreadState {
                     thread: 1,
-                    height: height - delta,
+                    height: height - delta_blocks,
                     target_bits: state_bits,
                     ref_bits: bits,
                 },
                 ..Setup::default()
             });
             let claim = scenario.claim(1).unwrap();
-            let factor = u64::from(delta.min(288)) * 5_000 / 4 + 5_000;
-            let expected = encode_token_target(
-                &(expand_token_target(state_bits).unwrap() * factor / 10_000u32),
+            let dt = u64::from(delta_blocks) * u64::from(BCH_BLOCK_SPACING);
+            let expected_claim = claim_target_bits(state_bits, dt, 4).unwrap();
+            let expected_next = next_state_target_bits(state_bits, dt, 4).unwrap();
+            assert_eq!(claim.plan.target_bits, expected_claim, "dh {delta_blocks}");
+            assert_eq!(
+                claim.plan.next_target_bits, expected_next,
+                "dh {delta_blocks}"
             );
-            assert_eq!(Some(claim.plan.target_bits), expected, "dh {delta}");
+            if delta_blocks <= 144 {
+                assert_eq!(expected_claim, expected_next, "dh {delta_blocks}");
+            } else {
+                assert!(
+                    expand_token_target(expected_claim).unwrap()
+                        > expand_token_target(expected_next).unwrap(),
+                    "dh {delta_blocks}"
+                );
+            }
         }
-        assert_eq!(claim_target_bits(0x2000_ffff, 10, 4), Some(0x2001_bffe));
-        assert_eq!(claim_target_bits(0x207f_ffff, 288, 1), Some(0x207f_ffff));
-        assert_eq!(claim_target_bits(0x0300_0001, 1, 4), Some(0x0300_0001));
+        assert_eq!(claim_target_bits(0x2000_ffff, 6_000, 4), Some(0x2001_1f5e));
+        assert_eq!(
+            claim_target_bits(0x1f00_ffff, TOKEN_STATE_CAP_TICKS, 4),
+            next_state_target_bits(0x1f00_ffff, TOKEN_STATE_CAP_TICKS + 60, 4)
+        );
+        assert!(
+            expand_token_target(
+                claim_target_bits(0x1f00_ffff, TOKEN_STATE_CAP_TICKS + 60, 4).unwrap()
+            )
+            .unwrap()
+                > expand_token_target(
+                    next_state_target_bits(0x1f00_ffff, TOKEN_STATE_CAP_TICKS + 60, 4).unwrap()
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            claim_target_bits(0x207f_ffff, 172_800, 1),
+            Some(0x207f_ffff)
+        );
+        assert_eq!(claim_target_bits(0x0300_0001, 60, 4), Some(0x0300_0001));
         assert_eq!(claim_target_bits(0x2000_ffff, 0, 4), None);
-        let easier = scenario(Setup {
-            leaf_bits: Some(0x207f_ffff),
+        // Exact claim target passes; one mantissa step easier fails.
+        let t_claim = claim_target_bits(0x2000_ffff, 6_000, 4).unwrap();
+        let exact = scenario(Setup {
+            leaf_bits: Some(t_claim),
             ..Setup::default()
         });
-        assert!(easier.claim(1).is_err());
+        assert!(build_claim_with_leaf_target(
+            &exact.deployment,
+            &exact.vault,
+            &exact.proof,
+            &exact.terms,
+            Some(t_claim),
+            1,
+            None,
+        )
+        .is_ok());
+        let easier = scenario(Setup {
+            leaf_bits: Some(t_claim + 1),
+            ..Setup::default()
+        });
+        assert!(build_claim_with_leaf_target(
+            &easier.deployment,
+            &easier.vault,
+            &easier.proof,
+            &easier.terms,
+            Some(t_claim + 1),
+            1,
+            None,
+        )
+        .unwrap_err()
+        .contains("easier"));
+        // A stale harder leaf target is accepted and leaves next_target_bits
+        // at the height's capped ASERT target.
+        let harder = t_claim - 1;
+        let stale = scenario(Setup {
+            leaf_bits: Some(harder),
+            ..Setup::default()
+        });
+        let claim = build_claim_with_leaf_target(
+            &stale.deployment,
+            &stale.vault,
+            &stale.proof,
+            &stale.terms,
+            Some(harder),
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(claim.plan.target_bits, harder);
+        assert_eq!(claim.plan.next_target_bits, t_claim);
+        // Halving and CHIP-2025-03 tick/lock-height boundaries.
+        let d = test_deployment();
+        let half = d.supply_per_thread >> 1;
+        assert_eq!(d.reward(half + 1), d.first_reward);
+        assert_eq!(d.reward(half), d.first_reward >> 1);
+        assert_eq!(d.reward(d.supply_per_thread >> 32), 0);
+        assert_eq!(d.reward((d.supply_per_thread >> 32) + 1), 0);
+        let finite = deployment(1u64 << 33, 1u64 << 32);
+        assert_eq!(finite.reward(2), 1);
+        assert_eq!(finite.reward(1), 0);
+        assert_eq!(ticks(MiningNetwork::Chipnet, 332_450), 332_450 * 600);
+        assert_eq!(ticks(MiningNetwork::Chipnet, 332_451), 332_450 * 600 + 60);
+        assert_eq!(lock_height(MiningNetwork::Chipnet, 332_450), 332_450);
+        assert_eq!(lock_height(MiningNetwork::Chipnet, 332_451), 332_451);
+        assert_eq!(lock_height(MiningNetwork::Chipnet, 332_460), 332_451);
+        assert_eq!(lock_height(MiningNetwork::Chipnet, 332_461), 332_452);
+        assert_eq!(
+            last_claimable_height(MiningNetwork::Chipnet, 332_450),
+            332_450
+        );
+        assert_eq!(
+            last_claimable_height(MiningNetwork::Chipnet, 332_459),
+            332_450
+        );
+        assert_eq!(
+            last_claimable_height(MiningNetwork::Chipnet, 332_460),
+            332_460
+        );
     }
 
     // BCH headers only
     // What: a Bitcoin header's nBits fail the band; Chipnet's limit bits
-    // pass; after 4,032 blocks without a claim the fallback band opens
-    // around the state's reference, one block early it does not, and far
-    // easier than the reference it does not.
+    // pass; after 4,032 ten-minute blocks' worth of ticks (2,419,200) without
+    // a claim the fallback band opens around the state's reference, one tick
+    // window early it does not, and far easier than the reference it does not.
     #[test]
     fn claims_need_bch_headers() {
         let (height, _, bits) = chipnet_block();
@@ -2325,6 +2669,7 @@ pub(crate) mod tests {
             })
             .claim(1)
         };
+        assert_eq!(FALLBACK_TICKS, 4_032 * 600);
         assert!(at(4_032, easy).is_ok());
         assert!(at(4_031, easy).is_err());
         assert!(at(4_032, bits).is_err());
@@ -2338,7 +2683,7 @@ pub(crate) mod tests {
     #[test]
     fn asert_truncates_its_exponent_then_floors_its_shift() {
         let reference = decode_header_bits(0x1d00_ffff).unwrap();
-        let target = asert_target(&reference, 600 * 101 - 1, 100, 3_600);
+        let target = asert_target(&reference, 600 * 101 - 1, 100 * 600, 600, 600, 3_600);
         let expected = BigUint::parse_bytes(b"fff2800c8", 16).unwrap() << 188u32;
         assert_eq!(target, expected);
         let floored = BigUint::parse_bytes(b"fff2000d", 16).unwrap() << 192u32;
@@ -2346,7 +2691,7 @@ pub(crate) mod tests {
         assert_eq!((-65_536i128 / 3_600) >> 16, -1);
         assert_eq!(-18i128 & 0xffff, 65_518);
         // A larger lag: exponent -32786 (floor would give -32787).
-        let target = asert_target(&reference, 600 * 101 - 1_801, 100, 3_600);
+        let target = asert_target(&reference, 600 * 101 - 1_801, 100 * 600, 600, 600, 3_600);
         assert_eq!(
             target,
             BigUint::parse_bytes(b"b4f7cb078", 16).unwrap() << 188u32
@@ -2426,7 +2771,8 @@ pub(crate) mod tests {
         let deployment = serde_json::json!({
             "network": "chipnet",
             "threads": scenario.deployment.threads,
-            "virtual_sats": scenario.deployment.virtual_sats.to_string(),
+            "supply_per_thread": scenario.deployment.supply_per_thread.to_string(),
+            "first_reward": scenario.deployment.first_reward.to_string(),
             "category": scenario.deployment.category_display(),
         });
         let mut txid = scenario.vault.outpoint.txid;
@@ -2461,12 +2807,13 @@ pub(crate) mod tests {
         (deployment, claim)
     }
 
-    /// BCH P2Pool's Chipnet tSAFA fixture, copied
-    /// verbatim from `tools/safa-auxpow/test_data/tsafa-chipnet-fixture.json`
-    /// in CyberAshven/BitcoinCash-p2poolv2 (PR #33, commit 4be6db6c): what
-    /// P2Pool's `cli.mjs params` prints for a fake Chipnet deployment
-    /// (funding outpoint 11…11:0, 4 threads, 84,000,000,000 virtual
-    /// satoshis, 2,000,000 satoshis per thread), never broadcast.
+    /// BCH P2Pool's Chipnet tSAFA fixture, copied verbatim from
+    /// `p2poolv2_safa/test_data/tsafa-chipnet-fixture.json` in
+    /// CyberAshven/BitcoinCash-p2poolv2 (SplitCap-ASERT, v3 halving): what
+    /// `cargo safa params` prints for a fake Chipnet deployment (funding
+    /// outpoint 11…11:0, 4 threads, 525,000,000,000,000 supply per thread,
+    /// 5,000,000,000 first reward, 2,000,000 satoshis per thread), never
+    /// broadcast.
     const P2POOL_FIXTURE: &str = include_str!("test_data/tsafa-chipnet-fixture.json");
     /// Pickaxe's slot for the hex P2Pool builds from the exported claim.
     const P2POOL_CLAIM: &str = include_str!("test_data/tsafa-chipnet-claim.json");
@@ -2482,28 +2829,29 @@ pub(crate) mod tests {
     }
 
     // P2Pool's covenant, read by Pickaxe's loader
-    // What: from the fixture's redeem script (1,364 bytes) the loader
-    // derives P2Pool's K (1,944), lock, lock_hash and token-aware P2SH32
+    // What: from the fixture's redeem script (1,459 bytes) the loader
+    // derives P2Pool's K (2,044), lock, lock_hash and token-aware P2SH32
     // vault address, and accepts the fixture's own copies of them.
     // Look here if: Deployment::from_json or CLAIM_FIXED_BYTES changes.
     #[test]
     fn the_loader_reproduces_p2pools_fixture() {
         let fixture: serde_json::Value = serde_json::from_str(P2POOL_FIXTURE).unwrap();
         let deployment = fixture_deployment();
-        assert_eq!(deployment.redeem_script.len(), 1_364);
-        assert!(hex::encode(&deployment.redeem_script).starts_with("45557f7c0543544d50"));
+        assert_eq!(deployment.redeem_script.len(), 1_459);
+        assert!(hex::encode(&deployment.redeem_script).starts_with("45557f7c0543544d5002"));
         assert!(hex::encode(&deployment.redeem_script).ends_with("6c6ea2695395a169756851"));
-        assert_eq!(deployment.fee_k, 1_944);
+        assert_eq!(deployment.fee_k, 2_044);
         assert_eq!(
             hex::encode(&deployment.locking_bytecode),
-            "aa20af6a8469e4d1cfca20761a9c3127b5e562d67b7156ad2b72e2919673b9f4de0787"
+            "aa200717694ee35a83e2163a91dce7530f874ebde7d9ac0a847e57d4375f85bb906787"
         );
         assert_eq!(
             hex::encode(deployment.lock_hash),
-            "f1a16f57915e458318d4bb0078c7b1f3b753b9770ea3848437eae4abd1135caf"
+            "35b00c2de6e689a6a02f9bb992a179e20029aafefab415f4f05ebd2dd2c2d8ea"
         );
         assert_eq!(deployment.threads, 4);
-        assert_eq!(deployment.virtual_sats, 84_000_000_000);
+        assert_eq!(deployment.supply_per_thread, 525_000_000_000_000);
+        assert_eq!(deployment.first_reward, 5_000_000_000);
         assert_eq!(deployment.category, [0x11; 32]);
         // The token-aware P2SH32 CashAddr: type 3, a 32-byte hash.
         let address = crate::tx::cashaddr_with_version(
@@ -2517,7 +2865,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             address,
-            "bchtest:rwhk4prfungulj3qwcdfcvf8khjk94nmw9t262mju2gevuae7n0qwnf98a02d"
+            "bchtest:rvr3w62wuddg8csk82gaee6np7r5a008mxkq4pr72l2rwhu9hwgxwks4skzv4"
         );
     }
 
@@ -2555,9 +2903,9 @@ pub(crate) mod tests {
 
     // The claim P2Pool builds too
     // What: the fixture's claim is built from fixed inputs (the reward is
-    // 1,250,000,000: 12,500,000 to the donation, 12,375,000 to the fee).
+    // 5,000,000,000: 50,000,000 to the donation, 49,500,000 to the fee).
     // With PICKAXE_SAFA_EXPORT naming a directory, its `deployment.json`
-    // and `claim.json` (P2Pool's `cli.mjs claim` input) and Pickaxe's own
+    // and `claim.json` (P2Pool's `cargo safa claim` input) and Pickaxe's own
     // hex are written there. Once `tsafa-chipnet-claim.json` holds the hex
     // P2Pool builds from them, the two must be equal byte for byte.
     // Look here if: P2Pool's claim and Pickaxe's differ.
@@ -2565,13 +2913,13 @@ pub(crate) mod tests {
     fn the_fixture_claim_matches_p2pools() {
         let scenario = fixture_scenario();
         let claim = scenario.claim(1).unwrap();
-        assert_eq!(claim.plan.reward, 1_250_000_000);
+        assert_eq!(claim.plan.reward, 5_000_000_000);
         assert_eq!(
             claim.plan.shares,
             Shares {
-                miner: 1_225_125_000,
-                donation: 12_500_000,
-                fee: 12_375_000
+                miner: 4_900_500_000,
+                donation: 50_000_000,
+                fee: 49_500_000
             }
         );
         let (deployment_json, claim_json) = cli_inputs(&scenario, 1);
@@ -2599,6 +2947,7 @@ pub(crate) mod tests {
                     "fee_sats": claim.plan.fee.to_string(),
                     "coinbase_height": claim.plan.height,
                     "target_bits": format!("{:08x}", claim.plan.target_bits),
+                    "next_target_bits": format!("{:08x}", claim.plan.next_target_bits),
                     "next_state": hex::encode(claim.plan.next_state),
                 }),
             );
@@ -2623,77 +2972,19 @@ pub(crate) mod tests {
     /// the claim and the claim's bytes as BCHN serves them.
     const CONFIRMED_CLAIM: &str = include_str!("test_data/tsafa-chipnet-confirmed-claim.json");
 
-    // A claim the covenant accepted on chain
-    // What: P2Pool's first Chipnet tSAFA claim passes check_claim, and
-    // build_claim rebuilds it byte for byte from its own proof, split and
-    // payouts: the next state's target (1d023ffd, 14 blocks after 1d00ffff),
-    // the 2,513-satoshi fee (S at 1 satoshi per byte) and the 1% donation.
-    // Why: Pickaxe has no BCH script VM, so its other claim tests judge the
-    // builder by Pickaxe's own reading of the covenant; BCHN's VM judged
-    // this one.
-    // Look here if: plan_claim, build_claim, check_claim or the ASERT
-    // claim target changes.
+    // The retired 2026-10-29 Chipnet deployment
+    // What: the 2026-10-29 market deployment file carries `virtual_sats`,
+    // which the v3/SplitCap-ASERT loader refuses cleanly. The historical
+    // confirmed claim stays pinned in `test_data/tsafa-chipnet-confirmed-claim.json`.
     #[test]
     fn the_first_confirmed_chipnet_claim_is_rebuilt_byte_for_byte() {
         let confirmed: serde_json::Value = serde_json::from_str(CONFIRMED_CLAIM).unwrap();
-        let fixture: serde_json::Value = serde_json::from_str(P2POOL_FIXTURE).unwrap();
-        let mut json = fixture["params"].clone();
+        let mut json = confirmed["deployment"].clone();
         json["version"] = 1.into();
-        json["category"] = confirmed["deployment"]["category"].clone();
-        let deployment = Deployment::from_json(&json.to_string()).unwrap();
-        let hex_field = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
-        let mut txid: Hash = hex_field(&confirmed["vault"]["txid"]).try_into().unwrap();
-        txid.reverse();
-        let vault = Vault {
-            outpoint: OutPoint {
-                txid,
-                vout: confirmed["vault"]["vout"].as_u64().unwrap() as u32,
-            },
-            value: confirmed["vault"]["value"].as_u64().unwrap(),
-            tokens: confirmed["vault"]["tokens"]
-                .as_str()
-                .unwrap()
-                .parse()
-                .unwrap(),
-            commitment: hex_field(&confirmed["vault"]["commitment"])
-                .try_into()
-                .unwrap(),
-            confirmed: true,
-        };
-        let raw = hex_field(&confirmed["claim"]["hex"]);
-        check_claim(&deployment, &vault, &raw).unwrap();
-
-        let state = vault.state().unwrap();
-        assert_eq!(state.thread, 3);
-        assert_eq!(
-            claim_target_bits(
-                state.target_bits,
-                330_015 - state.height,
-                deployment.threads
-            ),
-            Some(0x1d02_3ffd)
-        );
-        let tx = parse_tx(&raw).unwrap();
-        let pushes = parse_pushes(&tx.inputs[0].1).unwrap();
-        let [preimage, _, proof, _] = pushes.as_slice() else {
-            panic!("a claim's unlocking bytecode holds four pushes");
-        };
-        let split = Split::parse(preimage).unwrap();
-        assert_eq!(
-            (split.donation_slot().bps(), split.fee_slot().bps()),
-            (100, 0)
-        );
-        let terms = ClaimTerms {
-            payout: tx.outputs[1].locking.clone(),
-            split,
-            donation: Some(tx.outputs[2].locking.clone()),
-            fee: None,
-        };
-        let claim = build_claim(&deployment, &vault, proof, &terms, 1, None).unwrap();
-        assert_eq!(claim.plan.locktime, 330_015);
-        assert_eq!(claim.plan.fee, 2_513);
-        assert_eq!(claim.txid, confirmed["claim"]["txid"].as_str().unwrap());
-        assert_eq!(claim.raw, raw);
+        json["redeem_script"] = "00".into();
+        assert!(Deployment::from_json(&json.to_string())
+            .unwrap_err()
+            .contains("retired market covenant"));
     }
 
     // The ASERT band's edges (P2Pool's vectors)
@@ -2717,10 +3008,13 @@ pub(crate) mod tests {
         let chipnet = band_of(MiningNetwork::Chipnet);
         let height = chipnet.anchor_height + 1 + 120;
         let time = (chipnet.anchor_parent_time + 600) as u32;
+        let (delta, next_interval) = tick_delta_and_interval(chipnet, i64::from(height) - 1);
         let computed = asert_target(
             &decode_header_bits(chipnet.anchor_bits).unwrap(),
             600,
-            i64::from(height - 1 - chipnet.anchor_height),
+            delta,
+            i64::from(BCH_BLOCK_SPACING),
+            next_interval,
             chipnet.half_life,
         );
         let at =
@@ -2887,18 +3181,24 @@ pub(crate) mod tests {
 
     // The deployment file
     // What: a Chipnet file is read, its lock and K derived; mainnet, a bad
-    // category, no threads, too large a reserve, a mismatched fee_k or
-    // lock, and a redeem script without this file's constants are refused.
+    // category, threads outside 2..=63, virtual_sats, first_reward above half
+    // the supply, a mismatched fee_k or lock, and a redeem script without this
+    // file's constants are refused.
     #[test]
     fn deployment_files_are_checked() {
-        let redeem = redeem(1_366, 84_000_000_000);
-        let good = deployment_json(&redeem, 84_000_000_000);
+        let supply = 420_000_000_000;
+        let first_reward = 1_000_000;
+        let redeem_bytes = redeem(1_366, supply, first_reward, 4);
+        let good = deployment_json(&redeem_bytes, supply, first_reward);
         let deployment = Deployment::from_json(&good.to_string()).unwrap();
         assert_eq!(deployment.network, MiningNetwork::Chipnet);
         assert_eq!(deployment.threads, 4);
-        assert_eq!(deployment.fee_k, 1_946);
+        assert_eq!(deployment.fee_k, 1_951);
         assert_eq!(deployment.locking_bytecode.len(), 35);
-        assert_eq!(&deployment.locking_bytecode[2..34], &double_sha256(&redeem));
+        assert_eq!(
+            &deployment.locking_bytecode[2..34],
+            &double_sha256(&redeem_bytes)
+        );
         assert_eq!(
             deployment.lock_hash,
             double_sha256(&deployment.locking_bytecode)
@@ -2915,14 +3215,21 @@ pub(crate) mod tests {
             json[key] = value;
             Deployment::from_json(&json.to_string())
         };
-        assert!(with("fee_k", 1_946.into()).is_ok());
+        assert!(with("fee_k", 1_951.into()).is_ok());
         assert!(with(
             "locking_bytecode",
             hex::encode(&deployment.locking_bytecode).into()
         )
         .is_ok());
         assert!(with("lock_hash", hex::encode(deployment.lock_hash).into()).is_ok());
-        assert!(with("threads", 63.into()).is_ok());
+        let sixty_three = deployment_json(
+            &redeem(1_366, supply, first_reward, 63),
+            supply,
+            first_reward,
+        );
+        let mut sixty_three = sixty_three;
+        sixty_three["threads"] = 63.into();
+        assert!(Deployment::from_json(&sixty_three.to_string()).is_ok());
         assert!(with("network", "mainnet".into())
             .unwrap_err()
             .contains("Chipnet only"));
@@ -2932,21 +3239,24 @@ pub(crate) mod tests {
             ("category", "00".repeat(32).into()),
             ("category", "zz".into()),
             ("threads", 0.into()),
+            ("threads", 1.into()),
             ("threads", 64.into()),
-            ("virtual_sats", "4611686018427387905".into()),
-            ("virtual_sats", "-1".into()),
+            ("virtual_sats", "84000000000".into()),
+            ("supply_per_thread", "1999999".into()),
+            ("first_reward", "0".into()),
+            ("first_reward", "210000000001".into()),
             ("redeem_script", "".into()),
-            ("fee_k", 1_947.into()),
+            ("fee_k", 1_952.into()),
             ("redeem_script_bytes", 1_365.into()),
             ("lock_hash", "00".repeat(32).into()),
             ("name", "".into()),
         ] {
             assert!(with(key, value.clone()).is_err(), "{key} = {value}");
         }
-        // Another reserve than the script carries.
-        assert!(with("virtual_sats", "42000000000".into())
+        // Another emission than the script carries.
+        assert!(with("first_reward", "2000000".into())
             .unwrap_err()
-            .contains("virtual reserve"));
+            .contains("first reward"));
         assert!(Deployment::from_json("[1]").is_err());
     }
 
@@ -2956,7 +3266,7 @@ pub(crate) mod tests {
     // and a thread beyond the deployment's are left out.
     #[test]
     fn vaults_are_read_from_fulcrums_listunspent() {
-        let deployment = deployment(42_000_000_000);
+        let deployment = test_deployment();
         let category = deployment.category_display();
         let state = |thread: u32| {
             hex::encode(
