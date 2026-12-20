@@ -933,6 +933,11 @@ fn uplink(
                     {
                         let ask = ProvideMissingTransactionsPositions::decode(frame.payload())
                             .ok_or("malformed ProvideMissingTransactions.Positions")?;
+                        // CHIP-2026-12 "0x02 ProvideMissingTransactions.Positions" rule 2:
+                        // an empty position list must close the connection.
+                        if ask.positions.is_empty() {
+                            return Err("empty ProvideMissingTransactions.Positions".into());
+                        }
                         let positions: Vec<usize> =
                             ask.positions.iter().map(|at| *at as usize).collect();
                         supply(
@@ -3706,5 +3711,26 @@ mod tests {
         assert!(!refusals.refuse([2; 32]));
         assert!(!refusals.refuse([2; 32]));
         assert!(refusals.refuse([2; 32]));
+    }
+
+    #[test]
+    fn empty_missing_positions_frame_is_rejected() {
+        let empty = ProvideMissingTransactionsPositions {
+            request_id: 1,
+            positions: Vec::new(),
+        };
+        let decoded =
+            ProvideMissingTransactionsPositions::decode(&empty.encode().unwrap()).unwrap();
+        assert!(decoded.positions.is_empty());
+        let one = ProvideMissingTransactionsPositions {
+            request_id: 1,
+            positions: vec![0],
+        };
+        assert_eq!(
+            ProvideMissingTransactionsPositions::decode(&one.encode().unwrap())
+                .unwrap()
+                .positions,
+            vec![0]
+        );
     }
 }

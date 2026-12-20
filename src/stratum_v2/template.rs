@@ -631,6 +631,24 @@ impl BchTemplate {
         super::asert::CHIPNET.min_difficulty_gap(self.height.saturating_sub(1))
     }
 
+    /// The latest header timestamp allowed on this template's parent at `now`
+    /// under the active Faster Blocks future-time limit (CHIP-2025-03).
+    pub fn max_block_time(&self, network: crate::config::MiningNetwork, now: u32) -> u32 {
+        let mtp = self.min_time.saturating_sub(1);
+        let interval = match network {
+            crate::config::MiningNetwork::Chipnet => {
+                super::asert::CHIPNET.interval_after(self.height.saturating_sub(1))
+            }
+            crate::config::MiningNetwork::Mainnet
+                if mtp >= crate::protocol::MAINNET_FASTER_BLOCKS_ACTIVATION_TIME =>
+            {
+                60
+            }
+            _ => super::asert::SPACING,
+        };
+        super::asert::max_block_time(interval, now, mtp)
+    }
+
     // The per-template version rule
     // What: the version bits a device may roll: BIP320's for BCH blocks and
     // Case A token jobs, the token's own rule for a header-shaped token (none

@@ -8,9 +8,9 @@
 use super::super::{
     chunks::Sequences,
     extensions::{
-        negotiation_answer, requirement_refusal, ungranted, ExtensionMessage, RequestExtensions,
-        SubmitSolutionCoinbaseTx, LARGE_TEMPLATES, NEGOTIATION, REQUEST_EXTENSIONS,
-        SUBMIT_SOLUTION_COINBASE_TX,
+        format_extensions, negotiation_answer, requirement_refusal, ungranted, ExtensionMessage,
+        RequestExtensions, SubmitSolutionCoinbaseTx, LARGE_TEMPLATES, NEGOTIATION,
+        REQUEST_EXTENSIONS, SUBMIT_SOLUTION_COINBASE_TX,
     },
     server::{update_relay_stats, Relay, Shared},
     template::{BchTemplate, Hash, MAX_TX_SIZE},
@@ -92,9 +92,13 @@ pub(in crate::stratum_v2) fn serve(
         .relay
         .as_ref()
         .ok_or("template server not configured")?;
+    let peer = stream
+        .peer_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "unknown".to_owned());
     let session = Session::accept_with(stream, &public, secret, Limits::TDP_SERVER)?;
     let (mut sender, mut receiver) = session.split();
-    let result = session_loop(&mut sender, &mut receiver, shared, relay);
+    let result = session_loop(&mut sender, &mut receiver, &peer, shared, relay);
     sender.close();
     receiver.close();
     result
@@ -103,6 +107,7 @@ pub(in crate::stratum_v2) fn serve(
 fn session_loop(
     sender: &mut Sender,
     receiver: &mut Receiver,
+    peer: &str,
     shared: &Shared,
     relay: &Relay,
 ) -> Result<(), String> {
@@ -119,12 +124,15 @@ fn session_loop(
         let Some(mut frame) = next_frame(receiver, shared, deadline)? else {
             return Ok(());
         };
-        if !extension(&mut frame, sender, &mut large, true)? {
+        if !extension(&mut frame, sender, peer, &mut large, true)? {
             let reserve =
                 constraints(&mut frame)?.ok_or("template client sent no coinbase constraints")?;
             if !large {
                 // Constraints before 0x4C54 was negotiated: refused, and the
                 // refusal is final for this connection.
+                eprintln!(
+                    "Warning: SV2 template server refused {peer}: sent CoinbaseOutputConstraints before negotiating 0x4C54"
+                );
                 sender.send(requirement_refusal(0, &[], |_| false, LARGE_TEMPLATES)?)?;
                 return Err("template client did not negotiate 0x4C54".into());
             }
@@ -188,13 +196,13 @@ fn session_loop(
         }
         if active.sending() {
             match receiver.receive(Duration::from_millis(1))? {
-                Some(mut frame) => active.handle(&mut frame, sender, shared, relay)?,
+                Some(mut frame) => active.handle(&mut frame, sender, peer, shared, relay)?,
                 None => active.send_data(sender)?,
             }
             continue;
         }
         if let Some(mut frame) = receiver.receive(Duration::from_millis(100))? {
-            active.handle(&mut frame, sender, shared, relay)?;
+            active.handle(&mut frame, sender, peer, shared, relay)?;
         }
     }
     Ok(())
@@ -296,6 +304,7 @@ fn constraints(frame: &mut SerializedFrame) -> Result<Option<u32>, String> {
 fn extension(
     frame: &mut SerializedFrame,
     sender: &mut Sender,
+    peer: &str,
     large: &mut bool,
     negotiating: bool,
 ) -> Result<bool, String> {
@@ -316,6 +325,10 @@ fn extension(
         }
         *large = request.requested.contains(&LARGE_TEMPLATES);
         if !*large {
+            eprintln!(
+                "Warning: SV2 template server refused {peer}: RequestExtensions did not include 0x4C54 (requested: {})",
+                format_extensions(&request.requested)
+            );
             sender.send(requirement_refusal(
                 request.request_id,
                 &request.requested,
@@ -451,6 +464,7 @@ impl Active {
         &mut self,
         frame: &mut SerializedFrame,
         sender: &mut Sender,
+        peer: &str,
         shared: &Shared,
         relay: &Relay,
     ) -> Result<(), String> {
@@ -468,7 +482,7 @@ impl Active {
                 .chunk(chunk.template_id, &chunk.chunk, most, 0)
                 .map_err(|error| format!("template client sent {error}"));
         }
-        if extension(frame, sender, &mut true, false)? {
+        if extension(frame, sender, peer, &mut true, false)? {
             return Ok(());
         }
         match header.msg_type() {
