@@ -20,6 +20,8 @@ use std::thread::JoinHandle;
 mod asic;
 mod dashboard;
 mod launch;
+#[cfg(feature = "stratum-v2")]
+mod p2pool;
 #[cfg(all(test, feature = "gui-preview"))]
 mod preview;
 mod rig;

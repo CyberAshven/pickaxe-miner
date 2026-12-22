@@ -43,6 +43,8 @@ pub struct AsicLink {
     board: Mutex<AsicBoard>,
     controls: Mutex<Vec<ServerControl>>,
     context: OnceLock<egui::Context>,
+    /// P2Pool's screens, read only while their page shows.
+    p2pool: Mutex<Option<super::p2pool::Open>>,
 }
 
 impl AsicLink {
@@ -65,8 +67,13 @@ impl AsicLink {
             .push(control);
     }
 
+    fn p2pool(&self) -> std::sync::MutexGuard<'_, Option<super::p2pool::Open>> {
+        self.p2pool.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A new server starts with an empty board and no old requests.
     pub fn reset(&self) {
+        *self.p2pool() = None;
         *self.board.lock().unwrap_or_else(|e| e.into_inner()) = AsicBoard::default();
         self.controls
             .lock()
@@ -76,6 +83,7 @@ impl AsicLink {
 
     /// The server returned, with its error if it failed.
     pub fn finished(&self, error: Option<String>) {
+        *self.p2pool() = None;
         self.update(|board| {
             board.live = false;
             board.ended = true;
@@ -131,14 +139,17 @@ pub enum Page {
     Overview,
     Connection,
     Advanced,
+    /// P2Pool's screens, while the server runs or joins a P2Pool node (p).
+    P2pool,
 }
 
 fn page_id() -> egui::Id {
     egui::Id::unique("pickaxe.asic.page")
 }
 
-/// The workers page or the overview, which Connection info and Advanced
-/// settings open over and go back to, as in the terminal.
+/// The workers page or the overview, which Connection info, Advanced
+/// settings and P2Pool's screens open over and go back to, as in the
+/// terminal.
 fn under_id() -> egui::Id {
     egui::Id::unique("pickaxe.asic.under")
 }
@@ -190,18 +201,27 @@ pub enum Press {
     Copy(usize),
     /// Opens or hides the donation on Advanced settings (d).
     ToggleDonation,
+    /// A key for P2Pool's screens, which take every key there.
+    P2pool(crossterm::event::KeyCode),
 }
 
 /// The terminal dashboard's keys on `page`, as the window reads them from
 /// `events`: Tab between the workers page and the overview, i for
 /// Connection info, a for Advanced settings, Esc back, ←/→, + (or =) and −
-/// for the donation there, a number to copy a Connection info line, and q
-/// to stop. `under` is the page Connection info and Advanced settings go
-/// back to.
+/// for the donation there, a number to copy a Connection info line, p for
+/// P2Pool's screens, which then take every key, and q to stop. `under` is
+/// the page Connection info and Advanced settings go back to.
 pub fn page_keys(events: &[egui::Event], page: Page, under: Page) -> Vec<Press> {
     let mut presses = Vec::new();
     let mut press = |key: Option<char>, named: Option<egui::Key>| {
         let done = match (page, key, named) {
+            (Page::P2pool, Some(c), _) => Press::P2pool(crossterm::event::KeyCode::Char(c)),
+            (Page::P2pool, None, named) => {
+                let Some(code) = named.and_then(super::p2pool::terminal_key) else {
+                    return;
+                };
+                Press::P2pool(code)
+            }
             (_, Some('q'), _) => Press::Send(ServerControl::Stop),
             (Page::Connection, Some('i' | 'I'), _)
             | (Page::Connection, _, Some(egui::Key::Escape)) => Press::Open(under),
@@ -222,6 +242,7 @@ pub fn page_keys(events: &[egui::Event], page: Page, under: Page) -> Vec<Press> 
             }
             (_, Some('a' | 'A'), _) => Press::Open(Page::Advanced),
             (Page::Workers | Page::Overview, Some('i' | 'I'), _) => Press::Open(Page::Connection),
+            (Page::Workers | Page::Overview, Some('p' | 'P'), _) => Press::Open(Page::P2pool),
             (Page::Workers, _, Some(egui::Key::Tab)) => Press::Open(Page::Overview),
             (Page::Overview, _, Some(egui::Key::Tab)) => Press::Open(Page::Workers),
             _ => return,
@@ -258,6 +279,12 @@ pub fn show(ui: &mut egui::Ui, board: &AsicBoard, link: &AsicLink) {
         .frame
         .as_ref()
         .is_some_and(|frame| frame.panel.is_some());
+    // A server that ended has no node to read.
+    let p2pool = board
+        .frame
+        .as_ref()
+        .and_then(|frame| frame.p2pool.as_ref())
+        .filter(|_| !board.ended);
     let mut took_tab = false;
     if keys_free && !panel_open && board.frame.is_some() {
         let page: Page = ui.data(|data| data.get_temp(page_id())).unwrap_or_default();
@@ -274,9 +301,15 @@ pub fn show(ui: &mut egui::Ui, board: &AsicBoard, link: &AsicLink) {
                     ..
                 }
             )
-        }) && matches!(page, Page::Workers | Page::Overview);
+        }) && matches!(page, Page::Workers | Page::Overview | Page::P2pool);
         for press in page_keys(&events, page, under) {
             match press {
+                Press::Open(Page::P2pool) if p2pool.is_none() => {}
+                Press::P2pool(key) => {
+                    if super::p2pool::press(&mut link.p2pool(), key) {
+                        open_page(ui.ctx(), under);
+                    }
+                }
                 Press::Open(next) => {
                     if next == Page::Connection {
                         link.send(ServerControl::ReadAddresses);
@@ -333,12 +366,17 @@ pub fn show(ui: &mut egui::Ui, board: &AsicBoard, link: &AsicLink) {
             device_panel(ui, panel, board, link);
             return;
         }
-        let page = tabs(ui, link);
+        let page = tabs(ui, link, p2pool.is_some());
         ui.add_space(6.0);
+        if let (Page::P2pool, Some(node)) = (page, p2pool) {
+            super::p2pool::show(ui, &mut link.p2pool(), node, frame.network);
+            return;
+        }
+        *link.p2pool() = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| match page {
-                Page::Workers => workers(ui, frame, board, link),
+                Page::Workers | Page::P2pool => workers(ui, frame, board, link),
                 Page::Overview => overview(ui, frame),
                 Page::Connection => connection(ui, &frame.connect),
                 Page::Advanced => advanced(ui, frame, board, link),
@@ -413,15 +451,22 @@ fn top_bar(ui: &mut egui::Ui, board: &AsicBoard, link: &AsicLink) {
     ui.add_space(4.0);
 }
 
-fn tabs(ui: &mut egui::Ui, link: &AsicLink) -> Page {
+fn tabs(ui: &mut egui::Ui, link: &AsicLink, p2pool: bool) -> Page {
     let mut page: Page = ui.data(|data| data.get_temp(page_id())).unwrap_or_default();
+    if page == Page::P2pool && !p2pool {
+        page = Page::Workers;
+    }
     ui.horizontal(|ui| {
         for (choice, name) in [
             (Page::Workers, "Workers"),
             (Page::Overview, "Overview"),
             (Page::Connection, "Connection info"),
             (Page::Advanced, "Advanced settings"),
+            (Page::P2pool, "P2Pool"),
         ] {
+            if choice == Page::P2pool && !p2pool {
+                continue;
+            }
             if ui.selectable_label(page == choice, name).clicked() && page != choice {
                 // Opening Connection info reads this computer's addresses
                 // again, as `i` does.
@@ -553,7 +598,8 @@ fn workers(ui: &mut egui::Ui, frame: &ServerFrame, board: &AsicBoard, link: &Asi
     );
     super::style::keys(
         ui,
-        "Tab  Overview · i  Connection info · a  Advanced settings · q  Stop server",
+        "Tab  Overview · i  Connection info · a  Advanced settings · p  P2Pool's screens (with \
+         P2Pool) · q  Stop server",
     );
 }
 
@@ -666,7 +712,8 @@ fn overview(ui: &mut egui::Ui, frame: &ServerFrame) {
     ui.weak("Rate uses validated shares; 30s warm-up, up to 5m window.");
     super::style::keys(
         ui,
-        "Tab  Workers · i  Connection info · a  Advanced settings · q  Stop server",
+        "Tab  Workers · i  Connection info · a  Advanced settings · p  P2Pool's screens (with \
+         P2Pool) · q  Stop server",
     );
 }
 
@@ -1032,6 +1079,7 @@ mod tests {
             devices_hint: String::new(),
             connect: ConnectInfo::default(),
             panel: None,
+            p2pool: None,
         }
     }
 
@@ -1167,6 +1215,30 @@ mod tests {
                 vec![Press::Send(ServerControl::Stop)]
             );
         }
+        // p opens P2Pool's screens from the two dashboard pages, and they
+        // take every key: q leaves them, it does not stop the server.
+        use crossterm::event::KeyCode;
+        assert_eq!(
+            page_keys(&text("p"), Page::Workers, under),
+            open(Page::P2pool)
+        );
+        assert_eq!(
+            page_keys(&text("P"), Page::Overview, under),
+            open(Page::P2pool)
+        );
+        assert!(page_keys(&text("p"), Page::Connection, under).is_empty());
+        assert!(page_keys(&text("p"), Page::Advanced, under).is_empty());
+        assert_eq!(
+            page_keys(&text("qa3"), Page::P2pool, under),
+            ['q', 'a', '3']
+                .map(|c| Press::P2pool(KeyCode::Char(c)))
+                .to_vec()
+        );
+        assert_eq!(
+            page_keys(&[esc[0].clone(), tab[0].clone()], Page::P2pool, under),
+            vec![Press::P2pool(KeyCode::Esc), Press::P2pool(KeyCode::Tab)]
+        );
+        assert!(page_keys(&[key(egui::Key::Q, none)], Page::P2pool, under).is_empty());
     }
 
     #[test]

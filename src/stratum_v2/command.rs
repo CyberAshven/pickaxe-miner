@@ -8,7 +8,7 @@ use super::{
     server::{self, ServerConfig, ServerStats},
     telemetry::{AddressIssue, DeviceSnapshot},
     template::{compact_target, BchTemplate},
-    view::{ConnectInfo, PanelFrame, ServerControl, ServerFrame, ServerView},
+    view::{ConnectInfo, P2poolNode, PanelFrame, ServerControl, ServerFrame, ServerView},
 };
 use crate::{
     cli::StratumV2Command,
@@ -1360,6 +1360,10 @@ fn serve(
                     started: started.clone(),
                     devices_hint: devices_at.clone(),
                     connect: view_connect.clone().unwrap_or_default(),
+                    p2pool: p2pool_screens_api.as_ref().map(|api| P2poolNode {
+                        api: api.clone(),
+                        own: config.payout_address.clone(),
+                    }),
                     donation: donation_value,
                     next_donation,
                     setting_error,
@@ -6061,6 +6065,22 @@ mod tests {
         ]);
         super::serve(action, &config, &path, false, false, None, Some(&view)).unwrap();
         view.frames.into_inner().unwrap().remove(0)
+    }
+
+    // What: a view gets the API of the P2Pool node joined, with the payout
+    // whose place its screens show first; a pool that is not P2Pool has none.
+    // Look here if: p2pool_screens_api or ServerFrame's p2pool changes.
+    #[test]
+    fn a_frame_names_the_joined_p2pool_node() {
+        assert_eq!(pool_frame(&[]).p2pool, None);
+        let joined = pool_frame(&["--p2pool-api", "http://127.0.0.1:46885/"]);
+        assert_eq!(
+            joined.p2pool,
+            Some(P2poolNode {
+                api: "http://127.0.0.1:46885".into(),
+                own: crate::config::CHIPNET_DONATION_ADDRESS.into(),
+            })
+        );
     }
 
     // What: with --upstream, an explicit --listen opens the SV2 door —

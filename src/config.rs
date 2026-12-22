@@ -1196,6 +1196,10 @@ pub struct SavedServer {
     /// jobs (SV2 VerifyPayoutOutputs); left out, none is checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jd_verify_node: Option<String>,
+    /// The API of the P2Pool node joined, for P2Pool's screens; left out,
+    /// it is looked for on the pool's host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2pool_api: Option<String>,
     /// The Job Declaration modes an ASIC pool accepts from its
     /// miners; left out, it accepts none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1373,6 +1377,33 @@ pub fn validate_p2pool_preparation_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The API port of P2Pool's sample configuration, where the screens look
+/// for a joined P2Pool node's API unless told otherwise.
+pub const P2POOL_SAMPLE_API_PORT: u16 = 46884;
+
+// What: `url` as a P2Pool API's base: http or https, with no login, query
+// or trailing slash.
+// Why: saved profiles and the setup check it in every build, also those
+// without the ASIC server and its P2Pool code.
+// Look here if: P2Pool's screens refuse an address the setup took.
+pub fn p2pool_api_base(url: &str) -> Result<String, String> {
+    let url = url.trim().trim_end_matches('/');
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(format!(
+            "{url}: P2Pool's API is an http:// or https:// address, such as \
+             http://127.0.0.1:{P2POOL_SAMPLE_API_PORT}"
+        ));
+    }
+    if url.contains(['@', '?', '#']) || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("P2Pool's API address takes no login, query or spaces".into());
+    }
+    // The browser build has no HTTP client and reads no node's API.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::http::host_of(url)?;
+    Ok(url.to_owned())
+}
+
 impl SavedServer {
     /// Rejects values the setup would refuse for this mode on `network`.
     pub fn validate(&self, network: MiningNetwork) -> Result<(), String> {
@@ -1412,6 +1443,12 @@ impl SavedServer {
             {
                 return Err("the verifying node must be a different address than the pool".into());
             }
+        }
+        if let Some(api) = &self.p2pool_api {
+            if self.mode != SavedMode::AsicJoin || self.join.is_none() {
+                return Err("only a profile that joins P2Pool saves its node's API".into());
+            }
+            p2pool_api_base(api)?;
         }
         // Block notices only where the server has a node.
         if let Some(value) = &self.node_zmq {
@@ -3150,6 +3187,7 @@ mod tests {
             job_declaration: None,
             p2pool_prepare_api: None,
             jd_verify_node: None,
+            p2pool_api: None,
             accept_job_declaration: Some(SavedAccept::Both),
             fallback_pools: Vec::new(),
             asic_token: None,
@@ -3181,6 +3219,7 @@ mod tests {
             job_declaration: Some(SavedDeclaration::Full),
             p2pool_prepare_api: None,
             jd_verify_node: None,
+            p2pool_api: None,
             accept_job_declaration: None,
             fallback_pools: Vec::new(),
             asic_token: None,
@@ -3598,6 +3637,7 @@ mod tests {
             job_declaration: None,
             p2pool_prepare_api: None,
             jd_verify_node: None,
+            p2pool_api: None,
             accept_job_declaration: None,
             fallback_pools: vec!["stratum2+tcp://fallback.example:3336/KEY".into()],
             asic_token: None,

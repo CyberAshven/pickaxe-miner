@@ -275,6 +275,12 @@ light instead.
   or mines at a P2Pool node (**Join P2Pool**);
 - and `pickaxe p2pool view [--api URL]` opens them alone, for any node.
 
+The desktop window shows them on the **P2Pool** page of its ASIC server,
+beside Workers and Overview: the same rows, with tabs, a list of the miners
+and Refresh for the mouse. `p` and the keys below work there too. While the
+node's P2Pool service runs, the window shows the service's status alone; use
+`pickaxe p2pool view` for the screens.
+
 Esc, `p` or `q` comes back to the screen you came from. Ctrl+C keeps its
 meaning there: it stops the server, or quits.
 
@@ -307,7 +313,7 @@ Which node:
 | Pickaxe | API |
 |---|---|
 | runs P2Pool (`p2pool run`, `--own-p2pool`) | `http://127.0.0.1:46860`, the node it runs |
-| joins a P2Pool node | `--p2pool-api URL`; else the `--p2pool-prepare-api` node's; else port 46884 (P2Pool's sample config) on the pool's host when the login names a share address (`,p2p=`) |
+| joins a P2Pool node | `--p2pool-api URL`, or **P2Pool API** in the ASIC setup's Advanced section; else the `--p2pool-prepare-api` node's; else port 46884 (P2Pool's sample config) on the pool's host when the login names a share address (`,p2p=`) |
 | `p2pool view` | `--api URL`, or `http://127.0.0.1:46860` |
 
 A joined node's API answers from elsewhere only when its operator opens it
@@ -466,9 +472,6 @@ pickaxe stratum-v2 serve --config pool.json --network chipnet \
 
 - P2Pool's screens read a node without its API login: a node with one shows
   "needs this node's API login" on the tabs it keeps behind it.
-- The ASIC setup has no row for a joined node's API; when it is not on port
-  46884, start the server with `--p2pool-api URL`.
-- The desktop window (`pickaxe gui`) does not show P2Pool's screens yet.
 - `v0.0.1-alpha` predates P2Pool's `/miner` API and its template-refresh
   fix; a new release brings them to everyone running it.
 - `--node-zmq` takes a host on this computer or the home network, Tailscale
