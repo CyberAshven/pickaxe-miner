@@ -622,3 +622,346 @@ fn template_limits_hold_their_bounds_at_the_edges() {
     long.push(0);
     assert!(TemplateLimits::decode(&long).is_none());
 }
+
+// What: byte-for-byte round-trip check against all 23 CHIP-2026-12 conformance
+// vectors embedded in `test_data/chip-test-vectors.json` (0x0001 x3,
+// 0x4C54 0x01..0x0A x10, 0x5052 0x00..0x07 x8, 0x4D4D 0x00..0x01 x2).
+#[test]
+fn chip_conformance_vectors_round_trip_exact_bytes() {
+    use super::super::merge::disclosure::{
+        JobLeaves, WinProof, EXTENSION as MERGE_EXT, JOB_LEAVES, WIN_PROOF,
+    };
+    use serde_json::Value;
+
+    fn parse_u16_hex(v: &Value) -> u16 {
+        let s = v.as_str().unwrap();
+        u16::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).unwrap()
+    }
+    fn parse_u8_hex(v: &Value) -> u8 {
+        let s = v.as_str().unwrap();
+        u8::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).unwrap()
+    }
+    fn parse_u32_hex(v: &Value) -> u32 {
+        let s = v.as_str().unwrap();
+        u32::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).unwrap()
+    }
+    fn parse_hex(v: &Value) -> Vec<u8> {
+        hex::decode(v.as_str().unwrap()).unwrap()
+    }
+    fn frame_to_bytes(frame: &mut stratum_core::codec_sv2::SerializedFrame) -> Vec<u8> {
+        let header = frame.header();
+        let payload = frame.payload();
+        let mut out = Vec::with_capacity(6 + payload.len());
+        out.extend_from_slice(&header.ext_type().to_le_bytes());
+        out.push(header.msg_type());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes()[..3]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let doc: Value =
+        serde_json::from_str(include_str!("test_data/chip-test-vectors.json")).unwrap();
+    let vectors = doc["vectors"].as_array().unwrap();
+    assert_eq!(vectors.len(), 23);
+
+    for vec_json in vectors {
+        let name = vec_json["name"].as_str().unwrap();
+        let expected_ext = parse_u16_hex(&vec_json["extension_type"]);
+        let expected_wire_ext = parse_u16_hex(&vec_json["wire_extension_type"]);
+        let expected_channel = vec_json["channel_bit"].as_bool().unwrap();
+        let expected_msg = parse_u8_hex(&vec_json["msg_type"]);
+        let expected_len = vec_json["payload_len"].as_u64().unwrap() as usize;
+        let expected_frame = parse_hex(&vec_json["frame_hex"]);
+        assert_eq!(expected_frame.len(), 6 + expected_len, "{name}");
+        let header_wire_ext = u16::from_le_bytes([expected_frame[0], expected_frame[1]]);
+        let header_msg = expected_frame[2];
+        let header_len =
+            u32::from_le_bytes([expected_frame[3], expected_frame[4], expected_frame[5], 0])
+                as usize;
+        assert_eq!(header_wire_ext, expected_wire_ext, "{name}");
+        assert_eq!((header_wire_ext & 0x8000) != 0, expected_channel, "{name}");
+        assert_eq!(header_wire_ext & 0x7fff, expected_ext, "{name}");
+        assert_eq!(header_msg, expected_msg, "{name}");
+        assert_eq!(header_len, expected_len, "{name}");
+        let payload = &expected_frame[6..];
+        let f = &vec_json["fields"];
+
+        let mut built = match name {
+            "0x0001_request_extensions" => {
+                let m = RequestExtensions::decode(payload).expect(name);
+                assert_eq!(m.request_id, f["request_id"].as_u64().unwrap() as u16);
+                let expected: Vec<u16> = f["requested_extensions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(parse_u16_hex)
+                    .collect();
+                assert_eq!(m.requested, expected);
+                m.frame().unwrap()
+            }
+            "0x0001_request_extensions_success" => {
+                let m = RequestExtensionsSuccess::decode(payload).expect(name);
+                assert_eq!(m.request_id, f["request_id"].as_u64().unwrap() as u16);
+                let expected: Vec<u16> = f["supported_extensions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(parse_u16_hex)
+                    .collect();
+                assert_eq!(m.supported, expected);
+                m.frame().unwrap()
+            }
+            "0x0001_request_extensions_error_strict_bch" => {
+                let m = RequestExtensionsError::decode(payload).expect(name);
+                assert_eq!(m.request_id, f["request_id"].as_u64().unwrap() as u16);
+                assert_eq!(
+                    m.unsupported,
+                    f["unsupported_extensions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(parse_u16_hex)
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    m.required,
+                    f["required_extensions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(parse_u16_hex)
+                        .collect::<Vec<_>>()
+                );
+                m.frame().unwrap()
+            }
+            "0x4C54_0x01_declare_mining_job_transactions" => {
+                let m = DeclareMiningJobTransactions::decode(payload).expect(name);
+                assert_eq!(m.request_id, f["request_id"].as_u64().unwrap() as u32);
+                let expected: Vec<Hash> = f["txid_list"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| parse_hex(v).try_into().unwrap())
+                    .collect();
+                assert_eq!(m.txids, expected);
+                m.frame().unwrap()
+            }
+            "0x4C54_0x02_provide_missing_transactions_positions" => {
+                let m = ProvideMissingTransactionsPositions::decode(payload).expect(name);
+                assert_eq!(m.request_id, f["request_id"].as_u64().unwrap() as u32);
+                let expected: Vec<u32> = f["unknown_tx_position_list"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap() as u32)
+                    .collect();
+                assert_eq!(m.positions, expected);
+                m.frame().unwrap()
+            }
+            "0x4C54_0x03_request_transaction_data_transactions" => {
+                let m = RequestTransactionDataTransactions::decode(payload).expect(name);
+                assert_eq!(m.template_id, f["template_id"].as_u64().unwrap());
+                let expected: Vec<Vec<u8>> = f["transaction_list"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(parse_hex)
+                    .collect();
+                assert_eq!(m.transactions, expected);
+                m.frame().unwrap()
+            }
+            "0x4C54_0x04_request_transaction_data_kept" => {
+                let m = RequestTransactionDataKept::decode(payload).expect(name);
+                assert_eq!(m.template_id, f["template_id"].as_u64().unwrap());
+                assert_eq!(m.base_template_id, f["base_template_id"].as_u64().unwrap());
+                assert_eq!(m.kept, parse_hex(&f["kept_hex"]));
+                m.frame().unwrap()
+            }
+            "0x4C54_0x05_declare_mining_job_coinbase_suffix" => {
+                let m = DeclareMiningJobCoinbaseSuffix::decode(payload).expect(name);
+                assert_eq!(m.request_id, f["request_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.chunk, parse_hex(&f["coinbase_tx_suffix_chunk_hex"]));
+                m.frame().unwrap()
+            }
+            "0x4C54_0x06_set_custom_mining_job_coinbase_outputs" => {
+                let m = SetCustomMiningJobCoinbaseOutputs::decode(payload).expect(name);
+                assert_eq!(m.channel_id, f["channel_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.request_id, f["request_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.chunk, parse_hex(&f["coinbase_tx_outputs_chunk_hex"]));
+                m.frame().unwrap()
+            }
+            "0x4C54_0x07_new_extended_mining_job_coinbase_suffix" => {
+                let m = NewExtendedMiningJobCoinbaseSuffix::decode(payload).expect(name);
+                assert_eq!(m.channel_id, f["channel_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.job_id, f["job_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.chunk, parse_hex(&f["coinbase_tx_suffix_chunk_hex"]));
+                m.frame().unwrap()
+            }
+            "0x4C54_0x08_submit_solution_coinbase_tx" => {
+                let m = SubmitSolutionCoinbaseTx::decode(payload).expect(name);
+                assert_eq!(m.template_id, f["template_id"].as_u64().unwrap());
+                assert_eq!(m.chunk, parse_hex(&f["coinbase_tx_chunk_hex"]));
+                m.frame().unwrap()
+            }
+            "0x4C54_0x09_template_limits" => {
+                let m = TemplateLimits::decode(payload).expect(name);
+                assert_eq!(m.template_id, f["template_id"].as_u64().unwrap());
+                assert_eq!(m.block_size_limit, f["block_size_limit"].as_u64().unwrap());
+                assert_eq!(m.max_tx_size, f["max_tx_size"].as_u64().unwrap());
+                assert_eq!(
+                    m.max_coinbase_size,
+                    f["max_coinbase_size"].as_u64().unwrap()
+                );
+                assert_eq!(m.min_tx_size, f["min_tx_size"].as_u64().unwrap() as u32);
+                m.frame().unwrap()
+            }
+            "0x4C54_0x0A_allocate_mining_job_token_coinbase_outputs" => {
+                let m = AllocateMiningJobTokenCoinbaseOutputs::decode(payload).expect(name);
+                assert_eq!(m.request_id, f["request_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.chunk, parse_hex(&f["coinbase_tx_outputs_chunk_hex"]));
+                m.frame().unwrap()
+            }
+            "0x5052_0x00_request_payout_outputs" => {
+                let m = RequestPayoutOutputs::decode(payload).expect(name);
+                assert_eq!(m.request_id, f["request_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.token, parse_hex(&f["mining_job_token_hex"]));
+                assert_eq!(
+                    m.available_payout_value,
+                    f["available_payout_value"].as_u64().unwrap()
+                );
+                assert_eq!(m.height, f["height"].as_u64().unwrap() as u32);
+                assert_eq!(
+                    m.prev_hash.as_slice(),
+                    parse_hex(&f["prev_hash_hex"]).as_slice()
+                );
+                assert_eq!(m.nbits, parse_u32_hex(&f["nbits"]));
+                assert_eq!(
+                    m.coinbase_script_head,
+                    parse_hex(&f["coinbase_script_head_hex"])
+                );
+                assert_eq!(m.operator_name, f["operator_name"].as_str().unwrap());
+                assert_eq!(m.node_subversion, f["node_subversion"].as_str().unwrap());
+                m.frame().unwrap()
+            }
+            "0x5052_0x01_request_payout_outputs_success" => {
+                let m = RequestPayoutOutputsSuccess::decode(payload).expect(name);
+                assert_eq!(m.request_id, f["request_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.flags, f["flags"].as_u64().unwrap() as u32);
+                assert_eq!(m.version, f["coinbase_tx_version"].as_u64().unwrap() as u32);
+                assert_eq!(m.sequence, parse_u32_hex(&f["coinbase_tx_input_nSequence"]));
+                assert_eq!(
+                    m.locktime,
+                    f["coinbase_tx_locktime"].as_u64().unwrap() as u32
+                );
+                assert_eq!(m.outputs, parse_hex(&f["coinbase_tx_outputs_hex"]));
+                assert_eq!(m.coinbase_prefix, parse_hex(&f["coinbase_prefix_hex"]));
+                m.frame().unwrap()
+            }
+            "0x5052_0x02_request_payout_outputs_error" => {
+                let m = RequestPayoutOutputsError::decode(payload).expect(name);
+                assert_eq!(m.request_id, f["request_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.code, f["error_code"].as_str().unwrap());
+                m.frame().unwrap()
+            }
+            "0x5052_0x03_payout_outputs_stale" => {
+                let m = PayoutOutputsStale::decode(payload).expect(name);
+                m.frame().unwrap()
+            }
+            "0x5052_0x04_verify_payout_outputs" => {
+                let m = VerifyPayoutOutputs::decode(payload).expect(name);
+                assert_eq!(
+                    m.request.request_id,
+                    f["request_id"].as_u64().unwrap() as u32
+                );
+                assert_eq!(m.request.token, parse_hex(&f["mining_job_token_hex"]));
+                assert_eq!(m.user_identifier, f["user_identifier"].as_str().unwrap());
+                assert_eq!(
+                    m.request.available_payout_value,
+                    f["available_payout_value"].as_u64().unwrap()
+                );
+                assert_eq!(m.request.height, f["height"].as_u64().unwrap() as u32);
+                assert_eq!(
+                    m.request.prev_hash.as_slice(),
+                    parse_hex(&f["prev_hash_hex"]).as_slice()
+                );
+                assert_eq!(m.request.nbits, parse_u32_hex(&f["nbits"]));
+                assert_eq!(
+                    m.request.coinbase_script_head,
+                    parse_hex(&f["coinbase_script_head_hex"])
+                );
+                assert_eq!(
+                    m.request.operator_name,
+                    f["operator_name"].as_str().unwrap()
+                );
+                assert_eq!(
+                    m.request.node_subversion,
+                    f["node_subversion"].as_str().unwrap()
+                );
+                m.frame().unwrap()
+            }
+            "0x5052_0x05_verify_payout_outputs_success" => {
+                let m = VerifyPayoutOutputsSuccess::decode(payload).expect(name);
+                assert_eq!(m.0.request_id, f["request_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.0.flags, f["flags"].as_u64().unwrap() as u32);
+                assert_eq!(
+                    m.0.version,
+                    f["coinbase_tx_version"].as_u64().unwrap() as u32
+                );
+                assert_eq!(
+                    m.0.sequence,
+                    parse_u32_hex(&f["coinbase_tx_input_nSequence"])
+                );
+                assert_eq!(
+                    m.0.locktime,
+                    f["coinbase_tx_locktime"].as_u64().unwrap() as u32
+                );
+                assert_eq!(m.0.outputs, parse_hex(&f["coinbase_tx_outputs_hex"]));
+                assert_eq!(m.0.coinbase_prefix, parse_hex(&f["coinbase_prefix_hex"]));
+                m.frame().unwrap()
+            }
+            "0x5052_0x06_verify_payout_outputs_error" => {
+                let m = VerifyPayoutOutputsError::decode(payload).expect(name);
+                assert_eq!(m.0.request_id, f["request_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.0.code, f["error_code"].as_str().unwrap());
+                m.frame().unwrap()
+            }
+            "0x5052_0x07_payout_outputs_chunk" => {
+                let m = PayoutOutputsChunk::decode(payload).expect(name);
+                assert_eq!(m.request_id, f["request_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.chunk, parse_hex(&f["coinbase_tx_outputs_chunk_hex"]));
+                m.frame().unwrap()
+            }
+            "0x4D4D_0x00_job_leaves" => {
+                let m = JobLeaves::decode(payload).expect(name);
+                assert_eq!(m.channel, f["channel_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.job, f["job_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.output.as_slice(), parse_hex(&f["output0_hex"]).as_slice());
+                assert_eq!(m.disclosure.encode(), parse_hex(&f["ctmd_hex"]));
+                let flat_branches: Vec<u8> = m
+                    .branches
+                    .iter()
+                    .flat_map(|b| b.iter().flat_map(|h| h.iter().copied()))
+                    .collect();
+                assert_eq!(flat_branches, parse_hex(&f["aux_branches_hex"]));
+                extension_frame(MERGE_EXT, JOB_LEAVES, true, &m.encode()).unwrap()
+            }
+            "0x4D4D_0x01_win_proof" => {
+                let m = WinProof::decode(payload).expect(name);
+                assert_eq!(m.channel, f["channel_id"].as_u64().unwrap() as u32);
+                assert_eq!(m.job, f["job_id"].as_u64().unwrap() as u32);
+                assert_eq!(
+                    m.category.as_slice(),
+                    parse_hex(&f["category_hex"]).as_slice()
+                );
+                assert_eq!(m.proof, parse_hex(&f["aux_proof_v2_hex"]));
+                assert_eq!(
+                    m.split.preimage().as_slice(),
+                    parse_hex(&f["split_preimage_hex"]).as_slice()
+                );
+                extension_frame(MERGE_EXT, WIN_PROOF, true, &m.encode()).unwrap()
+            }
+            other => panic!("unhandled conformance vector {other}"),
+        };
+        assert_eq!(frame_to_bytes(&mut built), expected_frame, "{name}");
+    }
+}
