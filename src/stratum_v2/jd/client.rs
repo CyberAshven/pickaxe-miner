@@ -14,6 +14,7 @@ use super::{
     payouts::{exact_coinbase, PayoutAsk, Payouts, PAYOUT_RESTARTS},
     plan::JdPlan,
     token::PxToken,
+    verify::{Verdict, Verifier, VerifyNode},
     ForwardShare, JdMode, JD_COMPACT_ROLLABLE, JD_ROLLABLE, MAX_DECLARED_TXS,
 };
 use crate::{
@@ -125,6 +126,9 @@ pub struct JdTarget {
     /// writes the coinbase tag from (Requested Payout Outputs and
     /// `/jd_prepare`); empty when none.
     pub operator_name: String,
+    /// The pool's second node, which checks every payout answer
+    /// (VerifyPayoutOutputs, `verify`); `None` checks none.
+    pub verify: Option<VerifyNode>,
 }
 
 // The miner's donation at a Pickaxe pool
@@ -202,8 +206,9 @@ pub struct JdClientSummary {
     pub dropped: u64,
     pub pushed: u64,
     /// Requested Payout Outputs (0x5052): coinbases built from the pool's
-    /// payout outputs.
+    /// payout outputs, and of them those its second node verified.
     pub payout_outputs: u64,
+    pub verified: u64,
 }
 
 pub struct JdStatus {
@@ -607,6 +612,12 @@ fn uplink(
         jd.set_limits(Limits::JD);
         jd_replies.set_limits(Limits::JD);
     }
+    // The pool's second node checks the payout answers (see
+    // `open_verifier`), where the pool answers any.
+    let mut verifier = match (&target.verify, granted.payouts) {
+        (Some(node), true) => Some(open_verifier(target, node)?),
+        _ => None,
+    };
     let (mut pool, mut replies) = connect(target, Limits::DEVICE)?;
     let mining_rtt = setup(
         target,
@@ -804,11 +815,12 @@ fn uplink(
                 payout = asks.try_recv().ok().map(|ask| {
                     let mut work = PayoutWork::new(ask);
                     work.max_coinbase = max_coinbase(&published);
+                    work.verify = verifier.is_some();
                     work
                 });
             }
             if let Some(work) = payout.as_mut() {
-                if work.inflight.is_none() {
+                if work.idle() {
                     if let Some(token) = tokens.pop_front() {
                         allocate(&login, &mut jd, &mut requests)?;
                         let id = next_payout;
@@ -826,6 +838,27 @@ fn uplink(
                 .is_some_and(|inflight| inflight.sent.elapsed() >= ANSWER_TIMEOUT)
             {
                 return Err("the pool did not answer a payout outputs request".into());
+            }
+        }
+        // The second node's check of the answer waiting for it, and its
+        // frames meanwhile (see `PayoutWork::check`).
+        if let Some(verifier) = verifier.as_mut() {
+            verifier.note_epoch(epoch);
+            match payout.as_mut() {
+                Some(work) => {
+                    if let Some(prepared) = work.check(verifier, &login, epoch, Instant::now())? {
+                        payout = None;
+                        if prepared {
+                            status.update(|summary| {
+                                summary.payout_outputs += 1;
+                                summary.verified += 1;
+                            });
+                        }
+                    }
+                }
+                None => {
+                    verifier.poll(max_coinbase(&published), epoch, Instant::now())?;
+                }
             }
         }
         while let Some(mut frame) = jd_replies.receive(Duration::from_millis(5))? {
@@ -900,6 +933,11 @@ fn uplink(
                     {
                         let ask = ProvideMissingTransactionsPositions::decode(frame.payload())
                             .ok_or("malformed ProvideMissingTransactions.Positions")?;
+                        // CHIP-2026-12 "0x02 ProvideMissingTransactions.Positions" rule 2:
+                        // an empty position list must close the connection.
+                        if ask.positions.is_empty() {
+                            return Err("empty ProvideMissingTransactions.Positions".into());
+                        }
                         let positions: Vec<usize> =
                             ask.positions.iter().map(|at| *at as usize).collect();
                         supply(
@@ -1535,6 +1573,20 @@ struct Inflight {
     reservation: usize,
     epoch: u64,
     sent: Instant,
+    /// The request as sent, which a VerifyPayoutOutputs repeats.
+    request: RequestPayoutOutputs,
+}
+
+/// A pool's answer that passed its checks and waits for the second node's
+/// (`verify`): the request it answered, the answer with its outputs whole,
+/// the coinbase it makes, the notices seen when its token arrived, and
+/// whether the check went.
+struct Checking {
+    request: RequestPayoutOutputs,
+    answer: RequestPayoutOutputsSuccess,
+    prepared: Prepared,
+    epoch: u64,
+    sent: bool,
 }
 
 // What: one preparation's payout request (0x5052), served by the uplink: it
@@ -1562,6 +1614,10 @@ struct PayoutWork {
     /// flight, and the coinbase size limit their outputs are held to.
     chunks: Sequences<u32>,
     max_coinbase: u64,
+    /// A second node checks each answer (`verify`), and the answer that
+    /// waits for it.
+    verify: bool,
+    checking: Option<Checking>,
 }
 
 impl PayoutWork {
@@ -1573,7 +1629,15 @@ impl PayoutWork {
             inflight: None,
             chunks: Sequences::new(Some(OPEN_SEQUENCES)),
             max_coinbase: Bounds::CONSENSUS.max_coinbase_size,
+            verify: false,
+            checking: None,
         }
+    }
+
+    /// Whether a new request may go: none is in flight and no answer waits
+    /// for the second node.
+    fn idle(&self) -> bool {
+        self.inflight.is_none() && self.checking.is_none()
     }
 
     // What: a PayoutOutputs.Chunk (0x5052 0x07) of the request in flight,
@@ -1602,7 +1666,7 @@ impl PayoutWork {
 
     /// The request for `token`, now in flight as request `id`.
     fn request(&mut self, id: u32, token: Token) -> Result<SerializedFrame, String> {
-        let frame = RequestPayoutOutputs {
+        let request = RequestPayoutOutputs {
             request_id: id,
             token: token.bytes.clone(),
             available_payout_value: self.ask.value,
@@ -1612,14 +1676,15 @@ impl PayoutWork {
             coinbase_script_head: self.ask.head.clone(),
             operator_name: str0_255(&self.ask.operator_name).to_owned(),
             node_subversion: str0_255(&self.ask.node_subversion).to_owned(),
-        }
-        .frame()?;
+        };
+        let frame = request.frame()?;
         self.inflight = Some(Inflight {
             id,
             token: token.bytes,
             reservation: token.reservation,
             epoch: token.epoch,
             sent: Instant::now(),
+            request,
         });
         Ok(frame)
     }
@@ -1661,6 +1726,20 @@ impl PayoutWork {
                 return self.restart();
             }
             return match exact_coinbase(&success, &self.ask, inflight.reservation) {
+                // The second node checks it first (`check`).
+                Ok(coinbase) if self.verify => {
+                    self.checking = Some(Checking {
+                        request: inflight.request,
+                        answer: success,
+                        prepared: Prepared {
+                            token: inflight.token,
+                            coinbase,
+                        },
+                        epoch: inflight.epoch,
+                        sent: false,
+                    });
+                    Ok(None)
+                }
                 Ok(coinbase) => {
                     self.answer(Ok(Prepared {
                         token: inflight.token,
@@ -1698,6 +1777,69 @@ impl PayoutWork {
         self.answer(Err(why.clone()));
         Err(why)
     }
+
+    // What: the second node's check of the pool's answer
+    // (VerifyPayoutOutputs, `verify::Verifier`): it goes with the request's
+    // fields and the token's identity once the verify connection's pace
+    // allows; the coinbase is used only when the node answers the same
+    // outputs byte for byte. An answer whose token a PayoutOutputsStale
+    // came after asks again with a fresh token, as an answer in flight does.
+    // verify-rate-limited, unknown-anchor and stale-payout-outputs fail only
+    // the preparation (it is offered again shortly); a different answer and
+    // any other failure answer the preparation and end the session.
+    // Why: CHIP-2026-12, "Requested Payout Outputs", "Messages 0x02 to 0x06"
+    // and "Limits and Error Codes" rules 2 and 3; the Knuth client declares
+    // only outputs its second node agreed to.
+    // Look here if: a verified pool's coinbase never reaches devices, or a
+    // second node's refusal ends the session.
+    /// Serves the check of the answer waiting for the second node:
+    /// `Some(true)` once the preparation has its coinbase, `Some(false)`
+    /// when it failed for now, `None` meanwhile. `epoch` is the notices seen
+    /// so far, `login` the identity the tokens were allocated for.
+    fn check(
+        &mut self,
+        verifier: &mut Verifier,
+        login: &str,
+        epoch: u64,
+        now: Instant,
+    ) -> Result<Option<bool>, String> {
+        if let Some(checking) = self.checking.as_mut().filter(|checking| !checking.sent) {
+            if checking.epoch < epoch {
+                self.checking = None;
+                return self.restart();
+            }
+            match verifier.send(&checking.request, login, &checking.answer, now) {
+                Ok(sent) => checking.sent = sent,
+                Err(why) => {
+                    self.answer(Err(why.clone()));
+                    return Err(why);
+                }
+            }
+        }
+        let verdict = match verifier.poll(self.max_coinbase, epoch, now) {
+            Ok(Some(verdict)) => verdict,
+            Ok(None) => return Ok(None),
+            Err(why) => {
+                self.answer(Err(why.clone()));
+                return Err(why);
+            }
+        };
+        let checking = self
+            .checking
+            .take()
+            .ok_or("the verify node answered a check never sent")?;
+        match verdict {
+            Verdict::Same if checking.epoch < epoch => self.restart(),
+            Verdict::Same => {
+                self.answer(Ok(checking.prepared));
+                Ok(Some(true))
+            }
+            Verdict::Later(why) => {
+                self.answer(Err(why));
+                Ok(Some(false))
+            }
+        }
+    }
 }
 
 /// Answers the pool's request for declaration `id`'s transactions at
@@ -1732,6 +1874,47 @@ fn supply(
         }
     }
     Ok(())
+}
+
+// What: the connection to the pool's second node (`--jd-verify-node`): a
+// pinned Noise session with its own key, set up for Coinbase-Only Job
+// Declaration (a node that refuses Coinbase-Only is set up again in
+// Full-Template on a new connection), then RequestExtensions for 0x5052 and
+// 0x4C54, answered within clamp(2 * setup_rtt, 250 ms, 10 s). A node that
+// does not grant 0x5052, or does not answer, ends the session: the pool's
+// answers cannot be checked. With 0x4C54 granted too, its outputs over
+// 65,535 bytes come in chunks and the connection takes full U24 frames.
+// Why: CHIP-2026-12, "Requested Payout Outputs", "Support and Negotiation"
+// rule 2 and "Messages 0x02 to 0x06"; the Knuth client opens the same third
+// connection (docs/sv2.md, sv2.jd.verify_address).
+// Look here if: a configured second node is never asked, or the session
+// ends on it.
+/// The set-up connection to `node`, for `target`'s session.
+fn open_verifier(target: &JdTarget, node: &VerifyNode) -> Result<Verifier, String> {
+    let endpoint = JdTarget {
+        address: node.address.clone(),
+        authority: node.authority,
+        ..target.clone()
+    };
+    let named = |error: String| format!("the pool's second node: {error}");
+    let (mut sender, mut replies, full, rtt) = setup_jd(&endpoint, false).map_err(named)?;
+    match negotiate(&mut sender, &mut replies, negotiation_wait(rtt)).map_err(named)? {
+        Some(granted) if full && !granted.large => {
+            Err(format!("the pool's second node: {NO_LARGE_TEMPLATES}"))
+        }
+        Some(granted) if granted.payouts => {
+            if granted.large {
+                sender.set_limits(Limits::JD);
+                replies.set_limits(Limits::JD);
+            }
+            Ok(Verifier::new(sender, replies, granted.large))
+        }
+        _ => Err(
+            "the pool's second node did not grant SV2 extension 0x5052 (Requested Payout \
+             Outputs), so the pool's payouts cannot be verified"
+                .into(),
+        ),
+    }
 }
 
 /// The pinned Noise session to the pool.
@@ -2306,6 +2489,7 @@ mod tests {
             pickaxe_donation: donation
                 .map(|bps| Arc::new(RwLock::new(BchDonation::try_from(bps).unwrap()))),
             operator_name: String::new(),
+            verify: None,
         };
         assert_eq!(target(None).login(), "bchtest:qq.rig");
         assert_eq!(
@@ -2578,6 +2762,7 @@ mod tests {
             required: true,
             pickaxe_donation: None,
             operator_name: String::new(),
+            verify: None,
         };
         let (handle, _worker) = spawn_p2pool(
             vec![target],
@@ -2686,6 +2871,7 @@ mod tests {
                 pickaxe_donation: None,
                 // P2Pool writes the coinbase tag from it.
                 operator_name: "Pickaxe JD test".into(),
+                verify: None,
             };
             let session_stop = Arc::new(AtomicBool::new(false));
             let guard = Stop(session_stop.clone());
@@ -3170,6 +3356,7 @@ mod tests {
                 required: false,
                 pickaxe_donation: None,
                 operator_name: String::new(),
+                verify: None,
             };
             let result = setup_jd(&target, full);
             let setups = server.join().unwrap();
@@ -3524,5 +3711,26 @@ mod tests {
         assert!(!refusals.refuse([2; 32]));
         assert!(!refusals.refuse([2; 32]));
         assert!(refusals.refuse([2; 32]));
+    }
+
+    #[test]
+    fn empty_missing_positions_frame_is_rejected() {
+        let empty = ProvideMissingTransactionsPositions {
+            request_id: 1,
+            positions: Vec::new(),
+        };
+        let decoded =
+            ProvideMissingTransactionsPositions::decode(&empty.encode().unwrap()).unwrap();
+        assert!(decoded.positions.is_empty());
+        let one = ProvideMissingTransactionsPositions {
+            request_id: 1,
+            positions: vec![0],
+        };
+        assert_eq!(
+            ProvideMissingTransactionsPositions::decode(&one.encode().unwrap())
+                .unwrap()
+                .positions,
+            vec![0]
+        );
     }
 }

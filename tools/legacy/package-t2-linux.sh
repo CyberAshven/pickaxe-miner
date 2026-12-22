@@ -26,7 +26,7 @@ for artifact in \
 done
 
 cp README.md "$staging/$package/"
-for license in LICENSE LICENSE-*; do
+for license in LICENSE LICENSE-* cuda/LICENSE-UFSECP-CORE; do
   if [[ -f "$license" ]]; then cp "$license" "$staging/$package/"; fi
 done
 cat > "$staging/$package/BACKENDS.txt" <<'EOF'

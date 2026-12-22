@@ -288,6 +288,37 @@ fn coinbase_only_is_offered_and_full_template_is_refused_until_enabled() {
         reply.frames[0].header().msg_type(),
         common::MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS
     );
+    // Coinbase-Only without 0x4C54 is refused on both AllocateMiningJobToken
+    // and RequestExtensions without 0x4C54.
+    let refused = session
+        .receive(&mut allocate(&payout(), 1), &declarator, &NO_CONTEXT, now)
+        .unwrap();
+    assert!(refused.close);
+    assert_eq!(refused.frames[0].header().ext_type(), NEGOTIATION);
+    let mut refused_ext = DeclaratorSession::new(&declarator);
+    refused_ext
+        .receive(&mut setup(0), &declarator, &NO_CONTEXT, now)
+        .unwrap();
+    let refused_reply = refused_ext
+        .receive(
+            &mut negotiate(vec![PAYOUT_OUTPUTS]),
+            &declarator,
+            &NO_CONTEXT,
+            now,
+        )
+        .unwrap();
+    assert!(refused_reply.close);
+    assert_eq!(refused_reply.frames[0].header().ext_type(), NEGOTIATION);
+    // Negotiating 0x4C54 grants access.
+    session
+        .receive(
+            &mut negotiate(vec![LARGE_TEMPLATES]),
+            &declarator,
+            &NO_CONTEXT,
+            now,
+        )
+        .unwrap();
+    assert!(session.large_templates());
     let miner = payout();
     let mut reply = session
         .receive(
@@ -397,6 +428,13 @@ fn coinbase_only_is_offered_and_full_template_is_refused_until_enabled() {
     let mut busy = DeclaratorSession::new(&declarator);
     busy.receive(&mut setup(0), &declarator, &NO_CONTEXT, now)
         .unwrap();
+    busy.receive(
+        &mut negotiate(vec![LARGE_TEMPLATES]),
+        &declarator,
+        &NO_CONTEXT,
+        now,
+    )
+    .unwrap();
     for request in 0..20 {
         let reply = busy
             .receive(
@@ -903,6 +941,14 @@ fn declarations_are_checked_before_anything_is_asked() {
     coinbase_only
         .receive(&mut setup(0), &declarator, &NO_CONTEXT, now)
         .unwrap();
+    coinbase_only
+        .receive(
+            &mut negotiate(vec![LARGE_TEMPLATES]),
+            &declarator,
+            &NO_CONTEXT,
+            now,
+        )
+        .unwrap();
     let (token, _) = new_token(&mut coinbase_only, &declarator, now);
     assert!(coinbase_only
         .receive(
@@ -1249,12 +1295,14 @@ fn a_jd_session_requires_large_templates_and_grants_payout_outputs() {
             now,
         )
         .is_err());
-    // A Coinbase-only session without 0x4C54 still takes tokens.
+    // A Coinbase-only session without 0x4C54 is also refused (matching P2Pool #337).
     let mut plain = set_up(0);
     let reply = plain
         .receive(&mut allocate(&payout(), 5), &declarator, &NO_CONTEXT, now)
         .unwrap();
-    assert_eq!(reply.allocated, 1);
+    assert!(reply.close);
+    assert_eq!(reply.allocated, 0);
+    assert_eq!(reply.frames[0].header().ext_type(), NEGOTIATION);
 }
 
 // What: a 0x5052 exchange. RequestPayoutOutputs for an allocated token on
@@ -1280,7 +1328,7 @@ fn requested_payout_outputs_pass_the_pools_own_check() {
     };
     session
         .receive(
-            &mut negotiate(vec![PAYOUT_OUTPUTS]),
+            &mut negotiate(vec![LARGE_TEMPLATES, PAYOUT_OUTPUTS]),
             &declarator,
             &current,
             now,
@@ -1344,7 +1392,7 @@ fn requested_payout_outputs_pass_the_pools_own_check() {
         .unwrap();
     coinbase_only
         .receive(
-            &mut negotiate(vec![PAYOUT_OUTPUTS]),
+            &mut negotiate(vec![LARGE_TEMPLATES, PAYOUT_OUTPUTS]),
             &declarator,
             &NO_CONTEXT,
             now,
@@ -2111,7 +2159,7 @@ fn verify_payout_outputs_recomputes_them_within_its_limits() {
     let (mut session, token, _) = full_session(&declarator, now);
     session
         .receive(
-            &mut negotiate(vec![PAYOUT_OUTPUTS]),
+            &mut negotiate(vec![LARGE_TEMPLATES, PAYOUT_OUTPUTS]),
             &declarator,
             &current,
             now,
@@ -2135,7 +2183,7 @@ fn verify_payout_outputs_recomputes_them_within_its_limits() {
         .unwrap();
     verifier
         .receive(
-            &mut negotiate(vec![PAYOUT_OUTPUTS]),
+            &mut negotiate(vec![LARGE_TEMPLATES, PAYOUT_OUTPUTS]),
             &declarator,
             &current,
             now,
@@ -2245,7 +2293,7 @@ fn a_ninth_open_payout_token_closes_the_connection() {
         .unwrap();
     session
         .receive(
-            &mut negotiate(vec![PAYOUT_OUTPUTS]),
+            &mut negotiate(vec![LARGE_TEMPLATES, PAYOUT_OUTPUTS]),
             &declarator,
             &current,
             now,
@@ -2356,6 +2404,14 @@ fn coinbase_only_push_solutions_are_ignored_and_strings_are_ascii() {
     let mut coinbase_only = DeclaratorSession::new(&declarator);
     coinbase_only
         .receive(&mut setup(0), &declarator, &NO_CONTEXT, now)
+        .unwrap();
+    coinbase_only
+        .receive(
+            &mut negotiate(vec![LARGE_TEMPLATES]),
+            &declarator,
+            &NO_CONTEXT,
+            now,
+        )
         .unwrap();
     assert!(coinbase_only
         .receive(
