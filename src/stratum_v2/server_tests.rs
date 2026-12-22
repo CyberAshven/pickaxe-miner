@@ -5,6 +5,7 @@ use super::{
     journal::TestDirectory,
     provider::NodeRpc,
     server::{self, ServerConfig, ServerStats},
+    sv1::MAX_NOTIFY_LINE,
     template_tests::{payout, rpc_template},
     transport::{Receiver, Sender, Session},
     wire::{encoded, mining},
@@ -34,11 +35,8 @@ use stratum_core::{
     parsers_sv2::Mining,
 };
 
-/// The longest line a test device reads from an adapter.
-const MAX_LINE: usize = 1024 * 1024;
-
 // The next JSON line of a test connection
-// What: reads one line of at most `MAX_LINE` bytes and parses it; `None` once
+// What: reads one line of at most `MAX_NOTIFY_LINE` bytes and parses it; `None` once
 // the connection closed or its read failed.
 // Why: a line without an end would fill the memory before it was parsed
 // (CodeQL's rust/unsafe-deserialization).
@@ -47,19 +45,24 @@ pub(super) fn read_json(read: &mut impl std::io::BufRead) -> Option<Value> {
     use std::io::{BufRead, Read};
     let mut line = String::new();
     let size = read
-        .take(MAX_LINE as u64 + 1)
+        .take(MAX_NOTIFY_LINE as u64 + 1)
         .read_line(&mut line)
         .unwrap_or(0);
-    assert!(size <= MAX_LINE, "a line over {MAX_LINE} bytes");
+    assert!(
+        size <= MAX_NOTIFY_LINE,
+        "a line over {MAX_NOTIFY_LINE} bytes"
+    );
     (size > 0).then(|| serde_json::from_str(&line).unwrap())
 }
 
 #[test]
 fn a_test_device_reads_a_line_up_to_its_limit() {
     let line = |size: usize| format!("\"{}\"\n", "7".repeat(size - 3));
-    let whole = read_json(&mut line(MAX_LINE).as_bytes()).unwrap();
-    assert_eq!(whole.as_str().unwrap().len(), MAX_LINE - 3);
-    assert!(std::panic::catch_unwind(|| read_json(&mut line(MAX_LINE + 1).as_bytes())).is_err());
+    let whole = read_json(&mut line(MAX_NOTIFY_LINE).as_bytes()).unwrap();
+    assert_eq!(whole.as_str().unwrap().len(), MAX_NOTIFY_LINE - 3);
+    assert!(
+        std::panic::catch_unwind(|| read_json(&mut line(MAX_NOTIFY_LINE + 1).as_bytes())).is_err()
+    );
     assert!(read_json(&mut "".as_bytes()).is_none());
 }
 

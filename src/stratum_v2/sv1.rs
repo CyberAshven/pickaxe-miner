@@ -59,7 +59,7 @@ const MAX_LINE: usize = 64 * 1024;
 // Why: CHIP-2026-12, "Stratum V1 Translator Proxies" rules 1 and 3: such a
 // line passes 2,000,000 bytes and must not be cut or refused here.
 // Look here if: a device's session ends with "SV1 reply too large".
-const MAX_NOTIFY_LINE: usize = 2 * MAX_TX_SIZE as usize + 255 * 67 + 4096;
+pub(super) const MAX_NOTIFY_LINE: usize = 2 * MAX_TX_SIZE as usize + 255 * 67 + 4096;
 /// Why a session with an upstream that breaks the negotiation ends.
 const UNGRANTED: &str = "the server sent a frame of an extension it did not grant";
 const MAX_PENDING: usize = 64;
