@@ -385,6 +385,7 @@ impl Running {
                 mode,
                 pickaxe_donation: donation.map(|rate| Arc::new(std::sync::RwLock::new(rate))),
                 operator_name: String::new(),
+                verify: None,
             }),
             Vec::new(),
         )
@@ -416,6 +417,7 @@ impl Running {
                 mode,
                 pickaxe_donation: None,
                 operator_name: String::new(),
+                verify: None,
             }),
             Vec::new(),
         )
@@ -3327,6 +3329,18 @@ fn a_scripted_jd_client_sets_a_custom_job_and_mines_it() {
     jd.send(setup(Protocol::JobDeclarationProtocol, 0)).unwrap();
     let reply = jd_replies.receive(Duration::from_secs(3)).unwrap().unwrap();
     assert_eq!(reply.header().msg_type(), 1);
+    let ask_lt = || {
+        use super::extensions::{ExtensionMessage, RequestExtensions, LARGE_TEMPLATES};
+        RequestExtensions {
+            request_id: 1,
+            requested: vec![LARGE_TEMPLATES],
+        }
+        .frame()
+        .unwrap()
+    };
+    jd.send(ask_lt()).unwrap();
+    let reply = jd_replies.receive(Duration::from_secs(3)).unwrap().unwrap();
+    assert_eq!(reply.header().msg_type(), 1);
     jd.send(
         encoded(
             AllocateMiningJobToken {
@@ -3358,6 +3372,9 @@ fn a_scripted_jd_client_sets_a_custom_job_and_mines_it() {
     mining_link
         .send(setup(Protocol::MiningProtocol, 0b110))
         .unwrap();
+    let reply = replies.receive(Duration::from_secs(3)).unwrap().unwrap();
+    assert_eq!(reply.header().msg_type(), 1);
+    mining_link.send(ask_lt()).unwrap();
     let reply = replies.receive(Duration::from_secs(3)).unwrap().unwrap();
     assert_eq!(reply.header().msg_type(), 1);
     mining_link
@@ -3978,6 +3995,7 @@ fn a_pool_without_job_declaration_leaves_the_local_server_without_work() {
             mode: super::jd::JdMode::FullTemplate,
             pickaxe_donation: None,
             operator_name: String::new(),
+            verify: None,
         }],
         stop.clone(),
     );

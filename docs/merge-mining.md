@@ -715,7 +715,7 @@ ffff7f20
 
 tSAFA is the Chipnet test deployment of BCH P2Pool's SAFA AuxPoW covenant
 (the merge-mined variant of the SAFA draft, in P2Pool's
-`tools/safa-auxpow`). Pickaxe merge-mines it and claims its wins, written
+`p2poolv2_safa`). Pickaxe merge-mines it and claims its wins, written
 from the covenant's rules (`src/stratum_v2/merge/safa_auxpow.rs`); nothing
 of P2Pool's is copied or run.
 
@@ -739,32 +739,40 @@ One JSON object, at most 1 MiB:
   "network": "chipnet",
   "category": "<the genesis txid, as a txid is shown>",
   "threads": 4,
-  "virtual_sats": "84000000000",
+  "supply_per_thread": "525000000000000",
+  "first_reward": "5000000000",
   "redeem_script": "<the covenant's bytes, hex>"
 }
 ```
 
+- Files carrying the retired market covenant's `virtual_sats` field are
+  refused. `threads` must be from 2 to 63, `first_reward` must be at least 1,
+  `supply_per_thread / 2 >= first_reward`, and `supply_per_thread * threads`
+  must fit in `i64::MAX`.
 - The redeem script fixes the covenant. Pickaxe derives the vaults' P2SH32
   lock (`aa20 HASH256(redeem) 87`), the leaves' `lock_hash` and the fee
-  constant `K = 577 + the redeem script's push length + its length`.
-- P2Pool's `cli.mjs params` prints the redeem script with `fee_k`,
+  constant `K = 578 + the redeem script's push length + its length`.
+- P2Pool's `cargo safa params` prints the redeem script with `fee_k`,
   `redeem_script_bytes`, `locking_bytecode` and `lock_hash`. When the file
   carries any of them, they must agree.
-- A redeem script that does not push the file's `K`, its virtual reserve,
-  the reward divisor 420,000 and the `CTMP 02` proof magic is refused as
-  another deployment's covenant.
+- A redeem script that does not push the file's `K`, half its thread supply,
+  its first reward, the thread tick interval (`threads * 600`), the
+  SplitCap-ASERT constants (`21,600` half-life ticks and `86,400` state-cap
+  ticks), and the `CTMP 02` proof magic is refused as another deployment's
+  covenant.
 - `name` is optional (1 to 32 printable characters).
 
 ### Threads and jobs
 
 - A vault (one per thread) is a covenant output holding fungible tokens,
-  satoshis and one mutable NFT whose 16-byte commitment is the thread's
-  state: thread, state height, target bits, ref bits (each u32 LE).
+  satoshis and one mutable NFT whose 12-byte commitment is the thread's
+  state: thread, state height, target bits (each u32 LE).
 - The hub reads the vaults from Fulcrum (`blockchain.scripthash.listunspent`
   with tokens, on the lock's script hash) every 20 seconds.
 - A coinbase holds one leaf per category, so a job carries one thread. A
   thread is minable at a height when:
   - its state is older than the height;
+  - its halving emission still yields a non-zero reward;
   - its state is not already won here (a state is claimed once; the won
     states are rebuilt from the journal's proven and broadcast rows when the
     server starts);
@@ -790,7 +798,11 @@ One JSON object, at most 1 MiB:
   minable at 329,001, the leaf takes thread 1, then 2, then 3.
 - The claim does not check the rule: the covenant accepts any thread.
 - The leaf binds the vault's `lock_hash`, `HASH256` of its commitment, the
-  claim target for that height, and the payout and split as any leaf does.
+  SplitCap-ASERT claim target for that height (using CHIP-2025-03 ticks:
+  600 per block through Chipnet height 332,450, 60 per block after), and the
+  payout and split as any leaf does. A claim accepts any canonical
+  `leaf_bits` at or harder than `T_claim`, while the next state stores
+  `next_target_bits` with `dt` capped at 86,400 ticks (1 day).
 
 ### The claim transaction
 
@@ -802,28 +814,44 @@ transaction.
 |---|---|
 | version | 2 |
 | inputs | exactly one, the vault, sequence `0xfffffffe` |
-| unlocking | minimal pushes: the split preimage (69 bytes, or empty), `payout_hash` (32), the `AuxProof` v2, the redeem script |
-| output 0 | the vault: its own script; its category with a mutable NFT whose commitment is the next state (thread, coinbase height, claim target bits, the header's nBits); its tokens less the reward; its satoshis less the fee and 800 per share output |
-| outputs 1.. | the miner's share (to `payout_hash`), the donation's, the fee's, in that order, each only when above 0, each exactly 800 satoshis and fungible tokens only |
-| lock time | the coinbase height (any height at or above it is valid; never a time) |
+| unlocking | minimal pushes: the split preimage (69 bytes, or empty), `payout_hash` (32), `leaf_bits` (4-byte LE canonical compact target), the `AuxProof` v2, the redeem script |
+| output 0 | the vault: its own script; its category with a mutable NFT whose commitment is the next state (thread, coinbase height, `next_target_bits`); its tokens less the era reward; its satoshis less the fee and exact satoshis paid to the share outputs |
+| outputs 1.. | the miner's share (to `payout_hash`), the donation's, the fee's, in that order, each only when above 0, each 0 to 800 satoshis and fungible tokens only (builder defaults to 800) |
+| lock time | a lock height at or above `ceil(ticks(height) / 600)` (CHIP-2025-03; never a time) |
 
-- The reward is `⌊vault tokens / 420,000⌋`; the shares follow Split above.
-- The vault pays `S` to `3S` satoshis, `S = K + |proof|`. Pickaxe pays `S`
-  (1 sat/byte of the bound; the claim is always smaller than `S`).
+- The reward starts at `first_reward` and halves each time the vault's
+  remaining tokens reach half of the previous threshold (`supply_per_thread
+  / 2`, `supply_per_thread / 4`, ...), ending at 0. Without a market there
+  is no satoshi-value dust drop on splits: every positive share output is
+  paid.
+- Anyone may top up a vault's satoshis (keeping the same state and
+  strictly increasing its satoshis by at least 1 whole satoshi; the live
+  relay fee on the top-up transaction deters spam); only a claim spends
+  the state.
+- The claim target uses SplitCap-ASERT (`HL = 21,600` ticks, 6 hours;
+  uncapped `dt` for the claim, `dt` capped at `86,400` ticks, 1 day, for
+  the next vault state). A claim's `leaf_bits` may be at or harder than
+  `T_claim`, and `next_target_bits` is always computed from the state and
+  `dt`.
+- The covenant permits `0` to `3S` satoshis of fee (`S = K + |proof|`),
+  `0` to `800` satoshis per share output, and no hardcoded floor on the
+  surviving vault, leaving relay minimums to node policy and fractional
+  satoshis. Pickaxe's builder keeps 2026 relay defaults: it pays `S`
+  (1 sat/byte of the bound; the claim is always smaller than `S`), puts
+  800 satoshis on each share output, and refuses a claim that would leave
+  the vault fewer than 800 satoshis or BCHN's dust,
+  `3 × (output size + 148)` (744 for the 12-byte-state vault output, so
+  800 rules).
 - The covenant requires that every share output (miner, donation, fee)
   pays a script of at most 35 bytes (P2PKH, P2SH20 or P2SH32, as `K`
-  assumes). It also requires the vault to keep at least 800 satoshis, the
-  fee coming from its cash alone.
-- Pickaxe refuses a claim that would leave the vault fewer than 800
-  satoshis or BCHN's dust, `3 × (output size + 148)` (756 for the largest
-  vault output, so 800 rules). It also refuses a claim whose unlocking
-  bytecode exceeds 10,000 bytes.
+  assumes). Pickaxe also refuses a claim whose unlocking bytecode exceeds
+  10,000 bytes.
 - An operator whose fee script were longer than 35 bytes could not take
   tSAFA's fee slot. Pickaxe never has one: payout, donation and pool fee
   addresses are CashAddrs (25, 23 or 35-byte scripts). `--safa-deployment`
   still refuses to start if any of them is longer.
-- The header's nBits must pass the ASERT band at the coinbase height, or the
-  fallback band (see Token-level rules).
+- The header's nBits must pass the ASERT band at the coinbase height (the
+  4-week fallback band has been removed).
 
 ### The claimer
 
@@ -831,8 +859,10 @@ Every 20 seconds (60 after a failure) a thread reads the vaults and the
 tip, then moves each tSAFA row of the proof journal on:
 
 - **proven**: waiting. Once its `broadcast_after` has passed and the chain
-  has reached its coinbase height (its lock time is final from then on),
-  the claimer builds the claim against the thread's current vault.
+  has reached a tip where `height <= last_claimable_height(network, tip)`
+  (so its CHIP-2025-03 lock height is final),
+  the claimer builds the claim against the thread's current vault using the
+  journaled `target_bits` as `leaf_bits` (when present).
   - If the vault is already in another state, the row becomes **stale**
     (another claim was first).
   - If the covenant would refuse the claim, the row becomes **failed**, with
@@ -847,16 +877,18 @@ tip, then moves each tSAFA row of the proof journal on:
   - It becomes **stale** if another claim moved the thread first.
   - While the vault is still in the claim's state but not its output, the
     claimer asks Fulcrum for the claim. In the mempool or a block, it is
-    left alone. If it is gone and a market trade moved the vault's outpoint,
+    left alone. If it is gone and a top-up moved the vault's outpoint,
     it is built again against the new one without counting a try. If it is
     gone and the vault is where the claim found it, it is sent again as a
     retry.
-- A market trade replaces the vault's outpoint but keeps its state, so a
-  win is still claimed against the traded vault.
+- A top-up replaces the vault's outpoint but keeps its state, so a win is
+  still claimed against the topped-up vault.
 
 Journal rows for tSAFA carry, besides a proof's fields:
 
 - `commitment`, the vault's state when mined;
+- `target_bits`, the 8-hex-digit canonical compact target committed in the
+  winning leaf;
 - `payout_script`, plus `donation_script` and `fee_script` (or null);
 - once claimed: `txid`, `vault_outpoint` (the outpoint it spent),
   `claimed_at`, `fee_sats`;
@@ -875,12 +907,13 @@ the covenant itself. Instead, `check_claim` reads the claim's bytes back the
 way the covenant's introspection does. It checks every rule above, written
 apart from the builder:
 
-- the one input and its four pushes, ending in this redeem script;
-- output 0's script, category, capability and next state;
-- CLTV, the leaf and proof, the ASERT and fallback bands;
-- the reward, the shares and their outputs;
-- the `S` to `3S` fee, the size bound, the vault's 800 satoshis and dust,
-  and share scripts of at most 35 bytes.
+- the one input and its five pushes, ending in this redeem script;
+- output 0's script, category, capability and next state (`next_target_bits`);
+- CHIP-2025-03 CLTV lock height, `leaf_bits <= T_claim`, the leaf and proof,
+  and the tick-based ASERT band (4-week fallback removed);
+- the era reward, the shares and their outputs (0 to 800 satoshis each);
+- the `0` to `3S` fee, the size bound, and share scripts of at most 35
+  bytes (with no hardcoded vault satoshi floor in the covenant).
 
 Every claim the builder makes passes it before it is broadcast.
 
@@ -888,31 +921,29 @@ Every claim the builder makes passes it before it is broadcast.
 
 - `src/stratum_v2/merge/test_data/tsafa-chipnet-fixture.json` is BCH
   P2Pool's fixture, copied verbatim from its
-  `tools/safa-auxpow/test_data` (its covenant as of P2Pool commit
-  88b696e8, with the test-network band and thread bound). It is what
-  P2Pool's `cli.mjs params` prints for a fake Chipnet deployment: funding
-  outpoint `11…11:0`, 4 threads, 84,000,000,000 virtual satoshis, never
-  broadcast.
+  `p2poolv2_safa/test_data/tsafa-chipnet-fixture.json` (SplitCap-ASERT, v3
+  halving, CHIP-2025-03 ticks). It is what P2Pool's `cargo safa params`
+  prints for a fake Chipnet deployment: funding outpoint `11…11:0`, 4
+  threads, 525,000,000,000,000 tokens per thread, 5,000,000,000 first
+  reward, never broadcast.
 - Pickaxe's loader reproduces P2Pool's values from that file's redeem
-  script (1,364 bytes):
-  - `K` 1,944;
-  - the lock `aa20af6a8469…de0787`;
-  - `lock_hash` `f1a16f57…d1135caf`;
-  - the vault address `bchtest:rwhk4prf…`.
+  script (1,394 bytes):
+  - `K` 1,975;
+  - the lock `aa20ba1313fb…3e605b3387`;
+  - `lock_hash` `7ed57cc7…c1e7`;
+  - the vault address `bchtest:rwapxylm…`.
 - `safa_auxpow::tests::the_fixture_claim_matches_p2pools` builds a claim for
   it from fixed inputs. With `PICKAXE_SAFA_EXPORT=DIR`, it writes P2Pool's
-  `cli.mjs claim` inputs there (`deployment.json`, `claim.json`) beside
+  `cargo safa claim` inputs there (`deployment.json`, `claim.json`) beside
   Pickaxe's hex. Once P2Pool's hex for them is in
   `test_data/tsafa-chipnet-claim.json`, the test compares the two byte for
   byte.
-- tSAFA is live on Chipnet: BCH P2Pool's deployment, genesis
-  `8c5ecd6d…c471`, category `1e642d4e…00fe`, the fixture's covenant, 4
-  threads. Its first claim, `e30dc911…a47f`, was confirmed at height
-  330,017, so BCHN's VM accepted it. That claim and thread 3's vault before
-  it are pinned in `test_data/tsafa-chipnet-confirmed-claim.json`.
-  `safa_auxpow::tests::the_first_confirmed_chipnet_claim_is_rebuilt_byte_for_byte`
-  passes it through `check_claim` and has `build_claim` rebuild it from its
-  own proof, split and payouts: the same 2,345 bytes and txid.
+- The 2026-10-29 market deployment on Chipnet (genesis `8c5ecd6d…c471`,
+  category `1e642d4e…00fe`) is retired after CHIP-2025-03's one-minute
+  switch. Its first confirmed claim (`e30dc911…a47f`, height 330,017) stays
+  pinned in `test_data/tsafa-chipnet-confirmed-claim.json` as a historical
+  record, and `safa_auxpow::tests::the_first_confirmed_chipnet_claim_is_rebuilt_byte_for_byte`
+  checks that the loader refuses its `virtual_sats` deployment file.
 
 ## What Pickaxe does today
 
@@ -947,10 +978,11 @@ Every claim the builder makes passes it before it is broadcast.
   and the token-level rules) and Pickaxe adds its row to the registry; its
   claims follow tSAFA's builder if it is the SAFA covenant.
 - **tSAFA in a VM.** Pickaxe's tests still check claims against the
-  covenant's rules in Rust, not through a BCH 2026 VM. One claim the
-  covenant accepted on chain is pinned and rebuilt byte for byte (see
-  Cross-checks with BCH P2Pool). A claim of Pickaxe's own merge-mined win
-  has not been broadcast yet.
+  covenant's rules in Rust, not through a BCH 2026 VM. Cross-checks run the
+  exported fixture claim through P2Pool's `cargo safa claim` (libauth-rs
+  BCH 2026 VM) and pin its exact txid and hex (see Cross-checks with BCH
+  P2Pool). The new SplitCap-ASERT deployment has not been funded or claimed
+  on Chipnet yet.
 - **BCH P2Pool** building output 0 in this format, so Pickaxe can merge-mine
   there.
 - **Disclosure at remote pools:** the adapter asks only its own server for

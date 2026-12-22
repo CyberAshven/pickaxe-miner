@@ -1191,6 +1191,11 @@ pub struct SavedServer {
     pub job_declaration: Option<SavedDeclaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p2pool_prepare_api: Option<String>,
+    /// The pool's second node, `stratum2+tcp://HOST:PORT/KEY`, which
+    /// checks each payout answer the pool gives this server's declared
+    /// jobs (SV2 VerifyPayoutOutputs); left out, none is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jd_verify_node: Option<String>,
     /// The Job Declaration modes an ASIC pool accepts from its
     /// miners; left out, it accepts none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1268,6 +1273,51 @@ pub fn validate_node_p2p(address: &str) -> Result<String, String> {
     Ok(address.to_owned())
 }
 
+/// What: checks a saved verifying node is `stratum2+tcp://HOST:PORT/KEY`.
+/// Why: the server opens an encrypted SV2 connection to it, which needs the
+/// node's authority key; this check runs in browser builds too, which have
+/// no SV2 code, so it reads the address itself.
+/// Look here if: a profile with a verifying node is refused.
+pub fn validate_verify_node(address: &str) -> Result<(), String> {
+    let invalid = || "give the verifying node as stratum2+tcp://HOST:PORT/KEY".to_owned();
+    if address.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid());
+    }
+    let rest = address
+        .strip_prefix("stratum2+tcp://")
+        .ok_or_else(invalid)?;
+    let (authority, key) = rest.split_once('/').ok_or_else(invalid)?;
+    let (host, port) = authority.rsplit_once(':').ok_or_else(invalid)?;
+    let bare_host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(inner) => inner,
+        None if host.contains('[') || host.contains(']') || host.contains(':') => {
+            return Err(invalid());
+        }
+        None => host,
+    };
+    if bare_host.is_empty()
+        || port.parse::<u16>().map_or(true, |port| port == 0)
+        || key.is_empty()
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Whether two SV2 endpoint strings name the same host:port (case-insensitive,
+/// ignoring scheme and authority key).
+pub fn same_sv2_endpoint(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        let s = s.trim();
+        let s = s.strip_prefix("stratum2+tcp://").unwrap_or(s);
+        let addr = s.split_once('/').map_or(s, |(addr, _)| addr);
+        addr.to_ascii_lowercase()
+    };
+    let na = norm(a);
+    !na.is_empty() && na == norm(b)
+}
+
 /// Shared profile validation also runs in browser and portable-only builds.
 /// Credentials and control characters are refused without echoing the URL.
 pub fn validate_p2pool_preparation_url(url: &str) -> Result<(), String> {
@@ -1343,6 +1393,25 @@ impl SavedServer {
                 );
             }
             validate_p2pool_preparation_url(api)?;
+        }
+        if let Some(node) = &self.jd_verify_node {
+            if self.mode != SavedMode::AsicJoin
+                || self.job_declaration.is_none()
+                || self.p2pool_prepare_api.is_some()
+            {
+                return Err(
+                    "a verifying node needs an ASIC pool profile that declares its own templates"
+                        .into(),
+                );
+            }
+            validate_verify_node(node)?;
+            if self
+                .join
+                .as_deref()
+                .is_some_and(|pool| same_sv2_endpoint(pool, node))
+            {
+                return Err("the verifying node must be a different address than the pool".into());
+            }
         }
         // Block notices only where the server has a node.
         if let Some(value) = &self.node_zmq {
@@ -3080,6 +3149,7 @@ mod tests {
             tp_port: Some(48442),
             job_declaration: None,
             p2pool_prepare_api: None,
+            jd_verify_node: None,
             accept_job_declaration: Some(SavedAccept::Both),
             fallback_pools: Vec::new(),
             asic_token: None,
@@ -3110,6 +3180,7 @@ mod tests {
             tp_port: None,
             job_declaration: Some(SavedDeclaration::Full),
             p2pool_prepare_api: None,
+            jd_verify_node: None,
             accept_job_declaration: None,
             fallback_pools: Vec::new(),
             asic_token: None,
@@ -3526,6 +3597,7 @@ mod tests {
             tp_port: None,
             job_declaration: None,
             p2pool_prepare_api: None,
+            jd_verify_node: None,
             accept_job_declaration: None,
             fallback_pools: vec!["stratum2+tcp://fallback.example:3336/KEY".into()],
             asic_token: None,

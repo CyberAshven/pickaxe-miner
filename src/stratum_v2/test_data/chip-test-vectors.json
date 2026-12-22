@@ -1,0 +1,361 @@
+{
+  "spec": "CHIP-2026-12",
+  "version": "0.0.1",
+  "vectors": [
+    {
+      "name": "0x0001_request_extensions",
+      "extension_type": "0x0001",
+      "wire_extension_type": "0x0001",
+      "channel_bit": false,
+      "msg_type": "0x00",
+      "payload_len": 8,
+      "frame_hex": "01000008000001000200544c5250",
+      "fields": {
+        "request_id": 1,
+        "requested_extensions": [
+          "0x4C54",
+          "0x5052"
+        ]
+      }
+    },
+    {
+      "name": "0x0001_request_extensions_success",
+      "extension_type": "0x0001",
+      "wire_extension_type": "0x0001",
+      "channel_bit": false,
+      "msg_type": "0x01",
+      "payload_len": 8,
+      "frame_hex": "01000108000001000200544c5250",
+      "fields": {
+        "request_id": 1,
+        "supported_extensions": [
+          "0x4C54",
+          "0x5052"
+        ]
+      }
+    },
+    {
+      "name": "0x0001_request_extensions_error_strict_bch",
+      "extension_type": "0x0001",
+      "wire_extension_type": "0x0001",
+      "channel_bit": false,
+      "msg_type": "0x02",
+      "payload_len": 10,
+      "frame_hex": "0100020a00000700010099990100544c",
+      "fields": {
+        "request_id": 7,
+        "unsupported_extensions": [
+          "0x9999"
+        ],
+        "required_extensions": [
+          "0x4C54"
+        ]
+      }
+    },
+    {
+      "name": "0x4C54_0x01_declare_mining_job_transactions",
+      "extension_type": "0x4C54",
+      "wire_extension_type": "0x4C54",
+      "channel_bit": false,
+      "msg_type": "0x01",
+      "payload_len": 70,
+      "frame_hex": "544c014600002a000000020011111111111111111111111111111111111111111111111111111111111111112222222222222222222222222222222222222222222222222222222222222222",
+      "fields": {
+        "request_id": 42,
+        "txid_list": [
+          "1111111111111111111111111111111111111111111111111111111111111111",
+          "2222222222222222222222222222222222222222222222222222222222222222"
+        ]
+      }
+    },
+    {
+      "name": "0x4C54_0x02_provide_missing_transactions_positions",
+      "extension_type": "0x4C54",
+      "wire_extension_type": "0x4C54",
+      "channel_bit": false,
+      "msg_type": "0x02",
+      "payload_len": 22,
+      "frame_hex": "544c021600002a000000040000000000ffff00000000010070110100",
+      "fields": {
+        "request_id": 42,
+        "unknown_tx_position_list": [
+          0,
+          65535,
+          65536,
+          70000
+        ]
+      }
+    },
+    {
+      "name": "0x4C54_0x03_request_transaction_data_transactions",
+      "extension_type": "0x4C54",
+      "wire_extension_type": "0x4C54",
+      "channel_bit": false,
+      "msg_type": "0x03",
+      "payload_len": 36,
+      "frame_hex": "544c03240000e90300000000000002000a0000010000000000000000000a000002000000000000000000",
+      "fields": {
+        "template_id": 1001,
+        "transaction_list": [
+          "01000000000000000000",
+          "02000000000000000000"
+        ]
+      }
+    },
+    {
+      "name": "0x4C54_0x04_request_transaction_data_kept",
+      "extension_type": "0x4C54",
+      "wire_extension_type": "0x4C54",
+      "channel_bit": false,
+      "msg_type": "0x04",
+      "payload_len": 21,
+      "frame_hex": "544c04150000ea03000000000000e9030000000000000200000101",
+      "fields": {
+        "template_id": 1002,
+        "base_template_id": 1001,
+        "kept_hex": "0101"
+      }
+    },
+    {
+      "name": "0x4C54_0x05_declare_mining_job_coinbase_suffix",
+      "extension_type": "0x4C54",
+      "wire_extension_type": "0x4C54",
+      "channel_bit": false,
+      "msg_type": "0x05",
+      "payload_len": 15,
+      "frame_hex": "544c050f00002a000000080000deadbeefcafebabe",
+      "fields": {
+        "request_id": 42,
+        "coinbase_tx_suffix_chunk_hex": "deadbeefcafebabe"
+      }
+    },
+    {
+      "name": "0x4C54_0x06_set_custom_mining_job_coinbase_outputs",
+      "extension_type": "0x4C54",
+      "wire_extension_type": "0xCC54",
+      "channel_bit": true,
+      "msg_type": "0x06",
+      "payload_len": 46,
+      "frame_hex": "54cc062e0000030000006300000023000001a0860100000000001976a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac",
+      "fields": {
+        "channel_id": 3,
+        "request_id": 99,
+        "coinbase_tx_outputs_chunk_hex": "01a0860100000000001976a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac"
+      }
+    },
+    {
+      "name": "0x4C54_0x07_new_extended_mining_job_coinbase_suffix",
+      "extension_type": "0x4C54",
+      "wire_extension_type": "0xCC54",
+      "channel_bit": true,
+      "msg_type": "0x07",
+      "payload_len": 19,
+      "frame_hex": "54cc07130000030000002b020000080000deadbeefcafebabe",
+      "fields": {
+        "channel_id": 3,
+        "job_id": 555,
+        "coinbase_tx_suffix_chunk_hex": "deadbeefcafebabe"
+      }
+    },
+    {
+      "name": "0x4C54_0x08_submit_solution_coinbase_tx",
+      "extension_type": "0x4C54",
+      "wire_extension_type": "0x4C54",
+      "channel_bit": false,
+      "msg_type": "0x08",
+      "payload_len": 61,
+      "frame_hex": "544c083d0000e90300000000000032000002000000010000000000000000000000000000000000000000000000000000000000000000ffffffff040384a30effffffff",
+      "fields": {
+        "template_id": 1001,
+        "coinbase_tx_chunk_hex": "02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff040384a30effffffff"
+      }
+    },
+    {
+      "name": "0x4C54_0x09_template_limits",
+      "extension_type": "0x4C54",
+      "wire_extension_type": "0x4C54",
+      "channel_bit": false,
+      "msg_type": "0x09",
+      "payload_len": 36,
+      "frame_hex": "544c09240000e9030000000000000048e8010000000040420f000000000040420f000000000041000000",
+      "fields": {
+        "template_id": 1001,
+        "block_size_limit": 32000000,
+        "max_tx_size": 1000000,
+        "max_coinbase_size": 1000000,
+        "min_tx_size": 65
+      }
+    },
+    {
+      "name": "0x4C54_0x0A_allocate_mining_job_token_coinbase_outputs",
+      "extension_type": "0x4C54",
+      "wire_extension_type": "0x4C54",
+      "channel_bit": false,
+      "msg_type": "0x0A",
+      "payload_len": 42,
+      "frame_hex": "544c0a2a00000c00000023000001a0860100000000001976a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac",
+      "fields": {
+        "request_id": 12,
+        "coinbase_tx_outputs_chunk_hex": "01a0860100000000001976a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac"
+      }
+    },
+    {
+      "name": "0x5052_0x00_request_payout_outputs",
+      "extension_type": "0x5052",
+      "wire_extension_type": "0x5052",
+      "channel_bit": false,
+      "msg_type": "0x00",
+      "payload_len": 87,
+      "frame_hex": "5250005700000c000000080102030405060708205fa0120000000084a30e003333333333333333333333333333333333333333333333333333333333333333ffff001d040384a30e06506f6f6c4f700d2f4b6e7574683a312e392e302f",
+      "fields": {
+        "request_id": 12,
+        "mining_job_token_hex": "0102030405060708",
+        "available_payout_value": 312500000,
+        "height": 959364,
+        "prev_hash_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+        "nbits": "0x1D00FFFF",
+        "coinbase_script_head_hex": "0384a30e",
+        "operator_name": "PoolOp",
+        "node_subversion": "/Knuth:1.9.0/"
+      }
+    },
+    {
+      "name": "0x5052_0x01_request_payout_outputs_success",
+      "extension_type": "0x5052",
+      "wire_extension_type": "0x5052",
+      "channel_bit": false,
+      "msg_type": "0x01",
+      "payload_len": 72,
+      "frame_hex": "5250014800000c0000000100000002000000feffffff83a30e00230001a0860100000000001976a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac0e0384a30e095032506f6f6c424348",
+      "fields": {
+        "request_id": 12,
+        "flags": 1,
+        "coinbase_tx_version": 2,
+        "coinbase_tx_input_nSequence": "0xFFFFFFFE",
+        "coinbase_tx_locktime": 959363,
+        "coinbase_tx_outputs_hex": "01a0860100000000001976a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac",
+        "coinbase_prefix_hex": "0384a30e095032506f6f6c424348"
+      }
+    },
+    {
+      "name": "0x5052_0x02_request_payout_outputs_error",
+      "extension_type": "0x5052",
+      "wire_extension_type": "0x5052",
+      "channel_bit": false,
+      "msg_type": "0x02",
+      "payload_len": 25,
+      "frame_hex": "5250021900000c000000147374616c652d7061796f75742d6f757470757473",
+      "fields": {
+        "request_id": 12,
+        "error_code": "stale-payout-outputs"
+      }
+    },
+    {
+      "name": "0x5052_0x03_payout_outputs_stale",
+      "extension_type": "0x5052",
+      "wire_extension_type": "0x5052",
+      "channel_bit": false,
+      "msg_type": "0x03",
+      "payload_len": 0,
+      "frame_hex": "525003000000",
+      "fields": {}
+    },
+    {
+      "name": "0x5052_0x04_verify_payout_outputs",
+      "extension_type": "0x5052",
+      "wire_extension_type": "0x5052",
+      "channel_bit": false,
+      "msg_type": "0x04",
+      "payload_len": 142,
+      "frame_hex": "5250048e00000d00000008010203040506070836626974636f696e636173683a71706d3271737a6e686b7332337a373632396d6d73367334637765663734766377767932326764783661205fa0120000000084a30e003333333333333333333333333333333333333333333333333333333333333333ffff001d040384a30e06506f6f6c4f700d2f4b6e7574683a312e392e302f",
+      "fields": {
+        "request_id": 13,
+        "mining_job_token_hex": "0102030405060708",
+        "user_identifier": "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a",
+        "available_payout_value": 312500000,
+        "height": 959364,
+        "prev_hash_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+        "nbits": "0x1D00FFFF",
+        "coinbase_script_head_hex": "0384a30e",
+        "operator_name": "PoolOp",
+        "node_subversion": "/Knuth:1.9.0/"
+      }
+    },
+    {
+      "name": "0x5052_0x05_verify_payout_outputs_success",
+      "extension_type": "0x5052",
+      "wire_extension_type": "0x5052",
+      "channel_bit": false,
+      "msg_type": "0x05",
+      "payload_len": 72,
+      "frame_hex": "5250054800000d0000000100000002000000feffffff83a30e00230001a0860100000000001976a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac0e0384a30e095032506f6f6c424348",
+      "fields": {
+        "request_id": 13,
+        "flags": 1,
+        "coinbase_tx_version": 2,
+        "coinbase_tx_input_nSequence": "0xFFFFFFFE",
+        "coinbase_tx_locktime": 959363,
+        "coinbase_tx_outputs_hex": "01a0860100000000001976a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac",
+        "coinbase_prefix_hex": "0384a30e095032506f6f6c424348"
+      }
+    },
+    {
+      "name": "0x5052_0x06_verify_payout_outputs_error",
+      "extension_type": "0x5052",
+      "wire_extension_type": "0x5052",
+      "channel_bit": false,
+      "msg_type": "0x06",
+      "payload_len": 19,
+      "frame_hex": "5250061300000d0000000e756e6b6e6f776e2d616e63686f72",
+      "fields": {
+        "request_id": 13,
+        "error_code": "unknown-anchor"
+      }
+    },
+    {
+      "name": "0x5052_0x07_payout_outputs_chunk",
+      "extension_type": "0x5052",
+      "wire_extension_type": "0x5052",
+      "channel_bit": false,
+      "msg_type": "0x07",
+      "payload_len": 42,
+      "frame_hex": "5250072a00000c00000023000001a0860100000000001976a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac",
+      "fields": {
+        "request_id": 12,
+        "coinbase_tx_outputs_chunk_hex": "01a0860100000000001976a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac"
+      }
+    },
+    {
+      "name": "0x4D4D_0x00_job_leaves",
+      "extension_type": "0x4D4D",
+      "wire_extension_type": "0xCD4D",
+      "channel_bit": true,
+      "msg_type": "0x00",
+      "payload_len": 340,
+      "frame_hex": "4dcd00540100050000004d00000000000000000000002c6a2a43544d4d0285c7986a93cea95566e31cac32c1967c0ccaea26fd829e3d837d935ad2584a870100000000f50043544d44020143544d4c024444444444444444444444444444444444444444444444444444444444444444555555555555555555555555555555555555555555555555555555555555555566666666666666666666666666666666666666666666666666666666666666667777777777777777777777777777777777777777777777777777777777777777ffff001d32bf65e2d9abbb8f724c561dde8111d7b016b36789b7e3b2f4182102412c6b4f01036400d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d06400fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe0000000000000000000000000000000000000000000000000000000000000000",
+      "fields": {
+        "channel_id": 5,
+        "job_id": 77,
+        "output0_hex": "00000000000000002c6a2a43544d4d0285c7986a93cea95566e31cac32c1967c0ccaea26fd829e3d837d935ad2584a870100000000",
+        "ctmd_hex": "43544d44020143544d4c024444444444444444444444444444444444444444444444444444444444444444555555555555555555555555555555555555555555555555555555555555555566666666666666666666666666666666666666666666666666666666666666667777777777777777777777777777777777777777777777777777777777777777ffff001d32bf65e2d9abbb8f724c561dde8111d7b016b36789b7e3b2f4182102412c6b4f01036400d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d06400fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe",
+        "aux_branches_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "name": "0x4D4D_0x01_win_proof",
+      "extension_type": "0x4D4D",
+      "wire_extension_type": "0xCD4D",
+      "channel_bit": true,
+      "msg_type": "0x01",
+      "payload_len": 243,
+      "frame_hex": "4dcd01f30000050000004d0000004444444444444444444444444444444444444444444444444444444444444444830043544d500200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000400000000000045036400d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d06400fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe",
+      "fields": {
+        "channel_id": 5,
+        "job_id": 77,
+        "category_hex": "4444444444444444444444444444444444444444444444444444444444444444",
+        "aux_proof_v2_hex": "43544d5002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000",
+        "split_preimage_hex": "036400d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d06400fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe"
+      }
+    }
+  ]
+}
