@@ -57,6 +57,11 @@ pub(super) struct Node {
     /// 1200 s the templates carry the limit's bits, as BCHN's do on
     /// Chipnet (it recomputes the bits for its curtime).
     pub(super) parent_time: Option<u32>,
+    /// A pool's counters: the node takes a block, and moves its tip, only
+    /// once that pool has counted a share. A real node needs longer than
+    /// the share does; this one answers at once, and the pool would refuse
+    /// the share that found the block as stale.
+    pub(super) after_share: Option<Arc<Mutex<ServerStats>>>,
 }
 
 impl Node {
@@ -87,6 +92,7 @@ pub(super) fn pool_node() -> Arc<Mutex<Node>> {
         spendable: Vec::new(),
         validations: 0,
         parent_time: None,
+        after_share: None,
     }))
 }
 
@@ -196,6 +202,12 @@ impl NodeRpc for Rpc {
                 } else {
                     assert!((153..=253).contains(&size), "{size}");
                 }
+                if let Some(pool) = &node.after_share {
+                    let deadline = Instant::now() + PROGRESS_DEADLINE;
+                    while pool.lock().unwrap().shares_accepted == 0 && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
                 node.submissions += 1;
                 if node.reject {
                     Ok(json!("bad-cb-amount"))
@@ -288,6 +300,7 @@ impl Running {
             spendable: Vec::new(),
             validations: 0,
             parent_time: None,
+            after_share: None,
         }));
         Self::start(node, Arc::new(TestDirectory::new()))
     }
@@ -308,6 +321,7 @@ impl Running {
             spendable: Vec::new(),
             validations: 0,
             parent_time: None,
+            after_share: None,
         }));
         Self::start_with(node, Arc::new(TestDirectory::new()), Some(public))
     }
@@ -722,6 +736,7 @@ impl Running {
         running
     }
 
+    #[track_caller]
     pub(super) fn wait(&self, condition: impl Fn(&ServerStats) -> bool) {
         let deadline = Instant::now() + PROGRESS_DEADLINE;
         loop {
@@ -1027,6 +1042,7 @@ fn a_device_mines_the_test_token_and_each_state_is_proven_once() {
             spendable: Vec::new(),
             validations: 0,
             parent_time: None,
+            after_share: None,
         }));
         let server = Running::start_full(vec![node], directory, None, Some(hub.clone()));
         let mut device = Device::connect(&server, extended);
@@ -1127,6 +1143,7 @@ fn a_public_pools_miners_mine_their_own_roots() {
         spendable: Vec::new(),
         validations: 0,
         parent_time: None,
+        after_share: None,
     }));
     let operator = address(2);
     let public = super::payout::PublicPool {
@@ -1305,6 +1322,7 @@ fn a_solo_block_pays_the_launchers_host_beside_an_unchanged_donation() {
         spendable: Vec::new(),
         validations: 0,
         parent_time: None,
+        after_share: None,
     }));
     let server = Running::start_hosted(
         vec![node],
@@ -2067,6 +2085,7 @@ fn the_server_moves_to_its_next_node_when_its_node_stops_answering() {
             spendable: Vec::new(),
             validations: 0,
             parent_time: None,
+            after_share: None,
         }))
     };
     let (first, second) = (node(), node());
@@ -2779,6 +2798,7 @@ fn public_pool_miners_can_see_their_leaves() {
         spendable: Vec::new(),
         validations: 0,
         parent_time: None,
+        after_share: None,
     }));
     let public = super::payout::PublicPool {
         fee: None,
@@ -3898,6 +3918,7 @@ fn merge_mined_tokens_ride_job_declaration_to_a_pickaxe_pool() {
             super::jd::JdMode::CoinbaseOnly => Running::jd_pool(public),
             super::jd::JdMode::FullTemplate => Running::jd_pool_full(pool_side.clone(), public),
         };
+        pool_side.lock().unwrap().after_share = Some(pool.stats.clone());
         let directory = Arc::new(TestDirectory::new());
         // The node's own target, so every share wins the token's state.
         let hub = Arc::new(
