@@ -84,13 +84,24 @@ pub(super) fn call(
         tls: tls.then(|| target.tls_pins_with_required(required_bchd_pin)),
         connect,
     };
-    let key = format!(
-        "{}://{}#{}",
+    let key = session_key(target, method, &params);
+    session::call::<Grpc>(&THREADS, key, spec, login, method, params, connect + read)
+}
+
+/// The connection a call goes over
+/// What: one per node, and a second one for starting a scan of the UTXO set.
+/// Why: a connection answers one call at a time and a scan takes minutes, so
+/// the tip checks of the ASIC server would wait for it and time out.
+/// Look here if: calls to a bchd time out while it scans.
+fn session_key(target: &NodeRpcTarget, method: &str, params: &Value) -> String {
+    let scan = method == "scantxoutset" && param(params, 0) == Some(&json!("start"));
+    format!(
+        "{}://{}#{}{}",
         target.scheme.name(),
         authority(&target.host, target.port),
-        target.pin.map(hex::encode).unwrap_or_default()
-    );
-    session::call::<Grpc>(&THREADS, key, spec, login, method, params, connect + read)
+        target.pin.map(hex::encode).unwrap_or_default(),
+        if scan { " scan" } else { "" }
+    )
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -658,6 +669,30 @@ where
                     .map_err(|status| self.error(&status))?;
                 Ok(json!(display_hex(&hash32(&reply.hash)?)))
             }
+            "scantxoutset" => {
+                let action = param(params, 0)
+                    .and_then(Value::as_str)
+                    .ok_or("scantxoutset needs an action")?;
+                let query = bchd_scan_query(action, params)?;
+                let reply = self
+                    .unary::<_, ScanTxOutSetReply>("/pb.bchrpc/ScanTxOutSet", query)
+                    .await
+                    .map_err(|status| self.error(&status))?;
+                if let Some(result) = &reply.start {
+                    return bchd_scan_result_json(result);
+                }
+                if let Some(status) = &reply.status {
+                    return Ok(if status.running {
+                        json!({"progress": status.progress})
+                    } else {
+                        Value::Null
+                    });
+                }
+                if let Some(aborted) = &reply.aborted {
+                    return Ok(json!(aborted.was_running));
+                }
+                Err("bchd sent no scantxoutset result".into())
+            }
             _ => Err(not_offered(method, self.label())),
         }
     }
@@ -803,6 +838,99 @@ fn bchd_chain_json(info: &BchdChain, now: i64) -> Value {
         "verificationprogress": if syncing { 0.0 } else { 1.0 },
         "client": "bchd",
     })
+}
+
+/// The scantxoutset request of bchd: the action and, for start, the scan objects.
+fn bchd_scan_query(action: &str, params: &Value) -> Result<ScanTxOutSetQuery, String> {
+    let mut scan_objects = Vec::new();
+    if action == "start" {
+        let objects = param(params, 1)
+            .and_then(Value::as_array)
+            .ok_or("scantxoutset needs scan objects")?;
+        for object in objects {
+            match object {
+                Value::String(desc) => scan_objects.push(ScanTxOutSetScanObject {
+                    desc: desc.clone(),
+                    range: None,
+                }),
+                Value::Object(map) => {
+                    let desc = map
+                        .get("desc")
+                        .and_then(Value::as_str)
+                        .ok_or("scantxoutset scan object needs a descriptor")?
+                        .to_owned();
+                    let range = match map.get("range") {
+                        None | Some(Value::Null) => None,
+                        Some(value) => Some(
+                            value
+                                .as_i64()
+                                .and_then(|range| i32::try_from(range).ok())
+                                .ok_or("scantxoutset scan object has a bad range")?,
+                        ),
+                    };
+                    scan_objects.push(ScanTxOutSetScanObject { desc, range });
+                }
+                _ => {
+                    return Err("scantxoutset scan object must be a descriptor or an object".into())
+                }
+            }
+        }
+    }
+    Ok(ScanTxOutSetQuery {
+        action: action.to_owned(),
+        scan_objects,
+    })
+}
+
+/// The scantxoutset start result of bchd as the JSON of BCHN.
+fn bchd_scan_result_json(result: &ScanTxOutSetResult) -> Result<Value, String> {
+    let mut unspents = Vec::with_capacity(result.unspents.len());
+    for unspent in &result.unspents {
+        let value =
+            u64::try_from(unspent.value).map_err(|_| "bchd sent a negative scan output value")?;
+        let mut shown = json!({
+            "txid": display_hex(&hash32(&unspent.txid)?),
+            "vout": unspent.vout,
+            "scriptPubKey": hex::encode(&unspent.pubkey_script),
+            "amount": bch_json(value),
+            "height": unspent.block_height,
+        });
+        if let Some(token) = &unspent.cash_token {
+            if !token.category_id.is_empty() {
+                let bitfield = *token
+                    .bitfield
+                    .first()
+                    .ok_or("bchd sent a token without its bitfield")?;
+                let token = wire::Token::from_parts(
+                    &token.category_id,
+                    bitfield,
+                    &token.commitment,
+                    token.amount,
+                )?;
+                shown["tokenData"] = token.json();
+            }
+        }
+        unspents.push(shown);
+    }
+    let total =
+        u64::try_from(result.total_amount).map_err(|_| "bchd sent a negative scan total amount")?;
+    let mut shown = json!({
+        "success": result.success,
+        "searched_items": result.searched_items,
+        "unspents": unspents,
+        "total_amount": bch_json(total),
+    });
+    if !result.token_total_amounts.is_empty() {
+        let mut totals = Map::new();
+        for total in &result.token_total_amounts {
+            totals.insert(
+                display_hex(&hash32(&total.category_id)?),
+                json!(total.amount.to_string()),
+            );
+        }
+        shown["token_total_amounts"] = Value::Object(totals);
+    }
+    Ok(shown)
 }
 
 /// bchd's unspent output as BCHN's gettxout.
@@ -1128,6 +1256,84 @@ struct Submit {
     skip_slp_validity_check: bool,
 }
 
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScanTxOutSetQuery {
+    #[prost(string, tag = "1")]
+    action: String,
+    #[prost(message, repeated, tag = "2")]
+    scan_objects: Vec<ScanTxOutSetScanObject>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScanTxOutSetScanObject {
+    #[prost(string, tag = "1")]
+    desc: String,
+    #[prost(int32, optional, tag = "2")]
+    range: Option<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScanTxOutSetReply {
+    #[prost(message, optional, tag = "1")]
+    start: Option<ScanTxOutSetResult>,
+    #[prost(message, optional, tag = "2")]
+    status: Option<ScanTxOutSetStatus>,
+    #[prost(message, optional, tag = "3")]
+    aborted: Option<ScanTxOutSetAbort>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScanTxOutSetResult {
+    #[prost(bool, tag = "1")]
+    success: bool,
+    #[prost(int64, tag = "2")]
+    searched_items: i64,
+    #[prost(message, repeated, tag = "3")]
+    unspents: Vec<ScanTxOutSetUnspent>,
+    #[prost(int64, tag = "4")]
+    total_amount: i64,
+    #[prost(message, repeated, tag = "5")]
+    token_total_amounts: Vec<ScanTxOutSetTokenTotal>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScanTxOutSetUnspent {
+    #[prost(bytes = "vec", tag = "1")]
+    txid: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    vout: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    pubkey_script: Vec<u8>,
+    #[prost(int64, tag = "4")]
+    value: i64,
+    #[prost(int32, tag = "5")]
+    block_height: i32,
+    #[prost(message, optional, tag = "6")]
+    cash_token: Option<CashToken>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScanTxOutSetTokenTotal {
+    #[prost(bytes = "vec", tag = "1")]
+    category_id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    amount: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScanTxOutSetStatus {
+    #[prost(bool, tag = "1")]
+    running: bool,
+    #[prost(int32, tag = "2")]
+    progress: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScanTxOutSetAbort {
+    #[prost(bool, tag = "1")]
+    was_running: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1355,6 +1561,90 @@ mod tests {
         assert!(shown[&parent].get("time").is_none());
         assert_eq!(shown[&child]["depends"], json!([parent]));
         assert_eq!(shown[&child]["time"], 11);
+    }
+
+    #[test]
+    fn a_scan_does_not_hold_up_other_calls() {
+        let target = crate::node::parse_node_rpc_target("grpcs://127.0.0.1:8335#rpc=8334").unwrap();
+        let key = |method: &str, params: Value| session_key(&target, method, &params);
+        let tip = key("getblockcount", json!([]));
+        assert_ne!(key("scantxoutset", json!(["start", ["raw(51)"]])), tip);
+        // These two are for while a scan runs.
+        assert_eq!(key("scantxoutset", json!(["status"])), tip);
+        assert_eq!(key("scantxoutset", json!(["abort"])), tip);
+    }
+
+    #[test]
+    fn bchd_scantxoutset_shows_bch_outputs_and_tokens() {
+        let txid: Vec<u8> = (0..32).collect();
+        let category: Vec<u8> = (0..32).map(|byte| byte + 1).collect();
+        let token = CashToken {
+            category_id: category.clone(),
+            amount: 5,
+            commitment: vec![0xaa],
+            bitfield: vec![0x71], // has amount, NFT and commitment, mutable
+        };
+        let reply = ScanTxOutSetReply {
+            start: Some(ScanTxOutSetResult {
+                success: true,
+                searched_items: 42,
+                unspents: vec![ScanTxOutSetUnspent {
+                    txid: txid.clone(),
+                    vout: 1,
+                    pubkey_script: vec![0x51],
+                    value: 1_000,
+                    block_height: 300_000,
+                    cash_token: Some(token),
+                }],
+                total_amount: 1_000,
+                token_total_amounts: vec![ScanTxOutSetTokenTotal {
+                    category_id: category.clone(),
+                    amount: 5,
+                }],
+            }),
+            status: None,
+            aborted: None,
+        };
+        // Through the wire, as bchd sends it.
+        let reply = ScanTxOutSetReply::decode(reply.encode_to_vec().as_slice()).unwrap();
+        let shown = bchd_scan_result_json(reply.start.as_ref().unwrap()).unwrap();
+        assert_eq!(shown["success"], true);
+        assert_eq!(shown["searched_items"], 42);
+        assert_eq!(shown["total_amount"], json!(0.00001));
+        let unspent = &shown["unspents"][0];
+        assert_eq!(unspent["txid"], display_hex(&hash32(&txid).unwrap()));
+        assert_eq!(unspent["vout"], 1);
+        assert_eq!(unspent["scriptPubKey"], "51");
+        assert_eq!(unspent["amount"], json!(0.00001));
+        assert_eq!(unspent["height"], 300_000);
+        assert_eq!(
+            unspent["tokenData"]["category"],
+            display_hex(&hash32(&category).unwrap())
+        );
+        assert_eq!(unspent["tokenData"]["amount"], "5");
+        assert_eq!(unspent["tokenData"]["nft"]["capability"], "mutable");
+        assert_eq!(unspent["tokenData"]["nft"]["commitment"], "aa");
+        assert_eq!(
+            shown["token_total_amounts"][display_hex(&hash32(&category).unwrap())],
+            "5"
+        );
+
+        // Range presence is kept: absent, zero and five are distinct.
+        let query = bchd_scan_query(
+            "start",
+            &json!(["start", ["raw(51)", {"desc": "pkh(x)", "range": 0}, {"desc": "pkh(y)", "range": 5}]]),
+        )
+        .unwrap();
+        assert_eq!(query.scan_objects.len(), 3);
+        assert_eq!(query.scan_objects[0].desc, "raw(51)");
+        assert_eq!(query.scan_objects[0].range, None);
+        assert_eq!(query.scan_objects[1].range, Some(0));
+        assert_eq!(query.scan_objects[2].range, Some(5));
+        let decoded = ScanTxOutSetQuery::decode(query.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.scan_objects[1].range, Some(0));
+        assert_eq!(decoded.scan_objects[2].range, Some(5));
+        assert!(bchd_scan_query("start", &json!(["start", [1]])).is_err());
+        assert!(bchd_scan_query("start", &json!(["start", ["raw(51)"],])).is_ok());
     }
 
     #[test]
