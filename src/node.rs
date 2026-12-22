@@ -4363,6 +4363,37 @@ mod gbt_tests {
     }
 
     #[test]
+    // Compares what a bchd with `--scantxoutset` finds over its two interfaces.
+    // Look here if: bchd changes the messages of `ScanTxOutSet`.
+    #[ignore = "needs PICKAXE_LIVE_NODE_URL (bchd gRPC), PICKAXE_LIVE_JSON_RPC_URL and PICKAXE_LIVE_SCAN"]
+    fn live_bchd_scan_is_the_same_over_grpc_and_json_rpc() {
+        let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} required"));
+        let (grpc, json_rpc) = (
+            env("PICKAXE_LIVE_NODE_URL"),
+            env("PICKAXE_LIVE_JSON_RPC_URL"),
+        );
+        let start = json!(["start", [env("PICKAXE_LIVE_SCAN")]]);
+        let over_grpc = rpc_call(&grpc, "scantxoutset", start.clone()).unwrap();
+        println!("{over_grpc:#}");
+        assert_eq!(over_grpc["success"], true);
+        assert_ne!(over_grpc["unspents"], json!([]), "nothing to compare");
+        assert_eq!(
+            over_grpc,
+            rpc_call(&json_rpc, "scantxoutset", start).unwrap()
+        );
+        for (action, answer) in [("status", Value::Null), ("abort", json!(false))] {
+            for url in [&grpc, &json_rpc] {
+                assert_eq!(
+                    rpc_call(url, "scantxoutset", json!([action])).unwrap(),
+                    answer
+                );
+            }
+        }
+        let refused = rpc_call(&grpc, "scantxoutset", json!(["start", ["raw(zz)"]])).unwrap_err();
+        assert!(refused.contains("scan object 0"), "{refused}");
+    }
+
+    #[test]
     // Builds only with the ASIC server (`stratum-v2`), whose template code
     // it checks.
     #[cfg(feature = "stratum-v2")]
