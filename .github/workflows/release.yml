@@ -7,13 +7,22 @@ name: Release
 #   (paths-ignore below; GitHub does not apply path filters to tag pushes).
 # - pull_request to master/dev: dry run of the same build and packaging; nothing
 #   is tagged or published.
-# - push of a pickaxe-miner-v* tag, or manual dispatch with an existing tag:
-#   build and publish that tag. Prereleases must be reachable from dev;
-#   stable releases must be reachable from master. Dev pushes never publish.
+# - push of a pickaxe-miner-v* tag: build and publish that tag. Prereleases
+#   must be reachable from dev; stable releases must be reachable from master.
+#   Dev pushes never publish.
 # - push to master that changes .github/release-replace to name the existing
 #   tag of this Cargo.toml version: rebuild that release's downloads from the
 #   pushed commit and move the tag forward to it (replace). Later pushes that
 #   leave the file unchanged skip as usual.
+#
+# No manual start
+# What: a release builds only what a push or a pull request brought; nobody
+# types in a tag or commit, and no release job restores a cache.
+# Why: a typed-in revision runs on master with master's cache token, so
+# unreviewed code could leave files there for later builds (CodeQL's
+# actions/cache-poisoning/poisonable-step).
+# Look here if: a published release needs its downloads rebuilt; name its tag
+# in .github/release-replace.
 on:
   push:
     branches:
@@ -33,22 +42,12 @@ on:
     branches:
       - master
       - dev
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Existing semantic tag to build and publish, e.g. pickaxe-miner-v0.0.1"
-        required: true
-        type: string
-      source_commit:
-        description: "Optional full merged commit SHA to replace this release's downloads without moving its tag"
-        required: false
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref_name }}-${{ inputs.tag }}
+  group: release-${{ github.ref_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -79,7 +78,7 @@ jobs:
       - name: Checkout release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.source_commit || inputs.tag) || (github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha) }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0
 
@@ -90,7 +89,6 @@ jobs:
           PUSH_REF_TYPE: ${{ github.ref_type }}
           PUSH_TAG: ${{ github.ref_name }}
           PUSH_BEFORE: ${{ github.event.before }}
-          MANUAL_TAG: ${{ inputs.tag }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
         run: |
           set -euo pipefail
@@ -112,10 +110,6 @@ jobs:
           case "${GITHUB_EVENT_NAME}:${PUSH_REF_TYPE}" in
             push:tag)
               tag="${PUSH_TAG}"
-              mode="publish"
-              ;;
-            workflow_dispatch:*)
-              tag="${MANUAL_TAG}"
               mode="publish"
               ;;
             push:branch)
@@ -160,29 +154,8 @@ jobs:
             echo "mode=${mode}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Install Rust stable
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-
-      - name: Require Cargo version to match tag
-        shell: bash
-        env:
-          TAG: ${{ steps.release.outputs.tag }}
-        run: |
-          set -euo pipefail
-          version="$(
-            cargo metadata --locked --no-deps --format-version 1 |
-            python3 -c 'import json, os, sys; d=json.load(sys.stdin); root=os.path.abspath("Cargo.toml"); p=next(p for p in d["packages"] if os.path.abspath(p["manifest_path"]) == root); print(p["version"])'
-          )"
-
-          if [[ "pickaxe-miner-v${version}" != "${TAG}" ]]; then
-            echo "Tag ${TAG} does not match Cargo.toml version pickaxe-miner-v${version}" >&2
-            exit 1
-          fi
-
-          echo "Release version: ${version}"
-
+      # Before any step below runs code from the checkout: cargo reads the
+      # source's own configuration.
       - name: Verify release channel
         shell: bash
         env:
@@ -190,8 +163,6 @@ jobs:
           MODE: ${{ steps.release.outputs.mode }}
           SHA: ${{ steps.release.outputs.sha }}
           BRANCH: ${{ github.base_ref || github.ref_name }}
-          REBUILD_SHA: ${{ inputs.source_commit }}
-          WORKFLOW_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           version="${TAG#pickaxe-miner-v}"
@@ -215,13 +186,29 @@ jobs:
             echo "${TAG} can only move forward to a later commit." >&2
             exit 1
           fi
-          if [[ -n "${REBUILD_SHA:-}" ]]; then
-            if [[ "${MODE}" != "publish" || ! "${REBUILD_SHA}" =~ ^[0-9a-f]{40}$ || "${REBUILD_SHA}" != "${SHA}" || "${SHA}" != "${WORKFLOW_SHA}" ]]; then
-              echo "A download replacement must build the exact merged workflow commit." >&2
-              exit 1
-            fi
-            git merge-base --is-ancestor "refs/tags/${TAG}" "${SHA}"
+
+      - name: Install Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Require Cargo version to match tag
+        shell: bash
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version="$(
+            cargo metadata --locked --no-deps --format-version 1 |
+            python3 -c 'import json, os, sys; d=json.load(sys.stdin); root=os.path.abspath("Cargo.toml"); p=next(p for p in d["packages"] if os.path.abspath(p["manifest_path"]) == root); print(p["version"])'
+          )"
+
+          if [[ "pickaxe-miner-v${version}" != "${TAG}" ]]; then
+            echo "Tag ${TAG} does not match Cargo.toml version pickaxe-miner-v${version}" >&2
+            exit 1
           fi
+
+          echo "Release version: ${version}"
 
   # Verify the audit image from the same immutable revision used for all release
   # assets. Release publishing depends on this job; no GPU is required.
@@ -435,8 +422,7 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: tools/reward-policy-vm/package-lock.json
+          package-manager-cache: false
 
       - name: Install reward-policy proof dependencies
         working-directory: tools/reward-policy-vm
@@ -1123,8 +1109,6 @@ jobs:
           TAG: ${{ needs.validate.outputs.tag }}
           MODE: ${{ needs.validate.outputs.mode }}
           SHA: ${{ needs.validate.outputs.sha }}
-          REBUILD_SHA: ${{ inputs.source_commit }}
-          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           set -euo pipefail
           version="${TAG#pickaxe-miner-v}"
@@ -1159,11 +1143,6 @@ jobs:
             echo "The default interface is the interactive TUI. Headless mode is --no-tui."
             echo "There is no CPU mining fallback."
             echo "Source commit: ${SHA}"
-            if [[ -n "${REBUILD_SHA}" ]]; then
-              echo
-            echo "Downloads rebuilt $(date -u +%F). Existing installations are unchanged."
-              echo "The original tag is unchanged. Updated source: [${SHA}](${SOURCE_URL}/tree/${SHA}) ([archive](${SOURCE_URL}/archive/${SHA}.tar.gz))."
-            fi
             echo
             echo "SHA-256"
             cat SHA256SUMS.txt
@@ -1232,7 +1211,6 @@ jobs:
           TAG: ${{ needs.validate.outputs.tag }}
           SHA: ${{ needs.validate.outputs.sha }}
           MODE: ${{ needs.validate.outputs.mode }}
-          REBUILD_SHA: ${{ inputs.source_commit }}
         run: |
           set -euo pipefail
 
@@ -1249,8 +1227,7 @@ jobs:
           fi
 
           # A new tag is created by the release itself, on the exact commit
-          # that was built. Explicit download rebuilds preserve the original
-          # tag and identify their merged source commit in the release notes.
+          # that was built.
           tag_args=(--verify-tag)
           if [[ "${MODE}" == "create" ]]; then
             if tagged="$(gh api "repos/${GH_REPO}/commits/${TAG}" --jq .sha 2>/dev/null)"; then
@@ -1288,7 +1265,7 @@ jobs:
             fi
             gh release upload "${TAG}" --repo "${GH_REPO}" "${assets[@]}" --clobber
             gh release edit "${TAG}" --repo "${GH_REPO}" --target "${SHA}" --notes-file dist/RELEASE_NOTES.md "${prerelease_args[@]}"
-          elif [[ -n "${REBUILD_SHA}" || "${MODE}" == "replace" ]]; then
+          elif [[ "${MODE}" == "replace" ]]; then
             echo "Refusing to create a release during download replacement: ${TAG}" >&2
             exit 1
           else
