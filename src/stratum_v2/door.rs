@@ -16,7 +16,7 @@ use super::{
     server::{self, ServerStats},
     sv1::Upstream,
     telemetry::ShareEvent,
-    transport::{Receiver, Sender, Session},
+    transport::{Limits, Receiver, Sender, Session},
     wire::encoded,
 };
 use relay::{Out, Relay};
@@ -199,6 +199,7 @@ fn serve(
         upstream.donation.clone(),
     );
     let mut ticked = Instant::now();
+    let mut large = false;
     let result = (|| {
         while !stop.load(Ordering::Relaxed) {
             let now = Instant::now();
@@ -223,6 +224,18 @@ fn serve(
             if now.saturating_duration_since(ticked) >= TICK {
                 ticked = now;
                 out.extend(relay.tick(now)?);
+            }
+            // What: from the pool's grant of 0x4C54 on, both links take and
+            // send frames up to the full U24 payload.
+            // Why: CHIP-2026-12, "Frame Size and Merkle Path Depth"; a
+            // job's coinbase suffix chunk can fill one.
+            // Look here if: the door closes on a large coinbase chunk.
+            if relay.large() && !large {
+                large = true;
+                down_send.set_limits(Limits::JD);
+                down_receive.set_limits(Limits::JD);
+                up_send.set_limits(Limits::JD);
+                up_receive.set_limits(Limits::JD);
             }
             for frame in out {
                 match frame {
@@ -331,7 +344,15 @@ mod tests {
     use super::relay::refusal_code;
     use super::*;
     use crate::config::MiningNetwork;
-    use crate::stratum_v2::sv1::{miner_login, DonationRoute, MinerLogins, P2PKH_ONLY};
+    use crate::stratum_v2::{
+        chunks,
+        extensions::{
+            negotiation_answer, ExtensionMessage, NewExtendedMiningJobCoinbaseSuffix,
+            RequestExtensions, LARGE_TEMPLATES,
+        },
+        sv1::{miner_login, DonationRoute, MinerLogins, P2PKH_ONLY},
+        template::MAX_TX_SIZE,
+    };
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
     use std::io::{BufRead, Write};
@@ -379,20 +400,46 @@ mod tests {
 
     type Received = Arc<Mutex<Vec<(u8, u32)>>>;
 
+    /// How the stand-in P2Pool answers the extensions negotiation and how
+    /// long its extended jobs' coinbase suffix is.
+    #[derive(Clone, Copy)]
+    struct Script {
+        suffix: usize,
+        /// It closes on RequestExtensions, as a pool that knows none does.
+        closes_on_request: bool,
+        /// Its merkle path's depth.
+        depth: u8,
+    }
+
+    const SCRIPT: Script = Script {
+        suffix: 32,
+        closes_on_request: false,
+        depth: 0,
+    };
+
+    /// The stand-in's coinbase suffix of `size` bytes.
+    fn scripted_suffix(size: usize) -> Vec<u8> {
+        vec![2; size]
+    }
+
     /// The group the stand-in P2Pool puts standard channels in.
     const GROUP: u32 = 1000;
 
     impl ScriptedP2Pool {
         fn start() -> Self {
-            Self::start_on(TcpListener::bind("127.0.0.1:0").unwrap())
+            Self::start_with(SCRIPT)
+        }
+
+        fn start_with(script: Script) -> Self {
+            Self::start_on(TcpListener::bind("127.0.0.1:0").unwrap(), script)
         }
 
         /// The same stand-in, back at an address an earlier one left.
         fn start_at(address: SocketAddr) -> Self {
-            Self::start_on(TcpListener::bind(address).unwrap())
+            Self::start_on(TcpListener::bind(address).unwrap(), SCRIPT)
         }
 
-        fn start_on(listener: TcpListener) -> Self {
+        fn start_on(listener: TcpListener, script: Script) -> Self {
             let secret = [7u8; 32];
             let authority = server::authority_public(&secret).unwrap();
             let address = listener.local_addr().unwrap();
@@ -419,6 +466,7 @@ mod tests {
                                         &identities,
                                         &received,
                                         &stop,
+                                        script,
                                     );
                                 }));
                             }
@@ -451,6 +499,7 @@ mod tests {
             identities: &Mutex<Vec<String>>,
             received: &Mutex<Vec<(u8, u32)>>,
             stop: &AtomicBool,
+            script: Script,
         ) -> Result<(), String> {
             let (mut send, mut receive) = Session::accept(stream, authority, secret)?.split();
             let mut channels = 0u32;
@@ -459,6 +508,16 @@ mod tests {
                 let Some(mut frame) = receive.receive(Duration::from_millis(20))? else {
                     continue;
                 };
+                if frame.header().ext_type_without_channel_msg() != 0 {
+                    if script.closes_on_request {
+                        send.close();
+                        return Ok(());
+                    }
+                    let request = RequestExtensions::decode(frame.payload()).unwrap();
+                    send.send(negotiation_answer(&request, |id| id == LARGE_TEMPLATES)?)?;
+                    send.set_limits(Limits::JD);
+                    continue;
+                }
                 let kind = frame.header().msg_type();
                 if matches!(
                     kind,
@@ -524,6 +583,20 @@ mod tests {
                             MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
                             false,
                         )?)?;
+                        let suffix = scripted_suffix(script.suffix);
+                        let (chunks, tail) =
+                            chunks::split(&suffix, NewExtendedMiningJobCoinbaseSuffix::HEAD);
+                        for chunk in chunks {
+                            send.send(
+                                NewExtendedMiningJobCoinbaseSuffix {
+                                    channel_id,
+                                    job_id: 1,
+                                    chunk: chunk.to_vec(),
+                                }
+                                .frame()?,
+                            )?;
+                        }
+                        let path = vec![binary_sv2::U256::from(&[3u8; 32]); script.depth.into()];
                         send.send(encoded(
                             NewExtendedMiningJob {
                                 channel_id,
@@ -531,9 +604,9 @@ mod tests {
                                 ntime_start: binary_sv2::Sv2Option::new(None),
                                 version: 0x2000_0000,
                                 version_rolling_allowed: true,
-                                merkle_path: Vec::<binary_sv2::U256>::new().try_into().unwrap(),
+                                merkle_path: path.try_into().unwrap(),
                                 coinbase_tx_prefix: [1u8; 32].as_slice().try_into().unwrap(),
-                                coinbase_tx_suffix: [2u8; 32].as_slice().try_into().unwrap(),
+                                coinbase_tx_suffix: tail.try_into().unwrap(),
                             },
                             MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB,
                             true,
@@ -972,6 +1045,111 @@ mod tests {
             );
             drop(door);
         }
+    }
+
+    // A P2Pool coinbase over 65,535 bytes, end to end
+    // What: at a P2Pool whose coinbase is at the size limit (32 merkle
+    // branches beside it), an SV1 device gets the whole of it in one
+    // mining.notify line of over 2,000,000 bytes, and an SV2 device at the
+    // door, which asked for 0x4C54 itself, gets the suffix in chunks under
+    // its own channel and job.
+    // Look here if: SV1 or SV2 devices drop once P2Pool pays many miners.
+    #[test]
+    fn a_coinbase_at_the_size_limit_reaches_sv1_and_sv2_devices() {
+        // The stand-in's 32-byte prefix, its 4 and the 8 miner bytes.
+        let size = MAX_TX_SIZE as usize - 32 - 4 - 8;
+        let p2pool = ScriptedP2Pool::start_with(Script {
+            suffix: size,
+            depth: 32,
+            ..SCRIPT
+        });
+        let owner = p2pool_identity(&chipnet(0, 1), None);
+        let adapter = Listening::sv1(vec![p2pool.upstream(None, &owner)]);
+        let (mut device, answer) = Device::authorize(&adapter, "rig");
+        assert_eq!(answer["result"], true);
+        let notify = loop {
+            let message = device.receive();
+            if message["method"] == "mining.notify" {
+                break message;
+            }
+        };
+        assert!(notify["params"][3] == hex::encode(scripted_suffix(size)));
+        assert_eq!(notify["params"][4].as_array().unwrap().len(), 32);
+        assert_eq!(notify["params"][8], true);
+
+        let secret = [9u8; 32];
+        let door = Listening::door(vec![p2pool.upstream(None, &owner)], secret);
+        let key = server::authority_public(&secret).unwrap();
+        let (mut send, mut receive) = sv2_device(&door, key, 4);
+        send.send(
+            RequestExtensions {
+                request_id: 1,
+                requested: vec![LARGE_TEMPLATES],
+            }
+            .frame()
+            .unwrap(),
+        )
+        .unwrap();
+        receive.set_limits(Limits::JD);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut chunked = Vec::new();
+        loop {
+            assert!(Instant::now() < deadline, "no job");
+            let Some(mut frame) = receive.receive(Duration::from_millis(50)).unwrap() else {
+                continue;
+            };
+            match frame.header().ext_type_without_channel_msg() {
+                0 if frame.header().msg_type() == MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB => {
+                    let job: NewExtendedMiningJob =
+                        binary_sv2::from_bytes(frame.payload()).unwrap();
+                    chunked.extend(job.coinbase_tx_suffix.as_ref());
+                    break;
+                }
+                0 => (),
+                LARGE_TEMPLATES => {
+                    let chunk =
+                        NewExtendedMiningJobCoinbaseSuffix::decode(frame.payload()).unwrap();
+                    chunked.extend(chunk.chunk);
+                }
+                _ => send
+                    .send(
+                        encoded(
+                            OpenExtendedMiningChannel {
+                                request_id: 1,
+                                user_identity: "rig".try_into().unwrap(),
+                                nominal_hash_rate: 1e12,
+                                max_target: (&[0xffu8; 32]).into(),
+                                min_extranonce_size: 8,
+                            },
+                            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
+                            false,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            }
+        }
+        assert!(chunked == scripted_suffix(size));
+        send.close();
+        drop((door, adapter));
+    }
+
+    // What: a pool that closes on RequestExtensions is connected to again
+    // without it, and its SV1 devices mine there as before.
+    // Look here if: `sv1::open` or the negotiation change.
+    #[test]
+    fn a_pool_that_closes_on_the_extensions_request_still_serves_sv1_devices() {
+        let pool = ScriptedP2Pool::start_with(Script {
+            closes_on_request: true,
+            ..SCRIPT
+        });
+        let owner = p2pool_identity(&chipnet(0, 1), None);
+        let adapter = Listening::sv1(vec![pool.upstream(None, &owner)]);
+        let (mut device, answer) = Device::authorize(&adapter, "rig");
+        assert_eq!(answer["result"], true);
+        while device.receive()["method"] != "mining.notify" {}
+        assert_eq!(pool.wait_for(1), vec![owner]);
+        drop(adapter);
     }
 
     // One upstream channel per miner identity

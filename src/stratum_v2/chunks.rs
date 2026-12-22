@@ -186,6 +186,13 @@ impl<K: Copy + Eq> Sequences<K> {
         self.open.retain(|open| !stale(&open.key));
     }
 
+    /// Forgets every key `gone` names, open or ended: the key's channel
+    /// closed, and a new channel may use its ids again.
+    pub fn forget(&mut self, gone: impl Fn(&K) -> bool) {
+        self.open.retain(|open| !gone(&open.key));
+        self.ended.retain(|key| !gone(key));
+    }
+
     fn remember(&mut self, key: K) {
         if !self.ended.contains(&key) {
             if self.ended.len() >= ENDED_KEPT {
@@ -418,6 +425,13 @@ mod tests {
         }
         jobs.drop_where(|(_, job)| *job < 99);
         assert_eq!(jobs.open(), 1);
+        // A closed channel's ids start over; another channel's stay ended.
+        jobs.end((1, 99), &[], limit).unwrap();
+        jobs.end((2, 99), &[], limit).unwrap();
+        assert!(jobs.chunk((1, 99), &[1], limit, 0).is_err());
+        jobs.forget(|(channel, _)| *channel == 1);
+        jobs.chunk((1, 99), &[1], limit, 0).unwrap();
+        assert!(jobs.chunk((2, 99), &[1], limit, 0).is_err());
     }
 
     // What: pages up to floor(size_limit / 65) ids are taken, one more

@@ -414,6 +414,13 @@ pickaxe stratum-v2 serve --config pool.json --network chipnet \
   ends, the door closes the donation channel at P2Pool with it (one P2Pool
   opens after its device channel closed is closed as soon as it is open),
   and nothing more goes either way on a closed channel.
+- **Extensions through the door:** the door passes a device's
+  `RequestExtensions` to P2Pool and P2Pool's answer back. With 0x4C54 granted,
+  a coinbase suffix over 65,535 bytes reaches the device in chunks
+  (0x07) that carry its own channel and job, whichever of the two P2Pool
+  channels they came from, and a standard device's job is built from the whole
+  coinbase. With 0x4D4D granted, merge-mining leaves and win proofs name the
+  device's own job too.
 - **Your settings, in `p2pool/<network>.toml`:**
 
 | Flag | P2Pool's key | Limit |

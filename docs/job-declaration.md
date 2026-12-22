@@ -186,7 +186,7 @@ The job must be exactly the one declared:
 | `prev_hash` is not the declared parent, or the pool has moved on | `stale-chain-tip` |
 | `nbits` differs | `invalid-nbits` |
 | `version` differs outside the version-rolling bits | `invalid-version` |
-| `ntime_start` before the pool's minimum, or over 10 minutes ahead | `invalid-ntime-start` |
+| `ntime_start` before the pool's minimum, or past the future-time limit (7,200 s ahead, 720 s once Faster Blocks is active) | `invalid-ntime-start` |
 | on Chipnet, `ntime_start` past the parent's time plus 1200 s on normal bits, or at or before it on the limit's bits while ASERT gives other bits | `invalid-nbits` |
 | the coinbase version, prefix, sequence, outputs or locktime differ from the declaration | `invalid-coinbase-tx-version`, `invalid-coinbase-prefix`, `invalid-coinbase-tx-input-n-sequence`, `invalid-coinbase-tx-outputs`, `invalid-coinbase-tx-locktime` |
 | the merkle path is not the declared transactions' | `invalid-merkle-path` |
@@ -226,11 +226,12 @@ channel's 16-byte prefix and 16 rollable bytes (at most 100 bytes) ‖
 | `prev_hash` is not the pool's current parent | `stale-chain-tip` |
 | `nbits` differs from the pool's | `invalid-nbits` |
 | `version` differs outside the version-rolling bits | `invalid-version` |
-| `ntime_start` before the template's minimum, or over 10 minutes ahead | `invalid-ntime-start` |
+| `ntime_start` before the template's minimum, or past the future-time limit (7,200 s ahead, 720 s once Faster Blocks is active) | `invalid-ntime-start` |
 | on Chipnet, `ntime_start` past the parent's time plus 1200 s on normal bits, or at or before it on the limit's bits while ASERT gives other bits | `invalid-nbits` |
 | the prefix does not start with the minimal BIP34 height push, or the script would exceed 100 bytes | `invalid-coinbase-prefix` |
 | the coinbase version is not 1 or 2 | `invalid-coinbase-tx-version` |
 | the coinbase would be under 65 bytes | `invalid-coinbase-tx` |
+| the coinbase would be over 1,000,000 bytes | none: the connection closes |
 | the token is unknown, expired, spent, forged or another identity's | `invalid-mining-job-token` |
 | the outputs break the payout rule below | `invalid-coinbase-tx-outputs` |
 
@@ -419,10 +420,12 @@ CyberAshven/BitcoinCash-p2poolv2). Integers are little-endian.
 
 The pool (`--accept-job-declaration`):
 
-- RequestExtensions after setup grants 0x5052, and 0x4C54 on a Full-Template
-  connection; a request for neither gets `RequestExtensions.Error` naming
-  what was asked and requiring nothing. Frames of an extension that was not
-  granted, or with the channel bit, are discarded.
+- RequestExtensions after setup grants 0x5052 and 0x4C54. A Full-Template
+  connection must ask for 0x4C54: a request without it gets
+  `RequestExtensions.Error` requiring it, and the connection closes. On
+  Coinbase-only a request for neither gets an Error requiring nothing. A frame of 0x4C54, 0x4D4D or 0x5052
+  that was not granted, or one with the channel bit, closes the connection;
+  other extensions' frames are discarded.
 - `RequestPayoutOutputs` names a token the connection allocated. The answer
   has `EXACT_OUTPUTS`, version 2, sequence 0xffffffff, lock time 0 and the
   token's payout rule's outputs for the value asked (the miner, the pool's

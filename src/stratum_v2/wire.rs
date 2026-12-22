@@ -938,6 +938,21 @@ impl MiningSession {
                         MAX_TX_SIZE,
                     )
                     .map_err(|error| format!("client sent {error}"))?;
+                // What: a whole coinbase over the limit closes the
+                // connection before its outputs are read: 50 fixed bytes
+                // (version, input, sequence and locktime), the script's
+                // prefix, the channel's extranonce and the outputs.
+                // Why: CHIP-2026-12, "Chunking Rules" rule 6; only a field
+                // that came in chunks can be that long.
+                // Look here if: a custom job with large outputs closes.
+                let extranonce = self.channels.get(&channel_id).map_or(0, |channel| {
+                    channel.extranonce_prefix.len() + channel.rollable()
+                });
+                let coinbase =
+                    50 + request.coinbase_prefix.as_ref().len() + extranonce + outputs.len();
+                if coinbase as u64 > MAX_TX_SIZE {
+                    return Err("client sent a coinbase over the size limit".into());
+                }
                 let outcome = self.custom_job(&request, &outputs, now);
                 custom_job = Some(outcome.map(|_| ()));
                 frames.push(match outcome {
@@ -1047,8 +1062,8 @@ impl MiningSession {
         let mut suffix = request.coinbase_tx_input_n_sequence.to_le_bytes().to_vec();
         suffix.extend_from_slice(outputs);
         suffix.extend_from_slice(&request.coinbase_tx_locktime.to_le_bytes());
-        let whole_coinbase = head.len() + extranonce + suffix.len();
-        if whole_coinbase < 65 || whole_coinbase as u64 > MAX_TX_SIZE {
+        // One over MAX_TX_SIZE closed the connection before this.
+        if head.len() + extranonce + suffix.len() < 65 {
             return Err("invalid-coinbase-tx");
         }
         let merkle_path = request
@@ -3892,16 +3907,30 @@ mod tests {
         // Chunk for the same (channel, request_id) after SetCustomMiningJob closes.
         assert!(server.receive(chunk_for(ch, 4, vec![1]), NOW).is_err());
 
-        // Whole coinbase over MAX_TX_SIZE is rejected.
-        let (mut big, declarator3, bch, _) = jd_session(0b110);
-        let mut over = CustomJob::valid(&declarator3);
-        let over_bytes = vec![0x6a; MAX_TX_SIZE as usize];
-        big.receive(chunk_for(bch, 4, over_bytes), NOW).unwrap();
-        over.outputs = Vec::new();
-        let mut over_reply = big.receive(over.frame(bch), NOW).unwrap();
-        let over_err: SetCustomMiningJobError =
-            binary_sv2::from_bytes(over_reply.frames[0].payload()).unwrap();
-        assert_eq!(over_err.error_code.as_ref(), b"invalid-coinbase-tx");
+        // A whole coinbase of MAX_TX_SIZE is read (these outputs are not
+        // outputs, so it is refused for them); one byte more closes the
+        // connection (CHIP "Chunking Rules" rule 6).
+        for over in [0, 1] {
+            let (mut big, declarator3, bch, _) = jd_session(0b110);
+            let mut job = CustomJob::valid(&declarator3);
+            let extranonce = {
+                let channel = &big.channels[&bch];
+                channel.extranonce_prefix.len() + channel.rollable()
+            };
+            let outputs = MAX_TX_SIZE as usize + over - 50 - job.prefix.len() - extranonce;
+            big.receive(chunk_for(bch, 4, vec![0x6a; outputs]), NOW)
+                .unwrap();
+            job.outputs = Vec::new();
+            let reply = big.receive(job.frame(bch), NOW);
+            if over == 0 {
+                let mut reply = reply.unwrap();
+                let error: SetCustomMiningJobError =
+                    binary_sv2::from_bytes(reply.frames[0].payload()).unwrap();
+                assert_eq!(error.error_code.as_ref(), b"invalid-coinbase-tx-outputs");
+            } else {
+                assert!(reply.is_err(), "one byte over the limit closes");
+            }
+        }
 
         // 4. frames_for emits 0xCC54 0x07 chunks only when suffix > 65,535 B.
         let mut tpl = (*server.current.as_ref().unwrap().2).clone();
@@ -3909,7 +3938,6 @@ mod tests {
         let base_job = Job {
             id: 42,
             generation: 1,
-            kind: super::super::channel::JobKind::Own,
             target: [0xff; 32],
             template: Arc::new(tpl),
             standard_coinbase: super::super::template::Coinbase {

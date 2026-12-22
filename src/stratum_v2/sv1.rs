@@ -11,9 +11,17 @@
 
 use super::{
     channel::MAX_ACTIVE_JOBS,
+    chunks::Sequences,
+    extensions::{
+        negotiation_wait, ungranted, ExtensionMessage, NewExtendedMiningJobCoinbaseSuffix,
+        RequestExtensions, RequestExtensionsError, RequestExtensionsSuccess, LARGE_TEMPLATES,
+        MERGE_DISCLOSURE, NEGOTIATION, NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX,
+        REQUEST_EXTENSIONS_ERROR, REQUEST_EXTENSIONS_SUCCESS,
+    },
     server::{ServerStats, WorkSplit},
     telemetry::ShareEvent,
-    transport::{Receiver, Sender, Session},
+    template::MAX_TX_SIZE,
+    transport::{Limits, Receiver, Sender, Session},
     wire::encoded,
     work_allocation::WorkAllocation,
 };
@@ -43,7 +51,17 @@ use stratum_core::{
 };
 
 const VERSION_MASK: u32 = 0x1fffe000;
+/// The longest line taken from firmware.
 const MAX_LINE: usize = 64 * 1024;
+/// The longest line sent to firmware.
+// What: a mining.notify of the largest coinbase (two hex digits a byte), 255
+// merkle branches of 67 bytes, and its other fields.
+// Why: CHIP-2026-12, "Stratum V1 Translator Proxies" rules 1 and 3: such a
+// line passes 2,000,000 bytes and must not be cut or refused here.
+// Look here if: a device's session ends with "SV1 reply too large".
+const MAX_NOTIFY_LINE: usize = 2 * MAX_TX_SIZE as usize + 255 * 67 + 4096;
+/// Why a session with an upstream that breaks the negotiation ends.
+const UNGRANTED: &str = "the server sent a frame of an extension it did not grant";
 const MAX_PENDING: usize = 64;
 const DEADLINE: Duration = Duration::from_secs(10);
 /// A remote pool's verdict on a share is counted if it arrives within this
@@ -619,9 +637,18 @@ fn serve(
     result
 }
 
-/// Opens an extended channel for one device at `upstream`: TCP, the pinned
-/// Noise handshake, the setup and the channel.
-fn open(upstream: &Upstream) -> Result<Opened, String> {
+/// A pinned link to an upstream whose setup it accepted.
+struct Link {
+    send: Sender,
+    receive: Receiver,
+    /// The adapter's end of the link.
+    local: SocketAddr,
+    /// How long the upstream took to answer the setup.
+    setup_time: Duration,
+}
+
+/// Connects to `upstream`: TCP, the pinned Noise handshake and the setup.
+fn link(upstream: &Upstream) -> Result<Link, String> {
     let socket = connect(&upstream.address)?;
     let local = socket
         .local_addr()
@@ -666,11 +693,42 @@ fn open(upstream: &Upstream) -> Result<Opened, String> {
         0,
         false,
     )?)?;
+    let sent = Instant::now();
     let reply = receive.receive(DEADLINE)?.ok_or("SV2 setup timed out")?;
     validate_setup_reply(reply, upstream.fixed_version)?;
-    // This server's disclosure extension, asked for
-    // only here (a remote pool may not know the negotiation).
-    let merge = !upstream.remote && negotiate_merge(&mut send, &mut receive)?;
+    Ok(Link {
+        send,
+        receive,
+        local,
+        setup_time: sent.elapsed(),
+    })
+}
+
+/// Opens an extended channel for one device at `upstream`: the link, the
+/// extensions and the channel.
+fn open(upstream: &Upstream) -> Result<Opened, String> {
+    let mut linked = link(upstream)?;
+    let mut extensions = match negotiate(&mut linked, upstream.remote) {
+        Ok(extensions) => extensions,
+        // What: a pool that closes on the request, or answers it with
+        // something else, is connected to once more without it.
+        // Why: SV2 says to ignore an unknown extension, but a pool that
+        // reads only the message type takes RequestExtensions (0x00) for a
+        // second SetupConnection; its devices mined before the adapter
+        // asked, and still can while its coinbase fits 65,535 bytes.
+        // Look here if: a pool sees two connections for each SV1 device.
+        Err(_) if upstream.remote => {
+            linked = link(upstream)?;
+            Extensions::default()
+        }
+        Err(error) => return Err(error),
+    };
+    let Link {
+        mut send,
+        mut receive,
+        local,
+        ..
+    } = linked;
     // A public pool opens the device's channel at authorize.
     // So does a pool where each miner mines under their own
     // login, with the donation's route.
@@ -683,7 +741,7 @@ fn open(upstream: &Upstream) -> Result<Opened, String> {
             bridge: bridge
                 .with_start_difficulty(upstream.start_difficulty)
                 .with_fixed_version(upstream.fixed_version)
-                .with_merge(merge),
+                .with_extensions(extensions),
             send,
             receive,
             local,
@@ -746,7 +804,7 @@ fn open(upstream: &Upstream) -> Result<Opened, String> {
             MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
             false,
         )?)?;
-        let mut reply = receive.receive(DEADLINE)?.ok_or("SV2 channel timed out")?;
+        let mut reply = channel_reply(&mut receive, &mut extensions)?;
         if reply.header().msg_type() == MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS {
             break reply;
         }
@@ -776,7 +834,7 @@ fn open(upstream: &Upstream) -> Result<Opened, String> {
     Ok(Opened {
         bridge: Bridge::new(opened, upstream.remote, donation, upstream.start_difficulty)?
             .with_fixed_version(upstream.fixed_version)
-            .with_merge(merge),
+            .with_extensions(extensions),
         send,
         receive,
         local,
@@ -830,30 +888,121 @@ pub(super) fn names_donation(identity: &str) -> bool {
     })
 }
 
-/// Asks this server for the disclosure extension
-/// (SV2 extensions negotiation); whether it granted it.
-fn negotiate_merge(send: &mut Sender, receive: &mut Receiver) -> Result<bool, String> {
-    use super::merge::disclosure::{
-        extensions_payload, requested_extensions, EXTENSION, NEGOTIATION, REQUEST_EXTENSIONS,
-        REQUEST_EXTENSIONS_SUCCESS,
-    };
-    send.send(super::wire::extension_frame(
-        NEGOTIATION,
-        REQUEST_EXTENSIONS,
-        false,
-        &extensions_payload(1, &[EXTENSION]),
-    )?)?;
-    let mut reply = receive
-        .receive(DEADLINE)?
-        .ok_or("SV2 extensions negotiation timed out")?;
-    let header = reply.header();
-    if header.ext_type_without_channel_msg() != NEGOTIATION
-        || header.msg_type() != REQUEST_EXTENSIONS_SUCCESS
-    {
-        return Ok(false);
+/// The SV2 extensions the upstream granted this adapter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Extensions {
+    /// 0x4C54: a job's coinbase suffix over 65,535 bytes comes in chunks.
+    large: bool,
+    /// 0x4D4D, this server's disclosure, asked for only here.
+    merge: bool,
+    merge_asked: bool,
+}
+
+impl Extensions {
+    fn granted(&self, extension: u16) -> bool {
+        extension == LARGE_TEMPLATES && self.large || extension == MERGE_DISCLOSURE && self.merge
     }
-    Ok(requested_extensions(reply.payload())
-        .is_some_and(|(request, granted)| request == 1 && granted.contains(&EXTENSION)))
+
+    /// Takes the upstream's answer to the adapter's RequestExtensions
+    /// (request 1); whether `frame` was one. Success grants what it lists of
+    /// what was asked; Error grants nothing, and ends the session when it
+    /// requires an extension the adapter does not have.
+    fn answer(&mut self, frame: &mut SerializedFrame) -> Result<bool, String> {
+        let header = frame.header();
+        if header.ext_type_without_channel_msg() != NEGOTIATION || header.channel_msg() {
+            return Ok(false);
+        }
+        match header.msg_type() {
+            REQUEST_EXTENSIONS_SUCCESS => {
+                let success = RequestExtensionsSuccess::decode(frame.payload())
+                    .ok_or("malformed RequestExtensions.Success")?;
+                if success.request_id == 1 {
+                    self.large |= success.supported.contains(&LARGE_TEMPLATES);
+                    self.merge |= self.merge_asked && success.supported.contains(&MERGE_DISCLOSURE);
+                }
+                Ok(true)
+            }
+            REQUEST_EXTENSIONS_ERROR => {
+                let error = RequestExtensionsError::decode(frame.payload())
+                    .ok_or("malformed RequestExtensions.Error")?;
+                match error.required.iter().find(|id| **id != LARGE_TEMPLATES) {
+                    Some(id) => Err(format!(
+                        "the pool requires SV2 extension 0x{id:04x}, which this adapter does not have"
+                    )),
+                    None => Ok(true),
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+// The adapter asks for large coinbases
+// What: right after the setup the adapter asks its upstream for 0x4C54, and
+// this server for the disclosure (0x4D4D) too. This server always answers;
+// a pool is waited for clamp(2 * setup time, 250 ms, 10 s), and its later
+// answer still counts (`channel_reply`, `Bridge::upstream`).
+// Why: CHIP-2026-12, "Stratum V1 Translator Proxies" rule 2 and "Handshake
+// Rules" rule 3: a pool that pays its miners in the coinbase (P2Pool) can
+// pass 65,535 bytes, and sends such a job only to a connection with 0x4C54.
+// Look here if: SV1 devices drop once P2Pool pays many miners, or a pool's
+// first job comes a moment later than its handshake.
+/// Asks the upstream at `link` for the extensions the adapter uses.
+fn negotiate(link: &mut Link, remote: bool) -> Result<Extensions, String> {
+    let mut extensions = Extensions {
+        merge_asked: !remote,
+        ..Extensions::default()
+    };
+    let mut requested = vec![LARGE_TEMPLATES];
+    if extensions.merge_asked {
+        requested.push(MERGE_DISCLOSURE);
+    }
+    link.send.send(
+        RequestExtensions {
+            request_id: 1,
+            requested,
+        }
+        .frame()?,
+    )?;
+    let wait = if remote {
+        negotiation_wait(link.setup_time)
+    } else {
+        DEADLINE
+    };
+    match link.receive.receive(wait)? {
+        Some(mut frame) => {
+            if !extensions.answer(&mut frame)? {
+                return Err("the server answered RequestExtensions with another message".into());
+            }
+        }
+        None if remote => (),
+        None => return Err("SV2 extensions negotiation timed out".into()),
+    }
+    Ok(extensions)
+}
+
+/// The upstream's next core message, its answer to a channel request; a late
+/// answer to `negotiate` before it still counts.
+fn channel_reply(
+    receive: &mut Receiver,
+    extensions: &mut Extensions,
+) -> Result<SerializedFrame, String> {
+    let started = Instant::now();
+    loop {
+        let left = DEADLINE.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err("SV2 channel timed out".into());
+        }
+        let mut frame = receive.receive(left)?.ok_or("SV2 channel timed out")?;
+        let extension = frame.header().ext_type_without_channel_msg();
+        if extension == 0 {
+            return Ok(frame);
+        }
+        if ungranted(extension, |extension| extensions.granted(extension)) {
+            return Err(UNGRANTED.into());
+        }
+        extensions.answer(&mut frame)?;
+    }
 }
 
 /// What: the identity asked for once more after a BCH P2Pool node refused a
@@ -930,7 +1079,15 @@ fn serve_session(
         .unwrap_or_else(|_| format!("device {device}"));
     let mut downstream = Lines::new(stream)?;
     let started = Instant::now();
+    let mut large = false;
     while !stop.load(Ordering::Relaxed) {
+        // From the grant of 0x4C54 on, frames up to the full U24 payload
+        // are taken (CHIP-2026-12, "Frame Size and Merkle Path Depth").
+        if bridge.extensions.large && !large {
+            large = true;
+            send.set_limits(Limits::JD);
+            receive.set_limits(Limits::JD);
+        }
         if !bridge.ready() && started.elapsed() >= DEADLINE {
             return Err("SV1 setup timed out".into());
         }
@@ -1062,6 +1219,14 @@ fn serve_session(
     Ok(())
 }
 
+/// A job from the upstream and the start of its coinbase suffix, when that
+/// came ahead of it in chunks (0x4C54 0x07); the job has the rest.
+#[derive(Clone)]
+struct Work {
+    job: NewExtendedMiningJobOwned,
+    ahead: Arc<[u8]>,
+}
+
 /// One SV2 extended channel a device's work comes from: its own, or at a
 /// remote pool the donation's.
 struct Lane {
@@ -1073,7 +1238,7 @@ struct Lane {
     /// The channel's miner extranonce size.
     extra_size: usize,
     target: [u8; 32],
-    future: BTreeMap<u32, NewExtendedMiningJobOwned>,
+    future: BTreeMap<u32, Work>,
     active: BTreeMap<u32, (u32, [u8; 32])>,
     previous_hash: Option<SetNewPrevHashOwned>,
     notify: Option<(Value, [u8; 32])>,
@@ -1152,19 +1317,30 @@ impl Lane {
     fn job(
         &mut self,
         job: NewExtendedMiningJob<'_>,
+        ahead: Arc<[u8]>,
         fixed: bool,
-    ) -> Result<Option<(SetNewPrevHashOwned, NewExtendedMiningJobOwned)>, String> {
+    ) -> Result<Option<(SetNewPrevHashOwned, Work)>, String> {
         if !job.version_rolling_allowed && !fixed {
             return Err("unexpected firmware job".into());
         }
         if self.future.contains_key(&job.job_id) || self.active.contains_key(&job.job_id) {
             return Err("job identifier already in use".into());
         }
+        // The whole coinbase, the chunks and the extranonce included.
+        let coinbase = job.coinbase_tx_prefix.as_ref().len()
+            + self.prefix.len()
+            + self.extra_size
+            + ahead.len()
+            + job.coinbase_tx_suffix.as_ref().len();
+        if coinbase as u64 > MAX_TX_SIZE {
+            return Err("the server sent a coinbase over the size limit".into());
+        }
         if job.is_future() {
             if self.future.len() >= MAX_ACTIVE_JOBS {
                 return Err("too many future jobs".into());
             }
-            self.future.insert(job.job_id, job.as_owned());
+            let job = job.as_owned();
+            self.future.insert(job.job_id, Work { job, ahead });
             return Ok(None);
         }
         let prev = self
@@ -1179,14 +1355,12 @@ impl Lane {
         {
             return Err("job time precedes active parent".into());
         }
-        Ok(Some((prev, job.as_owned())))
+        let job = job.as_owned();
+        Ok(Some((prev, Work { job, ahead })))
     }
 
     /// A new parent: its future job becomes the only active one.
-    fn parent(
-        &mut self,
-        prev: SetNewPrevHash<'_>,
-    ) -> Result<(SetNewPrevHashOwned, NewExtendedMiningJobOwned), String> {
+    fn parent(&mut self, prev: SetNewPrevHash<'_>) -> Result<(SetNewPrevHashOwned, Work), String> {
         let job = self
             .future
             .remove(&prev.job_id)
@@ -1250,10 +1424,14 @@ struct Bridge {
     public: Public,
     /// See `Upstream::fixed_version`.
     fixed: bool,
-    /// This server sends the disclosure extension
-    /// (`merge_available`), and the firmware asked for it in
-    /// mining.configure (`merge_wanted`, the `pickaxe-merge` extension).
-    merge_available: bool,
+    /// What the upstream granted.
+    extensions: Extensions,
+    /// Coinbase suffix chunks (0x4C54 0x07) whose job has not come yet, by
+    /// channel (or group) and job id: no cap on open sequences, stale ones
+    /// are dropped (CHIP "Chunking Rules" rule 9).
+    suffixes: Sequences<(u32, u32)>,
+    /// The firmware asked for the disclosure (`Extensions::merge`) in
+    /// mining.configure (the `pickaxe-merge` extension).
     merge_wanted: bool,
     /// Devices open their channel under their miner's own
     /// login (`miner_login`).
@@ -1344,7 +1522,8 @@ impl Bridge {
             owned: remote,
             public: Public::Off,
             fixed: false,
-            merge_available: false,
+            extensions: Extensions::default(),
+            suffixes: Sequences::new(None),
             merge_wanted: false,
             miners: None,
             chosen: None,
@@ -1366,9 +1545,9 @@ impl Bridge {
         self
     }
 
-    /// Whether this server sends the disclosure.
-    fn with_merge(mut self, available: bool) -> Self {
-        self.merge_available = available;
+    /// What the upstream granted.
+    fn with_extensions(mut self, extensions: Extensions) -> Self {
+        self.extensions = extensions;
         self
     }
 
@@ -1460,7 +1639,8 @@ impl Bridge {
             owned: true,
             public: Public::Waiting,
             fixed: false,
-            merge_available: false,
+            extensions: Extensions::default(),
+            suffixes: Sequences::new(None),
             merge_wanted: false,
             miners: None,
             chosen: None,
@@ -1698,7 +1878,9 @@ impl Bridge {
     /// Stops donating at this pool: the device goes back to its own channel.
     fn drop_donation(&mut self, reason: &'static str) -> Result<Vec<Value>, String> {
         if let Donation::Open(lane) = &self.donation {
-            self.dropped = Some((lane.channel, lane.group));
+            let channel = lane.channel;
+            self.dropped = Some((channel, lane.group));
+            self.suffixes.forget(|(keyed, _)| *keyed == channel);
         }
         self.donation = Donation::Unavailable;
         self.donation_issue = Some(reason);
@@ -1764,8 +1946,8 @@ impl Bridge {
                 // The disclosure, when this server
                 // sends it.
                 if names.iter().any(|name| name == "pickaxe-merge") {
-                    result.insert("pickaxe-merge".into(), json!(self.merge_available));
-                    self.merge_wanted = self.merge_available;
+                    result.insert("pickaxe-merge".into(), json!(self.extensions.merge));
+                    self.merge_wanted = self.extensions.merge;
                 }
                 if names.iter().any(|name| name == "version-rolling") && !self.fixed {
                     let mask = match value.pointer("/params/1/version-rolling.mask") {
@@ -2003,11 +2185,6 @@ impl Bridge {
         let channel_message = frame.header().channel_msg();
         let mut out = Vec::new();
         let mut verdicts = Vec::new();
-        // The disclosure extension's frames.
-        if frame.header().ext_type_without_channel_msg() == super::merge::disclosure::EXTENSION {
-            out.extend(self.merge_message(kind, frame.payload())?);
-            return Ok((out, verdicts));
-        }
         // A channel message starts with its channel id; one for
         // a dropped donation channel, or a group only it was in, is no longer
         // anyone's (see `dropped`).
@@ -2020,6 +2197,24 @@ impl Bridge {
             if id == Some(channel) || (group != 0 && !own_group && id == Some(group)) {
                 return Ok((out, verdicts));
             }
+        }
+        // An extension's frames: the disclosure, a job's suffix chunks and
+        // a late answer to the negotiation. One the upstream did not grant
+        // ends the session (CHIP-2026-12, "Handshake Rules" rule 5); any
+        // other extension's is discarded.
+        let extension = frame.header().ext_type_without_channel_msg();
+        if extension != 0 {
+            if ungranted(extension, |extension| self.extensions.granted(extension)) {
+                return Err(UNGRANTED.into());
+            }
+            match extension {
+                MERGE_DISCLOSURE => out.extend(self.merge_message(kind, frame.payload())?),
+                LARGE_TEMPLATES => self.suffix_chunk(kind, channel_message, frame.payload())?,
+                _ => {
+                    self.extensions.answer(&mut frame)?;
+                }
+            }
+            return Ok((out, verdicts));
         }
         match kind {
             // A common-protocol Reconnect: the device reconnects, and the
@@ -2139,6 +2334,16 @@ impl Bridge {
             MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB => {
                 let job: NewExtendedMiningJob =
                     binary_sv2::from_bytes(frame.payload()).map_err(|_| "invalid mining job")?;
+                // The job ends its own chunks and drops those of the
+                // channel's other jobs.
+                let (channel, number) = (job.channel_id, job.job_id);
+                self.suffixes
+                    .drop_where(|(keyed, other)| *keyed == channel && *other != number);
+                let ahead: Arc<[u8]> = self
+                    .suffixes
+                    .end((channel, number), &[], MAX_TX_SIZE)
+                    .map_err(|error| format!("the server sent {error}"))?
+                    .into();
                 for donation in self.lanes_for(job.channel_id, "unexpected firmware job")? {
                     if donation && job.job_id & DONATION_JOBS != 0 {
                         out.extend(self.drop_donation(
@@ -2150,7 +2355,7 @@ impl Bridge {
                     let Some(lane) = self.lane_mut(donation) else {
                         continue;
                     };
-                    if let Some((prev, job)) = lane.job(job.clone(), fixed)? {
+                    if let Some((prev, job)) = lane.job(job.clone(), ahead.clone(), fixed)? {
                         out.extend(self.activate(donation, prev, job, false)?);
                     }
                 }
@@ -2158,6 +2363,8 @@ impl Bridge {
             MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH => {
                 let prev: SetNewPrevHash = binary_sv2::from_bytes(frame.payload())
                     .map_err(|_| "invalid job activation")?;
+                let channel = prev.channel_id;
+                self.suffixes.drop_where(|(keyed, _)| *keyed == channel);
                 for donation in self.lanes_for(prev.channel_id, "wrong mining channel")? {
                     let Some(lane) = self.lane_mut(donation) else {
                         continue;
@@ -2290,15 +2497,47 @@ impl Bridge {
         Ok((out, verdicts))
     }
 
+    // A large coinbase reaches SV1 firmware whole
+    // What: a job's coinbase suffix chunks (0x4C54 0x07) are kept until the
+    // job comes, and coinb2 is the chunks and then the job's own suffix. A
+    // chunk drops the unfinished chunks of its channel's other jobs, as a
+    // new parent does; another 0x4C54 message, one without the channel bit,
+    // and a chunk that breaks the chunking rules end the session.
+    // Why: CHIP-2026-12, "Stratum V1 Translator Proxies" rule 2 and
+    // "Chunking Rules" rules 1, 5, 6 and 9 (conformance TR-02).
+    // Look here if: SV1 devices' shares are refused once the pool pays many
+    // miners in one coinbase.
+    /// Keeps one chunk of a job's coinbase suffix.
+    fn suffix_chunk(
+        &mut self,
+        kind: u8,
+        channel_message: bool,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        if kind != NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX || !channel_message {
+            return Err("the server sent an unexpected large template message".into());
+        }
+        let chunk = NewExtendedMiningJobCoinbaseSuffix::decode(payload)
+            .ok_or("malformed NewExtendedMiningJob.CoinbaseSuffix")?;
+        let (channel, job) = (chunk.channel_id, chunk.job_id);
+        self.lanes_for(channel, "unexpected firmware job")?;
+        self.suffixes
+            .drop_where(|(keyed, other)| *keyed == channel && *other != job);
+        self.suffixes
+            .chunk((channel, job), &chunk.chunk, MAX_TX_SIZE, 0)
+            .map_err(|error| format!("the server sent {error}"))
+    }
+
     // Immediate same-parent jobs preserve in-flight shares and use clean=false
     // on SV1. Only SetNewPrevHash flushes old jobs; each share keeps its version.
     fn activate(
         &mut self,
         donation: bool,
         prev: SetNewPrevHashOwned,
-        job: NewExtendedMiningJobOwned,
+        work: Work,
         clean: bool,
     ) -> Result<Vec<Value>, String> {
+        let Work { job, ahead } = work;
         let owned = self.owned;
         let lane = self.lane_mut(donation).ok_or("unknown mining channel")?;
         // Keep active targets for delayed shares and lane switches.
@@ -2321,6 +2560,11 @@ impl Bridge {
                 0,
             );
             notify.coin_base1 = coinbase.into();
+        }
+        if !ahead.is_empty() {
+            let mut suffix = ahead.to_vec();
+            suffix.extend(Vec::<u8>::from(notify.coin_base2.clone()));
+            notify.coin_base2 = suffix.into();
         }
         if donation {
             notify.job_id = (number | DONATION_JOBS).to_string();
@@ -2430,7 +2674,7 @@ impl Lines {
     }
     fn write(&mut self, value: &Value) -> Result<(), String> {
         let mut bytes = serde_json::to_vec(value).map_err(|_| "SV1 encoding failed")?;
-        if bytes.len() > MAX_LINE {
+        if bytes.len() > MAX_NOTIFY_LINE {
             return Err("SV1 reply too large".into());
         }
         bytes.push(b'\n');
@@ -3038,6 +3282,193 @@ mod tests {
         assert!(bridge.donation_request().unwrap().is_none());
     }
 
+    /// A bridge the pool granted 0x4C54, channel 3 in group 9.
+    fn large_bridge() -> Bridge {
+        grouped_bridge(None).with_extensions(Extensions {
+            large: true,
+            ..Extensions::default()
+        })
+    }
+
+    fn chunk(channel_id: u32, job_id: u32, bytes: &[u8]) -> SerializedFrame {
+        NewExtendedMiningJobCoinbaseSuffix {
+            channel_id,
+            job_id,
+            chunk: bytes.to_vec(),
+        }
+        .frame()
+        .unwrap()
+    }
+
+    /// A future job on `channel_id` as a pool sends it, chunks first, with
+    /// `depth` merkle branches.
+    fn large_job(channel_id: u32, job_id: u32, suffix: &[u8], depth: u8) -> Vec<SerializedFrame> {
+        let (chunks, tail) =
+            super::super::chunks::split(suffix, NewExtendedMiningJobCoinbaseSuffix::HEAD);
+        let mut frames: Vec<_> = chunks
+            .into_iter()
+            .map(|bytes| chunk(channel_id, job_id, bytes))
+            .collect();
+        let path: Vec<[u8; 32]> = (0..depth).map(|level| [level; 32]).collect();
+        let mut core = group_job(channel_id, job_id);
+        let mut core: NewExtendedMiningJob = binary_sv2::from_bytes(core.payload()).unwrap();
+        core.merkle_path = path
+            .iter()
+            .map(|hash| hash.into())
+            .collect::<Vec<binary_sv2::U256>>()
+            .try_into()
+            .unwrap();
+        core.coinbase_tx_suffix = tail.try_into().unwrap();
+        frames.push(encoded(core, MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB, true).unwrap());
+        frames
+    }
+
+    /// The mining.notify `frames` end in.
+    fn notify(bridge: &mut Bridge, frames: Vec<SerializedFrame>) -> Value {
+        let mut last = Value::Null;
+        for frame in frames {
+            if let Some(message) = bridge.upstream(frame).unwrap().0.pop() {
+                last = message;
+            }
+        }
+        assert_eq!(last["method"], "mining.notify");
+        last
+    }
+
+    // A large coinbase for SV1 firmware
+    // What: coinb2 is the whole suffix, byte for byte, at 65,535 bytes (no
+    // chunk), 65,536 (one) and the coinbase size limit, whether the job came
+    // to the channel or its group; all 32 merkle branches reach the
+    // firmware; one byte over the limit ends the session. The largest line
+    // is taken by `Lines::write` (CHIP conformance TR-01, TR-02, TR-03).
+    // Look here if: `activate`, `suffix_chunk` or MAX_NOTIFY_LINE change.
+    #[test]
+    fn a_large_coinbase_reaches_sv1_firmware_whole() {
+        // The job's 32-byte prefix, the pool's 4 and the 8 miner bytes.
+        let most = MAX_TX_SIZE as usize - 32 - 4 - 8;
+        for (channel, size) in [(3, 65_535), (3, 65_536), (9, 65_536), (3, most)] {
+            let suffix: Vec<u8> = (0..size).map(|at| (at % 251) as u8).collect();
+            let mut frames = large_job(channel, 1, &suffix, 32);
+            assert_eq!(frames.len(), 1 + usize::from(size > 65_535));
+            frames.push(group_parent(channel, 1));
+            let message = notify(&mut large_bridge(), frames);
+            assert!(message["params"][3] == hex::encode(&suffix), "{size}");
+            let branches = message["params"][4].as_array().unwrap();
+            assert_eq!(branches.len(), 32);
+            assert_eq!(branches[31], hex::encode([31u8; 32]));
+            if size == most {
+                let length = serde_json::to_vec(&message).unwrap().len();
+                assert!((2_000_000..MAX_NOTIFY_LINE).contains(&length), "{length}");
+            }
+        }
+        let mut over = large_job(3, 1, &vec![1; most + 1], 0);
+        let last = over.pop().unwrap();
+        let mut bridge = large_bridge();
+        for frame in over {
+            bridge.upstream(frame).unwrap();
+        }
+        assert!(bridge.upstream(last).is_err());
+    }
+
+    // What: another job of the channel or a new parent drops the chunks of
+    // a job that never came; an empty chunk, one without the channel bit,
+    // another 0x4C54 message, one for a channel that is not the adapter's
+    // and an ungranted one end the session; an unknown extension's frame is
+    // discarded, whatever its message type (CHIP "Handshake Rules" rule 5,
+    // "Chunking Rules" rules 1 and 9).
+    #[test]
+    fn stale_chunks_are_dropped_and_broken_ones_end_the_session() {
+        let own = |bridge: &mut Bridge, job| {
+            let mut frames = large_job(3, job, &[4; 10], 0);
+            frames.push(group_parent(3, job));
+            notify(bridge, frames)["params"][3] == hex::encode([4; 10])
+        };
+        let mut bridge = large_bridge();
+        bridge.upstream(chunk(3, 1, &[9; 100])).unwrap();
+        assert!(own(&mut bridge, 2), "another job");
+        bridge.upstream(chunk(3, 3, &[9; 100])).unwrap();
+        for frame in large_job(3, 4, &[4; 10], 0) {
+            bridge.upstream(frame).unwrap();
+        }
+        bridge.upstream(chunk(3, 5, &[9; 100])).unwrap();
+        bridge.upstream(group_parent(3, 4)).unwrap();
+        assert!(own(&mut bridge, 5), "a new parent");
+        let raw = |kind, channel, payload: &[u8]| {
+            super::super::wire::extension_frame(LARGE_TEMPLATES, kind, channel, payload).unwrap()
+        };
+        let mut good = chunk(3, 1, &[1]);
+        let good = good.payload().to_vec();
+        let kind = NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX;
+        assert!(large_bridge().upstream(raw(kind, true, &good)).is_ok());
+        for bad in [
+            raw(kind, true, &[3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]),
+            raw(kind, false, &good),
+            raw(0x06, true, &good),
+            chunk(4, 1, &[1]),
+        ] {
+            assert!(large_bridge().upstream(bad).is_err());
+        }
+        assert!(grouped_bridge(None).upstream(chunk(3, 1, &[1])).is_err());
+        let unknown = super::super::wire::extension_frame(
+            0x0777,
+            MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS,
+            true,
+            &[3, 0, 0, 0],
+        );
+        let (out, verdicts) = large_bridge().upstream(unknown.unwrap()).unwrap();
+        assert!(out.is_empty() && verdicts.is_empty());
+    }
+
+    // What: the answer to the adapter's request: Success grants what it
+    // lists of what was asked (the disclosure only from this server); an
+    // answer to another request grants nothing; Error grants nothing, and
+    // ends the session when it requires an extension the adapter does not
+    // have. A pool's answer that comes after the channel still counts.
+    #[test]
+    fn the_adapter_reads_its_upstreams_grant() {
+        let success = |request_id, supported: &[u16]| {
+            RequestExtensionsSuccess {
+                request_id,
+                supported: supported.to_vec(),
+            }
+            .frame()
+            .unwrap()
+        };
+        let both = [LARGE_TEMPLATES, MERGE_DISCLOSURE];
+        for (merge_asked, request, supported, large, merge) in [
+            (true, 1, &both[..], true, true),
+            (false, 1, &both[..], true, false),
+            (true, 1, &both[1..], false, true),
+            (true, 2, &both[..], false, false),
+        ] {
+            let mut extensions = Extensions {
+                merge_asked,
+                ..Extensions::default()
+            };
+            assert_eq!(
+                extensions.answer(&mut success(request, supported)),
+                Ok(true)
+            );
+            assert_eq!((extensions.large, extensions.merge), (large, merge));
+        }
+        for (required, refused) in [(vec![], false), (vec![0x5052], true)] {
+            let mut error = RequestExtensionsError {
+                request_id: 1,
+                unsupported: vec![LARGE_TEMPLATES],
+                required,
+            }
+            .frame()
+            .unwrap();
+            let mut extensions = Extensions::default();
+            assert_eq!(extensions.answer(&mut error).is_err(), refused);
+            assert_eq!(extensions, Extensions::default());
+        }
+        let mut late = grouped_bridge(None);
+        late.upstream(success(1, &[LARGE_TEMPLATES])).unwrap();
+        assert!(late.extensions.large);
+        late.upstream(chunk(3, 1, &[1])).unwrap();
+    }
+
     // The disclosure relayed to SV1 firmware
     // What: firmware that asks for pickaxe-merge (and a server that sends
     // it) gets its channel's leaves and proofs as notifications; another
@@ -3076,9 +3507,13 @@ mod tests {
                 .unwrap()
                 .0
         };
+        let merge = Extensions {
+            merge: true,
+            ..Extensions::default()
+        };
         let mut bridge = Bridge::new(open(), false, None, None)
             .unwrap()
-            .with_merge(true);
+            .with_extensions(merge);
         let answer = configure(&mut bridge);
         assert_eq!(answer[0]["result"]["pickaxe-merge"], true);
         let out = bridge.upstream(leaves(3)).unwrap().0;
@@ -3103,11 +3538,14 @@ mod tests {
         // Firmware that did not ask, and a server without the extension.
         let mut quiet = Bridge::new(open(), false, None, None)
             .unwrap()
-            .with_merge(true);
+            .with_extensions(merge);
         assert!(quiet.upstream(leaves(3)).unwrap().0.is_empty());
         let mut without = Bridge::new(open(), false, None, None).unwrap();
         assert_eq!(configure(&mut without)[0]["result"]["pickaxe-merge"], false);
-        assert!(without.upstream(leaves(3)).unwrap().0.is_empty());
+        assert!(
+            without.upstream(leaves(3)).is_err(),
+            "leaves the server never granted"
+        );
     }
 
     // One donation at a pool
@@ -3870,9 +4308,13 @@ mod tests {
                 .unwrap(),
             coinbase_tx_suffix: [0x75u8].as_slice().try_into().unwrap(),
         };
-        assert!(bridge.user.job(job.clone(), true).is_ok());
+        assert!(bridge.user.job(job.clone(), Arc::default(), true).is_ok());
         assert_eq!(
-            bridge_for(false).user.job(job, false).err().as_deref(),
+            bridge_for(false)
+                .user
+                .job(job, Arc::default(), false)
+                .err()
+                .as_deref(),
             Some("unexpected firmware job")
         );
         let success = |flags| {
