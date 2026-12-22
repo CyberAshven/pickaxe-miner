@@ -575,20 +575,22 @@ each. Pickaxe's server groups them:
 
 The mining server answers Extensions Negotiation (0x0001,
 `RequestExtensions`) after setup, and discards the frames of any extension
-it does not implement or did not grant, as sv2-spec 3.2.1 says. A malformed
-`RequestExtensions`, a base message with the wrong channel bit and anything
-before setup still close the connection.
+it does not know, as sv2-spec 3.2.1 says. A frame of 0x4C54, 0x4D4D or 0x5052
+that was not granted closes the connection (CHIP-2026-12, Handshake Rules
+rule 5), as do a malformed `RequestExtensions`, a base message with the wrong
+channel bit and anything before setup.
 
 | Type | Name | What Pickaxe does |
 |---|---|---|
 | 0x4D4D | Pickaxe merge-mining disclosure | Granted when asked: `JobLeaves` after each job that commits a root, `WinProof` after a winning share ([merge-mining.md](merge-mining.md)). |
 | 0x0002 | Worker-Specific Hashrate Tracking | Granted when asked. The first `user_identity` TLV field (0x0002, field 0x01, at most 32 bytes of UTF-8) after a `SubmitSharesExtended` names that share's worker: its shares count on a row of their own in the workers table, labelled by the name and never by an address (a name that is one counts on the connection's row). Other fields are ignored, a share without one is taken, and one over 32 bytes is refused with `user-identity-too-long`. Without the grant whole fields are ignored. Bytes that are not whole TLV fields close the connection either way, and a `SubmitSharesStandard` must be exactly its 24 bytes. |
-| 0x5052 | Requested Payout Outputs | Job Declaration only ([job-declaration.md](job-declaration.md#extensions)); discarded on a mining connection. |
-| 0x4C54 | BCH large templates (Job Declaration) | Job Declaration only (same); discarded on a mining connection. |
-| 0x4C54 | BCH large templates (Template Distribution) | Template Distribution only: granted by the template server and asked for by the template client ([below](#bch-large-templates-on-template-distribution-0x4c54)); discarded on a mining connection. |
+| 0x5052 | Requested Payout Outputs | Job Declaration only ([job-declaration.md](job-declaration.md#extensions)); never granted on a mining connection. |
+| 0x4C54 | BCH large templates (Mining) | Granted when asked, and required of a connection that selects its own work. A coinbase suffix over 65,535 bytes follows in `NewExtendedMiningJob.CoinbaseSuffix` chunks (0x07) before its job, and a custom job's outputs over 65,535 bytes in `SetCustomMiningJob.CoinbaseOutputs` chunks (0x06). |
+| 0x4C54 | BCH large templates (Job Declaration) | See [job-declaration.md](job-declaration.md#extensions). |
+| 0x4C54 | BCH large templates (Template Distribution) | Template Distribution only: granted by the template server and asked for by the template client ([below](#bch-large-templates-on-template-distribution-0x4c54)). |
 
 The answer lists the granted extensions in the order asked; a request for
-neither 0x4D4D nor 0x0002 gets `RequestExtensions.Error` naming what was
+none of 0x4D4D, 0x0002 and 0x4C54 gets `RequestExtensions.Error` naming what was
 asked and requiring nothing, as the Knuth node answers. Unlike Knuth, which
 answers only a `RequestExtensions` sent right after setup, Pickaxe answers
 one at any time after setup. 0x5052 and 0x4C54 are **experimental
@@ -599,6 +601,16 @@ coinbase tag fields BCH P2Pool defines
 ([job-declaration.md](job-declaration.md#extensions)). Every integer is
 little-endian, a TLV field's type and length included, which the
 extension's own examples print big-endian.
+
+A share's time runs from its job's start time through the limit its block
+would have: 7,200 seconds past the server's clock, or 720 once Faster Blocks
+is active on the parent. Outside that it is `invalid-ntime`.
+
+The SV1 adapter asks every pool for 0x4C54, so a job whose coinbase suffix
+comes in chunks reaches SV1 firmware whole, in `coinb2`. A remote pool that
+closes the connection on the request gets one new connection without it. A
+coinbase over the 1,000,000-byte transaction limit, or a frame of an extension
+the pool did not grant, ends the session.
 
 #### BCH large templates on Template Distribution (0x4C54)
 

@@ -111,7 +111,10 @@ impl NodeRpc for Rpc {
                 template["height"] = json!(node.height + 1);
                 template["previousblockhash"] = json!(node.tip);
                 template["curtime"] = json!(now());
-                template["mintime"] = json!(now() - 1);
+                // The parent's median time is well behind the clock, as a real
+                // node's is. One second behind, a slow run's start time fell
+                // before the next template's minimum (invalid-ntime-start).
+                template["mintime"] = json!(now() - 600);
                 template["transactions"] = json!(node.transactions);
                 if node.parent_time.is_some_and(|parent| now() > parent + 1200) {
                     template["bits"] = json!("1d00ffff");

@@ -1658,12 +1658,6 @@ fn donation_route(
     }
 }
 
-/// The remote SV2 pools from `--upstream`, `--upstream-key` and
-/// `--upstream-user`, in failover order: one key per pool, in the same order.
-/// A key is the pool's authority public key as SV2 pools publish it:
-/// Base58Check of version 1 and the 32-byte x-only key, the form this server
-/// prints for its own. The identity, shared by all the pools, defaults to the
-/// payout address, which solo SV2 pools pay; it is never printed.
 /// The pool's second node from `--jd-verify-node`:
 /// stratum2+tcp://HOST:PORT/KEY, the key in the address as a pool's.
 fn verify_node(address: &str) -> Result<super::jd::verify::VerifyNode, String> {
@@ -1677,6 +1671,12 @@ fn verify_node(address: &str) -> Result<super::jd::verify::VerifyNode, String> {
     Ok(super::jd::verify::VerifyNode { address, authority })
 }
 
+/// The remote SV2 pools from `--upstream`, `--upstream-key` and
+/// `--upstream-user`, in failover order: one key per pool, in the same order.
+/// A key is the pool's authority public key as SV2 pools publish it:
+/// Base58Check of version 1 and the 32-byte x-only key, the form this server
+/// prints for its own. The identity, shared by all the pools, defaults to the
+/// payout address, which solo SV2 pools pay; it is never printed.
 fn pool_upstreams(
     config: &RuntimeConfig,
     addresses: &[String],
