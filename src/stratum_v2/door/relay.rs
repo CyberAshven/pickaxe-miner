@@ -119,6 +119,24 @@ struct Held {
     leaves: Option<Vec<u8>>,
 }
 
+impl Held {
+    /// The earliest time the pool takes on this job, when the job names one
+    /// itself; a future job takes its parent's.
+    fn ntime_start(&self, extended: bool) -> Result<Option<u32>, String> {
+        let mut bytes = self.payload.clone();
+        let start = if extended {
+            let job: NewExtendedMiningJob =
+                binary_sv2::from_bytes(&mut bytes).map_err(invalid("invalid mining job"))?;
+            job.ntime_start.into_inner()
+        } else {
+            let job: NewMiningJob =
+                binary_sv2::from_bytes(&mut bytes).map_err(invalid("invalid mining job"))?;
+            job.ntime_start.into_inner()
+        };
+        Ok(start)
+    }
+}
+
 /// One channel at the pool, as the door follows it.
 struct Lane {
     channel: u32,
@@ -419,16 +437,31 @@ impl Relayed {
         )?))
     }
 
-    /// The parent `payload` for the device's job `job_id`.
-    fn prev_out(down: u32, payload: &[u8], job_id: u32) -> Result<SerializedFrame, String> {
+    /// The parent `payload` for the device's job `job_id`, whose times start
+    /// at `start` at the earliest.
+    fn prev_out(
+        down: u32,
+        payload: &[u8],
+        job_id: u32,
+        start: Option<u32>,
+    ) -> Result<SerializedFrame, String> {
         let mut bytes = payload.to_vec();
         let mut prev: SetNewPrevHash =
             binary_sv2::from_bytes(&mut bytes).map_err(invalid("invalid job activation"))?;
         prev.channel_id = down;
         prev.job_id = job_id;
+        prev.ntime_start = prev.ntime_start.max(start.unwrap_or(0));
         mining(Mining::SetNewPrevHash(prev))
     }
 
+    // A job keeps its start time through a switch
+    // What: the parent sent with a lane's newest job starts at the later of
+    // the pool's parent and that job's own `ntime_start`.
+    // Why: a switch sends the job again as a future job, which carries no
+    // time of its own. The device then started at the parent's time, older
+    // than the job's, and P2Pool refused its shares as `invalid-ntime`.
+    // Look here if: shares are refused as `invalid-ntime` after a device
+    // moves between its own work and the donation's.
     /// The device moves to the lane it now mines (`on_donation`): that
     /// lane's target, its newest job as a future job and its parent, which
     /// drops the other lane's work; nothing until the lane has both.
@@ -442,6 +475,7 @@ impl Relayed {
         };
         lane.sent.clear();
         let target = lane.target;
+        let start = job.ntime_start(self.extranonce.is_some())?;
         self.jobs.clear();
         let set = mining(Mining::SetTarget(SetTarget {
             channel_id: down,
@@ -449,7 +483,12 @@ impl Relayed {
         }))?;
         let mut out = vec![Out::Down(set)];
         out.extend(self.job_out(down, donation, &job, true)?);
-        out.push(Out::Down(Self::prev_out(down, &prev, self.next_job)?));
+        out.push(Out::Down(Self::prev_out(
+            down,
+            &prev,
+            self.next_job,
+            start,
+        )?));
         Ok(out)
     }
 }
@@ -1427,7 +1466,7 @@ impl Relay {
                     if let Some(lane) = relayed.lane_mut(donation) {
                         lane.sent.retain(|job, _| *job == pool_job);
                     }
-                    out.push(Out::Down(Relayed::prev_out(down, &payload, job_id)?));
+                    out.push(Out::Down(Relayed::prev_out(down, &payload, job_id, None)?));
                 }
             }
             MESSAGE_TYPE_SET_TARGET => {
@@ -2360,6 +2399,101 @@ mod tests {
         let (channel, job_id, _) = device_job(frames[1].clone());
         assert_eq!(channel, down);
         job_id
+    }
+
+    /// `frame`'s job as one on the parent in force whose times start at
+    /// `start`.
+    fn starting(mut frame: SerializedFrame, start: u32) -> SerializedFrame {
+        if frame.header().msg_type() == MESSAGE_TYPE_NEW_MINING_JOB {
+            let mut job: NewMiningJob = binary_sv2::from_bytes(frame.payload()).unwrap();
+            job.ntime_start = Sv2Option::new(Some(start));
+            return mining(Mining::NewMiningJob(job)).unwrap();
+        }
+        let mut job: NewExtendedMiningJob = binary_sv2::from_bytes(frame.payload()).unwrap();
+        job.ntime_start = Sv2Option::new(Some(start));
+        mining(Mining::NewExtendedMiningJob(job)).unwrap()
+    }
+
+    /// The job id and start time of the parent the device got.
+    fn parent_start(mut frame: SerializedFrame) -> (u32, u32) {
+        let prev: SetNewPrevHash = binary_sv2::from_bytes(frame.payload()).unwrap();
+        (prev.job_id, prev.ntime_start)
+    }
+
+    // A switch never starts a device before its job's own time
+    // What: the donation lane's newest job starts one second before, at or
+    // one second after its parent, or is the parent's own future job. The
+    // device is moved to it: the parent it gets starts at the later of the
+    // two, on an extended and on a standard channel, whether the pool sends
+    // that one its own jobs or its group's. A parent activating a future
+    // job, on the lane the device mines, passes with its time unchanged.
+    // Look here if: P2Pool refuses shares as `invalid-ntime` after a switch.
+    #[test]
+    fn a_switch_keeps_the_jobs_own_start_time() {
+        const PARENT: u32 = 1_700_000_000;
+        for (own, expected) in [
+            (None, PARENT),
+            (Some(PARENT - 1), PARENT),
+            (Some(PARENT), PARENT),
+            (Some(PARENT + 1), PARENT + 1),
+        ] {
+            // An extended channel.
+            let mut relay = relay("100");
+            open_device(&mut relay, 1, &miner(2), 5);
+            let (up, _) = split(relay.tick(Instant::now()).unwrap());
+            let (request, _, _) = opened(up.into_iter().next().unwrap());
+            relay
+                .pool_frame(success(request, 6, 8, &[6; 4]), T)
+                .unwrap();
+            relay.pool_frame(job(6, 3, &[2; 8]), T).unwrap();
+            relay.pool_frame(prev(6, 3), T).unwrap();
+            if let Some(start) = own {
+                let newer = starting(job(6, 4, &[2; 8]), start);
+                relay.pool_frame(newer, T).unwrap();
+            }
+            let (_, down) = split(relay.tick(Instant::now()).unwrap());
+            assert_eq!(down.len(), 3, "target, job, parent");
+            let (_, job_id, _) = device_job(down[1].clone());
+            assert_eq!(parent_start(down[2].clone()), (job_id, expected), "{own:?}");
+            // On the lane it mines, a new parent keeps its own time.
+            relay.pool_frame(job(6, 5, &[2; 8]), T).unwrap();
+            let (_, down) = split(relay.pool_frame(prev(6, 5), T).unwrap());
+            assert_eq!(parent_start(down[0].clone()).1, PARENT);
+
+            // A standard channel, with its own jobs or its group's.
+            for grouped in [false, true] {
+                let group = if grouped { 9 } else { 0 };
+                let mut relay = relay_at("100");
+                let (up, _) = split(relay.device_frame(open_standard(1, &miner(2))).unwrap());
+                let (request, _) = opened_standard(up.into_iter().next().unwrap());
+                relay
+                    .pool_frame(standard_success(request, 5, group, &[5; 8]), T)
+                    .unwrap();
+                standard_work(&mut relay, grouped, &[(5, &[5; 8])], 1, &[1; 8]);
+                let (up, _) = split(relay.tick(Instant::now()).unwrap());
+                let (request, _) = opened_standard(up.into_iter().next().unwrap());
+                relay
+                    .pool_frame(standard_success(request, 6, group, &[6; 8]), T)
+                    .unwrap();
+                standard_work(&mut relay, grouped, &[(6, &[6; 8])], 3, &[2; 8]);
+                if let Some(start) = own {
+                    let newer = if grouped {
+                        group_job(9, 4, &[2; 8])
+                    } else {
+                        standard_job(6, 4, root(&[2; 8], &[6; 8]))
+                    };
+                    relay.pool_frame(starting(newer, start), T).unwrap();
+                }
+                let (_, down) = split(relay.tick(Instant::now()).unwrap());
+                assert_eq!(down.len(), 3, "target, job, parent");
+                let (_, job_id, _, _) = device_standard_job(down[1].clone());
+                assert_eq!(
+                    parent_start(down[2].clone()),
+                    (job_id, expected),
+                    "{own:?}, grouped: {grouped}"
+                );
+            }
+        }
     }
 
     // A donation lane closes with its device channel

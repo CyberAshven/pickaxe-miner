@@ -3140,12 +3140,12 @@ mod tests {
 
     #[test]
     fn at_a_pool_the_device_switches_to_the_donation_channel_by_job_alone() {
-        let job = |channel_id: u32, job_id: u32| {
+        let timed = |channel_id: u32, job_id: u32, start: Option<u32>| {
             encoded(
                 NewExtendedMiningJob {
                     channel_id,
                     job_id,
-                    ntime_start: binary_sv2::Sv2Option::new(None),
+                    ntime_start: binary_sv2::Sv2Option::new(start),
                     version: 0x20000000,
                     version_rolling_allowed: true,
                     merkle_path: Vec::<binary_sv2::U256>::new().try_into().unwrap(),
@@ -3157,6 +3157,7 @@ mod tests {
             )
             .unwrap()
         };
+        let job = |channel_id: u32, job_id: u32| timed(channel_id, job_id, None);
         let parent = |channel_id: u32, job_id: u32| {
             encoded(
                 SetNewPrevHash {
@@ -3255,10 +3256,14 @@ mod tests {
         expected.extend(&extranonce1);
         expected.extend([0x0a, 0x0b, 0x0c, 0x0d]);
         assert_eq!(shares[0].extranonce.as_ref(), expected.as_slice());
-        // At 0% it goes back to its own channel.
+        // At 0% it goes back to its own channel, whose newest job names a
+        // start time after its parent's: the device starts at the job's.
+        let newer = timed(3, 6, Some(1_700_000_010));
+        assert!(bridge.upstream(newer).unwrap().0.is_empty());
         *rate.write().unwrap() = "0".parse().unwrap();
         let back = bridge.tick(Instant::now()).unwrap();
-        assert_eq!(back[1]["params"][0], "5");
+        assert_eq!(back[1]["params"][0], "6");
+        assert_eq!(back[1]["params"][7], format!("{:08x}", 1_700_000_010));
         assert_eq!(back[1]["params"][8], true);
         // A closed donation channel stops the donation and tells the row.
         *rate.write().unwrap() = "100".parse().unwrap();
@@ -3273,7 +3278,7 @@ mod tests {
         )
         .unwrap();
         let after = bridge.upstream(close).unwrap().0;
-        assert_eq!(after[1]["params"][0], "5");
+        assert_eq!(after[1]["params"][0], "6");
         assert_eq!(
             bridge.donation_issue,
             Some("the pool closed the donation channel")
