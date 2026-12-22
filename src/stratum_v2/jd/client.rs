@@ -1272,38 +1272,49 @@ fn uplink(
                 });
             }
             UplinkEvent::Share(share) => {
-                // A Full-Template client pushes its blocks to
-                // the pool (PushSolution), whatever the pool's target, so
-                // the pool's node gets them too.
-                if full && share.block {
-                    if let Some((_, template)) = published
+                // A Full-Template client's block goes to the pool
+                // (PushSolution) whatever the pool's target, so the pool's
+                // node gets it too.
+                let push = (full && share.block)
+                    .then(|| {
+                        published
+                            .iter()
+                            .rev()
+                            .find(|(serial, _)| *serial == share.serial)
+                    })
+                    .flatten()
+                    .map(|(_, template)| push_solution(&plan, template, &share))
+                    .transpose()?;
+                let credit = || {
+                    if !for_pool(&share, &pool_target) {
+                        return Ok(());
+                    }
+                    if let Some((_, job)) = jobs
                         .iter()
                         .rev()
                         .find(|(serial, _)| *serial == share.serial)
                     {
-                        jd.send(push_solution(&plan, template, &share)?)?;
+                        return forward(&mut pool, channel, *job, &mut sequence, share, status);
+                    }
+                    if pending.values().any(|(serial, _)| *serial == share.serial)
+                        || declaring
+                            .values()
+                            .any(|declared| declared.serial == share.serial)
+                    {
+                        let held = cache.entry(share.serial).or_default();
+                        if held.len() < CACHED_SHARES {
+                            held.push(share);
+                        }
+                    }
+                    Ok(())
+                };
+                share_then_block(credit, || {
+                    if let Some(push) = push {
+                        jd.send(push)?;
                         status.update(|summary| summary.pushed += 1);
                     }
-                }
-                if !for_pool(&share, &pool_target) {
-                    continue;
-                }
-                if let Some((_, job)) = jobs
-                    .iter()
-                    .rev()
-                    .find(|(serial, _)| *serial == share.serial)
-                {
-                    forward(&mut pool, channel, *job, &mut sequence, share, status)?;
-                } else if pending.values().any(|(serial, _)| *serial == share.serial)
-                    || declaring
-                        .values()
-                        .any(|declared| declared.serial == share.serial)
-                {
-                    let held = cache.entry(share.serial).or_default();
-                    if held.len() < CACHED_SHARES {
-                        held.push(share);
-                    }
-                }
+                    Ok(())
+                })?;
             }
         }
     }
@@ -2301,6 +2312,23 @@ fn provide(
         false,
     )
     .map_err(|_| Unprovided::TooLarge)
+}
+
+// A block's share goes before the block
+// What: `share` sends the share that found a block, then `block` sends the
+// block; a share that cannot be sent does not hold the block back.
+// Why: the two travel on separate connections. The pool moves to the next
+// height within milliseconds of the block and refuses shares on the old
+// parent, so a block sent first could cost the miner the share that found it.
+// Look here if: a pool answers stale-share for the share of a block it
+// accepted.
+fn share_then_block(
+    share: impl FnOnce() -> Result<(), String>,
+    block: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let shared = share();
+    block()?;
+    shared
 }
 
 /// PushSolution for a local block on `template`: the whole extranonce is
@@ -3660,6 +3688,28 @@ mod tests {
             work.request(9, token(0)).unwrap();
             let result = work.receive(&mut error(9, STALE_PAYOUT_OUTPUTS), 1);
             assert_eq!(result.is_err(), restart == PAYOUT_RESTARTS, "{restart}");
+        }
+    }
+
+    // What: the share that found a block is sent before the block, and the
+    // block goes out also when the share cannot be sent; that error, or the
+    // block's own, still ends the session.
+    // Look here if: `share_then_block` changes.
+    #[test]
+    fn a_blocks_share_is_sent_first_and_never_holds_the_block_back() {
+        for (share, block, result) in [
+            (Ok(()), Ok(()), Ok(())),
+            (Err("share"), Ok(()), Err("share")),
+            (Ok(()), Err("block"), Err("block")),
+        ] {
+            let sent = std::cell::RefCell::new(Vec::new());
+            let send = |name, answer: Result<(), &str>| {
+                sent.borrow_mut().push(name);
+                answer.map_err(str::to_owned)
+            };
+            let answer = share_then_block(|| send("share", share), || send("block", block));
+            assert_eq!(answer, result.map_err(str::to_owned));
+            assert_eq!(*sent.borrow(), ["share", "block"]);
         }
     }
 
