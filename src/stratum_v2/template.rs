@@ -433,7 +433,7 @@ impl BchTemplate {
             version,
             bits: context.bits,
             target: context.target,
-            min_time: ntime_start,
+            min_time: context.min_time,
             current_time: ntime_start,
             height: context.height,
             size_limit: context.size_limit,
@@ -674,7 +674,6 @@ impl BchTemplate {
     pub fn with_header(&self, version: u32, ntime_start: u32) -> Self {
         Self {
             version,
-            min_time: ntime_start,
             current_time: ntime_start,
             ..self.clone()
         }
