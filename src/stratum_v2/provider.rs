@@ -394,7 +394,7 @@ mod durable_tests {
         }
     }
     fn pending() -> PendingBlock {
-        let share = solved_share(99);
+        let share = solved_share();
         let block = share.template.block(&share.coinbase, share.header).unwrap();
         let mut hash = super::double_sha256(&share.header);
         hash.reverse();

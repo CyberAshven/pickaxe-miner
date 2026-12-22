@@ -34,6 +34,35 @@ use stratum_core::{
     parsers_sv2::Mining,
 };
 
+/// The longest line a test device reads from an adapter.
+const MAX_LINE: usize = 1024 * 1024;
+
+// The next JSON line of a test connection
+// What: reads one line of at most `MAX_LINE` bytes and parses it; `None` once
+// the connection closed or its read failed.
+// Why: a line without an end would fill the memory before it was parsed
+// (CodeQL's rust/unsafe-deserialization).
+// Look here if: a test says that a line is too long.
+pub(super) fn read_json(read: &mut impl std::io::BufRead) -> Option<Value> {
+    use std::io::{BufRead, Read};
+    let mut line = String::new();
+    let size = read
+        .take(MAX_LINE as u64 + 1)
+        .read_line(&mut line)
+        .unwrap_or(0);
+    assert!(size <= MAX_LINE, "a line over {MAX_LINE} bytes");
+    (size > 0).then(|| serde_json::from_str(&line).unwrap())
+}
+
+#[test]
+fn a_test_device_reads_a_line_up_to_its_limit() {
+    let line = |size: usize| format!("\"{}\"\n", "7".repeat(size - 3));
+    let whole = read_json(&mut line(MAX_LINE).as_bytes()).unwrap();
+    assert_eq!(whole.as_str().unwrap().len(), MAX_LINE - 3);
+    assert!(std::panic::catch_unwind(|| read_json(&mut line(MAX_LINE + 1).as_bytes())).is_err());
+    assert!(read_json(&mut "".as_bytes()).is_none());
+}
+
 pub(super) struct Node {
     height: u32,
     tip: String,
@@ -1966,11 +1995,7 @@ impl FirmwareDevice {
         self.write.write_all(&bytes).unwrap();
     }
     fn receive(&mut self) -> Value {
-        use std::io::BufRead;
-        let mut line = String::new();
-        self.read.read_line(&mut line).unwrap();
-        assert!(!line.is_empty(), "firmware connection closed");
-        serde_json::from_str(&line).unwrap()
+        read_json(&mut self.read).expect("firmware connection closed")
     }
     fn solve(&mut self, id: u32, rolling: bool) -> (String, Value) {
         let difficulty = self.receive();
@@ -2773,7 +2798,7 @@ fn at_a_remote_pool_the_donation_mines_on_its_own_channel_and_the_pool_accepts_i
 #[test]
 fn public_pool_miners_can_see_their_leaves() {
     use super::merge::{disclosure::Disclosure, hub::TokenHub};
-    use std::io::{BufRead, Write};
+    use std::io::Write;
     let directory = Arc::new(TestDirectory::new());
     let hub = Arc::new(
         TokenHub::test_token(
@@ -2818,11 +2843,7 @@ fn public_pool_miners_can_see_their_leaves() {
         bytes.push(b'\n');
         write.write_all(&bytes).unwrap();
     };
-    let mut next = || {
-        let mut line = String::new();
-        read.read_line(&mut line).unwrap();
-        serde_json::from_str::<Value>(&line).unwrap()
-    };
+    let mut next = || read_json(&mut read).unwrap();
     send(
         json!({"id":1,"method":"mining.configure","params":[["version-rolling","pickaxe-merge"],{"version-rolling.mask":"1fffe000"}]}),
     );
@@ -3071,13 +3092,11 @@ fn sv1_firmware_at_a_public_pool_is_paid_at_the_address_it_names() {
         let mut read = std::io::BufReader::new(write.try_clone().unwrap());
         let mut write = write;
         let mut ask = |value: Value| {
-            use std::io::{BufRead, Write};
+            use std::io::Write;
             let mut bytes = serde_json::to_vec(&value).unwrap();
             bytes.push(b'\n');
             write.write_all(&bytes).unwrap();
-            let mut line = String::new();
-            read.read_line(&mut line).unwrap();
-            serde_json::from_str::<Value>(&line).unwrap()
+            read_json(&mut read).unwrap()
         };
         let subscribed = ask(json!({"id":1,"method":"mining.subscribe","params":[]}));
         assert_eq!(subscribed["result"][2], 4);
@@ -3134,7 +3153,7 @@ fn sv1_firmware_at_a_public_pool_is_paid_at_the_address_it_names() {
 #[test]
 #[ignore = "needs a real SV2 pool"]
 fn real_sv2_pool_sends_work_to_sv1_firmware() {
-    use std::io::{BufRead, Write};
+    use std::io::Write;
     let address = std::env::var("PICKAXE_TEST_SV2_POOL").expect("set PICKAXE_TEST_SV2_POOL");
     let key = std::env::var("PICKAXE_TEST_SV2_POOL_KEY").expect("set PICKAXE_TEST_SV2_POOL_KEY");
     let decoded = stratum_core::bitcoin::base58::decode_check(key.trim()).unwrap();
@@ -3193,9 +3212,7 @@ fn real_sv2_pool_sends_work_to_sv1_firmware() {
     }
     let (mut subscribed, mut authorized, mut difficulty, mut notify) = (None, None, None, None);
     while notify.is_none() {
-        let mut line = String::new();
-        let closed = read.read_line(&mut line).map_or(true, |read| read == 0);
-        if closed {
+        let Some(message) = read_json(&mut read) else {
             thread::sleep(Duration::from_millis(200));
             let reasons: Vec<_> = stats
                 .lock()
@@ -3206,8 +3223,7 @@ fn real_sv2_pool_sends_work_to_sv1_firmware() {
                 .map(|row| (row.adapter_error, row.connection_error))
                 .collect();
             panic!("the adapter closed the device: {reasons:?}");
-        }
-        let message: Value = serde_json::from_str(&line).unwrap();
+        };
         match (message["id"].as_u64(), message["method"].as_str()) {
             (Some(2), _) => subscribed = Some(message),
             (Some(3), _) => authorized = Some(message),

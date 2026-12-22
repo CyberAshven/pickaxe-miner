@@ -1872,7 +1872,7 @@ pub(crate) mod tests {
         if let Some(bits) = setup.leaf_bits {
             leaf.target_bits = bits;
         }
-        let salt = 7;
+        let salt = rand::random();
         let slot = tree::slot(&leaf.category, salt, setup.aux_height);
         let branch: Vec<Hash> = (0..setup.aux_height)
             .map(|level| double_sha256(&[0xaa, level]))

@@ -1809,7 +1809,8 @@ mod tests {
     }
     fn session() -> MiningSession {
         let mut session =
-            MiningSession::new(MiningNetwork::Chipnet, payout(), [7; 12], [255; 32]).unwrap();
+            MiningSession::new(MiningNetwork::Chipnet, payout(), rand::random(), [255; 32])
+                .unwrap();
         session
             .set_job(
                 9,
@@ -2206,7 +2207,8 @@ mod tests {
         let target = *template.tokens().unwrap().easiest();
         for kind in [ChannelKind::Standard, ChannelKind::Extended] {
             let mut server =
-                MiningSession::new(MiningNetwork::Chipnet, payout(), [7; 12], [255; 32]).unwrap();
+                MiningSession::new(MiningNetwork::Chipnet, payout(), rand::random(), [255; 32])
+                    .unwrap();
             server.set_job(9, 3, template.clone()).unwrap();
             server.receive(setup(4), NOW).unwrap();
             let mut device = open_device(&mut server, kind);
@@ -2245,7 +2247,8 @@ mod tests {
         // A share that is a block and wins tokens takes both paths.
         let template = Arc::new(token_template(0x2001_0000, false));
         let mut server =
-            MiningSession::new(MiningNetwork::Chipnet, payout(), [7; 12], [255; 32]).unwrap();
+            MiningSession::new(MiningNetwork::Chipnet, payout(), rand::random(), [255; 32])
+                .unwrap();
         server.set_job(9, 3, template.clone()).unwrap();
         server.receive(setup(5), NOW).unwrap();
         let mut device = open_device(&mut server, ChannelKind::Standard);
@@ -2307,8 +2310,13 @@ mod tests {
         let tokens = token_template(0x2000_8000, true);
         let mut plain = BchTemplate::from_rpc(&rpc_template()).unwrap();
         plain.target = tokens.target;
-        let mut server =
-            MiningSession::new(MiningNetwork::Chipnet, payout(), [7; 12], share_target).unwrap();
+        let mut server = MiningSession::new(
+            MiningNetwork::Chipnet,
+            payout(),
+            rand::random(),
+            share_target,
+        )
+        .unwrap();
         server.set_job(9, 3, Arc::new(tokens.clone())).unwrap();
         server.receive(setup(5), NOW).unwrap();
         // A new channel starts at the floor.
@@ -3177,7 +3185,8 @@ mod tests {
         };
         let template = Arc::new(token_template(0x207f_ffff, true));
         let mut server =
-            MiningSession::new(MiningNetwork::Chipnet, payout(), [7; 12], [255; 32]).unwrap();
+            MiningSession::new(MiningNetwork::Chipnet, payout(), rand::random(), [255; 32])
+                .unwrap();
         server.set_job(9, 3, template.clone()).unwrap();
         server.receive(setup(4), NOW).unwrap();
         // A device opened before the negotiation (its first job's frames
@@ -3252,7 +3261,8 @@ mod tests {
         crate::stratum_v2::merge::proof::AuxProof::from_bytes(&proof.proof).unwrap();
         // A client that did not ask gets neither.
         let mut quiet =
-            MiningSession::new(MiningNetwork::Chipnet, payout(), [7; 12], [255; 32]).unwrap();
+            MiningSession::new(MiningNetwork::Chipnet, payout(), rand::random(), [255; 32])
+                .unwrap();
         quiet.set_job(9, 3, template.clone()).unwrap();
         quiet.receive(setup(4), NOW).unwrap();
         open_extended(&mut quiet, "device").unwrap();
@@ -3383,7 +3393,7 @@ mod tests {
         assert_eq!(server.public_donation(rate("0")), rate("1.5"));
         // Host 1.5%, a login's 3%: 3%, also in the token leaves' slot (two
         // thirds of it).
-        let mut server = MiningSession::new(network, payout(), [7; 12], [255; 32]).unwrap();
+        let mut server = MiningSession::new(network, payout(), rand::random(), [255; 32]).unwrap();
         server
             .set_job(9, 3, Arc::new(token_template(0x207f_ffff, true)))
             .unwrap();
