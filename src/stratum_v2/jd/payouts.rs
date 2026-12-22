@@ -20,8 +20,8 @@ use std::{
 };
 
 /// How long a preparation waits for the uplink: the pool's own answer
-/// deadline, and slack.
-pub const PAYOUT_WAIT: Duration = Duration::from_secs(12);
+/// deadline, the verify node's deadline, and slack.
+pub const PAYOUT_WAIT: Duration = Duration::from_secs(24);
 /// Restarts one request may take after PayoutOutputsStale notices before the
 /// session falls back (Knuth allows eight).
 pub const PAYOUT_RESTARTS: u8 = 8;
@@ -169,8 +169,8 @@ pub fn exact_coinbase(
         return Err("the pool's payout outputs exceed the token's reservation".into());
     }
     let outputs = parse_outputs(&success.outputs).map_err(|_| "malformed payout outputs")?;
-    if outputs.is_empty() || outputs.len() > 256 {
-        return Err("the pool's payout outputs are not 1 to 256 outputs".into());
+    if outputs.is_empty() {
+        return Err("the pool's payout outputs are empty".into());
     }
     if outputs
         .iter()
@@ -350,5 +350,34 @@ mod tests {
             (shape.tx_version, shape.sequence, shape.locktime),
             (1, u32::MAX, 0)
         );
+        // 0 outputs refused; 1 output accepted; 256 and 257+ outputs accepted
+        // (large direct-payout coinbases carry thousands of outputs via 0x5052 0x07).
+        assert!(refused(success(&[]), 64).contains("empty"));
+        assert!(exact_coinbase(&success(&[(1_000, vec![0x51])]), &ask, 64).is_ok());
+        for count in [256usize, 257, 2_000] {
+            let many: Vec<(u64, Vec<u8>)> = (0..count)
+                .map(|i| {
+                    let mut script = vec![0x76, 0xa9, 0x14];
+                    script.extend_from_slice(&[i as u8; 20]);
+                    script.extend_from_slice(&[0x88, 0xac]);
+                    (1, script)
+                })
+                .collect();
+            let (mut big_ask, _rx) = super::tests::ask();
+            big_ask.value = many.iter().map(|(v, _)| *v).sum();
+            let big = success(&many);
+            let res = big.outputs.len();
+            assert_eq!(
+                exact_coinbase(&big, &big_ask, res).unwrap().outputs.len(),
+                count,
+                "{count}"
+            );
+            assert!(
+                exact_coinbase(&big, &big_ask, res - 1)
+                    .unwrap_err()
+                    .contains("reservation"),
+                "{count}"
+            );
+        }
     }
 }

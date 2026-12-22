@@ -39,6 +39,23 @@ fn amount_byte(value: Amount, offset: usize) -> u32 {
 #[cfg(target_arch = "spirv")]
 type Byte = u32;
 
+// #### Shift 17: the eleventh SHA-256 block
+// What: bytes SHA-256 hashes for the mining transaction at layout `shift`,
+// with the 0x80 byte and the 8-byte length: ten 64-byte blocks (640) up to
+// shift 16 (631 bytes), eleven (704) at shift 17 (632 bytes, the v3.2
+// contract at baton age 32768..=65534).
+// Why: the padding must follow the transaction, so one more byte moves the
+// length into a block of its own, which holds no transaction byte.
+// Look here if: a layout wider than shift 17 is added.
+pub const fn padded_bytes(shift: usize) -> usize {
+    (615 + shift + 9).div_ceil(64) * 64
+}
+
+/// Number of 64-byte SHA-256 blocks in the first hash at layout `shift`.
+pub const fn sha256_blocks(shift: usize) -> usize {
+    padded_bytes(shift) / 64
+}
+
 // One layout definition; native keeps its original captured closure so LLVM
 // retains the verified register schedule, while SPIR-V uses a direct function.
 macro_rules! byte_body {
@@ -80,17 +97,17 @@ macro_rules! byte_body {
             }
         } else if $pos == 615 + $SHIFT {
             0x80
-        } else if $pos >= 632 {
+        } else if $pos >= padded_bytes($SHIFT) - 8 {
             #[cfg(not(target_arch = "spirv"))]
             {
-                (((615 + $SHIFT) as u64 * 8) >> (8 * (639 - $pos))) as u8
+                (((615 + $SHIFT) as u64 * 8) >> (8 * (padded_bytes($SHIFT) - 1 - $pos))) as u8
             }
             #[cfg(target_arch = "spirv")]
             {
-                if $pos < 636 {
+                if $pos < padded_bytes($SHIFT) - 4 {
                     0
                 } else {
-                    ((615 + $SHIFT) as u32 * 8) >> (8 * (639 - $pos)) & 255
+                    ((615 + $SHIFT) as u32 * 8) >> (8 * (padded_bytes($SHIFT) - 1 - $pos)) & 255
                 }
             }
         } else {

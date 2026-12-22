@@ -126,7 +126,9 @@ capnp-rpc = { version = "0.28.3", optional = true }
 futures = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 tokio-util = { version = "0.7", optional = true, features = ["compat"] }
 # bchd's rpc.cert (PEM) for its pinned certificate (src/node/bchd.rs).
-base64 = "0.22.1"
+# 0.23 turns on `simd-unsafe` by default; decoding one PEM certificate does
+# not need unsafe SIMD, so keep the std-only safe build.
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # The desktop window. Screen readers (eframe's `accesskit`) wait for
 # AccessKit's move off the unmaintained zbus 5 crates that its Linux support
 # needs (deny.toml). eframe 0.38's renderer (egui-wgpu) pins wgpu 30, which the

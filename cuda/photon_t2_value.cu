@@ -55,6 +55,12 @@ __device__ void t2_value_filter_group(
         }
         sha256_transform(state, block);
         sha256_transform(state, block9);
+        // Shift 17 pads into an eleventh block that holds only the length.
+        if (t2_padded_bytes<SHIFT>() > 640u) {
+            for (uint32_t i = 0; i < 64u; ++i)
+                block[i] = t2_transaction_byte<SHIFT>(tx, baton, reward, j, 640u + i);
+            sha256_transform(state, block);
+        }
         uint8_t first_hash[32], digest[32];
         sha256_store(state, first_hash);
         sha256_small(first_hash, 32u, digest);
@@ -90,3 +96,4 @@ T2_VALUE_EXPORT(3)
 T2_VALUE_EXPORT(14)
 T2_VALUE_EXPORT(15)
 T2_VALUE_EXPORT(16)
+T2_VALUE_EXPORT(17)

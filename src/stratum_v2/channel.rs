@@ -102,16 +102,6 @@ pub struct Channel {
     token_refusal: Option<&'static str>,
 }
 
-/// Whose job a channel mines.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JobKind {
-    /// The pool's own, from its template.
-    Own,
-    /// A Job Declaration client's, set with SetCustomMiningJob; shares may
-    /// not be older than its start time.
-    Custom { ntime_start: u32 },
-}
-
 #[derive(Clone)]
 pub struct Job {
     pub id: u32,
@@ -124,8 +114,6 @@ pub struct Job {
     /// This job's merge-mining (its leaves bind this job's
     /// payout), or `None` while no token is merge-mined.
     pub aux: Option<Arc<AuxJob>>,
-    /// The pool's job or a client's custom job.
-    pub kind: JobKind,
 }
 
 pub struct Share<'a> {
@@ -508,7 +496,6 @@ impl Channel {
             target: self.target,
             payout,
             aux,
-            kind: JobKind::Own,
         });
         Ok(self.job.as_ref().unwrap())
     }
@@ -559,7 +546,6 @@ impl Channel {
         bytes.extend(std::iter::repeat_n(0, self.rollable()));
         bytes.extend_from_slice(&parts.suffix);
         let merkle_root = fold(double_sha256(&bytes), &parts.merkle_path);
-        let ntime_start = template.min_time;
         self.retain_previous(&template);
         self.job = Some(Job {
             id,
@@ -570,7 +556,6 @@ impl Channel {
             target: self.target,
             payout: BchPayout::default(),
             aux: None,
-            kind: JobKind::Custom { ntime_start },
         });
         Ok(self.job.as_ref().unwrap())
     }
@@ -742,26 +727,24 @@ impl Channel {
         if (share.version ^ job.template.version) & !job.template.version_mask() != 0 {
             return Err("invalid-version");
         }
-        // Wall-clock ntime
-        // What: an own job accepts a timestamp from the template's curtime
-        // through one minute past the server's clock. A stale curtime does
-        // not shrink that minute.
-        // Why: the unmodified SRI device stamps every header at wall-clock
-        // plus 60 seconds. Its first template is already several seconds
-        // old (it measures hashrate before connecting), and a successor
-        // template can cross a second boundary before the device builds
-        // the header. Capping at curtime plus 60 rejected those shares,
-        // so a run could accept one block and then reject everything.
-        // Look here if: a reference-device run accepts one block and then
-        // rejects shares, or a share more than a minute ahead of the
-        // server clock is accepted.
-        let late = match job.kind {
-            JobKind::Own => share.time > now.saturating_add(60),
-            // A custom job's shares follow the client's start
-            // time, up to a minute past it or past now.
-            JobKind::Custom { ntime_start } => share.time > now.max(ntime_start).saturating_add(60),
+        // The share time window
+        // What: a share's time runs from its job's start time (an own
+        // template's curtime, a custom job's ntime_start) through the
+        // future-time limit its block would have on this parent: 7,200 s
+        // past the server's clock, or 720 s once Faster Blocks is active.
+        // Token work, which is never a BCH block, keeps one minute.
+        // Why: the CHIP judges a share by the block's own limit. A tighter
+        // bound refuses work that BCHN accepts as a block, and a looser one
+        // pays for work it refuses. The unmodified SRI device stamps headers
+        // 60 seconds ahead of the clock, well inside either limit.
+        // Look here if: shares are refused with invalid-ntime although the
+        // node takes their time, or a block is refused as time-too-new.
+        let latest = if job.template.is_block() {
+            job.template.max_block_time(self.network, now)
+        } else {
+            now.saturating_add(60)
         };
-        if share.time < job.template.current_time || late {
+        if share.time < job.template.current_time || share.time > latest {
             return Err("invalid-ntime");
         }
         let coinbase = match self.kind {
@@ -1102,28 +1085,67 @@ mod tests {
         }
     }
 
-    // What: a timestamp one minute past the server clock is valid on a
-    // template whose curtime is already behind that clock, and one second
-    // further, or anything before curtime, is not.
-    // Why: that is the unmodified SRI device's header time (see the ntime
-    // check in `Channel::check_inner`).
-    // Look here if: upstream_reference_device rejects shares after one block.
+    // What: on an own and on a custom job, a share is accepted at its job's
+    // start time and at the block's future-time limit, and refused one second
+    // outside either: 7,200 s past the clock before Faster Blocks, 720 s with
+    // it, on Chipnet by height and on mainnet by the parent's median time.
+    // A custom job that starts at the limit gets no extra time, and on
+    // mainnet its start time does not switch the limit early.
+    // Why: conformance BCH-02 of the CHIP (see the share time window in
+    // `Channel::check_inner`); the reference device's clock + 60 s is inside.
+    // Look here if: shares are refused with invalid-ntime near the limit, or
+    // a block is refused as time-too-new.
     #[test]
-    fn own_job_accepts_the_reference_device_clock_and_rejects_anything_later() {
-        let mut channel = channel(1, ChannelKind::Standard);
-        let current = channel.job().unwrap().template.current_time;
-        let wall = current + 7;
-        let mut on_time = share(1);
-        on_time.time = wall + 60;
-        channel
-            .check(on_time, wall)
-            .expect("wall clock plus 60 seconds");
-        let mut ahead = share(2);
-        ahead.time = wall + 61;
-        assert!(matches!(channel.check(ahead, wall), Err("invalid-ntime")));
-        let mut early = share(3);
-        early.time = current - 1;
-        assert!(matches!(channel.check(early, wall), Err("invalid-ntime")));
+    fn share_times_end_exactly_at_the_blocks_future_time_limit() {
+        let base = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        let activation = crate::protocol::MAINNET_FASTER_BLOCKS_ACTIVATION_TIME;
+        for (network, height, mtp, limit) in [
+            (MiningNetwork::Chipnet, 332_450, 1_700_000_000, 7_200),
+            (MiningNetwork::Chipnet, 332_451, 1_700_000_000, 720),
+            (MiningNetwork::Mainnet, base.height, activation - 1, 7_200),
+            (MiningNetwork::Mainnet, base.height, activation, 720),
+        ] {
+            let mut template = base.clone();
+            template.height = height;
+            template.min_time = mtp + 1;
+            template.current_time = mtp + 10;
+            let wall = template.current_time + 7;
+            let latest = wall + limit;
+            // An own job, then custom ones from the clock and from the limit.
+            for start in [None, Some(wall), Some(latest)] {
+                let mut channel = channel(1, ChannelKind::Standard);
+                channel.network = network;
+                let job = channel.job.as_mut().unwrap();
+                job.template = Arc::new(match start {
+                    None => template.clone(),
+                    Some(start) => {
+                        BchTemplate::custom(&template, template.version, start, Vec::new())
+                    }
+                });
+                let first = start.unwrap_or(template.current_time);
+                let mut sequence = 0;
+                for (time, accepted) in [
+                    (first - 1, false),
+                    (first, true),
+                    (latest, true),
+                    (latest + 1, false),
+                ] {
+                    sequence += 1;
+                    let mut share = share(sequence);
+                    share.time = time;
+                    share.nonce = sequence;
+                    let result = channel.check(share, wall);
+                    if accepted {
+                        assert!(result.is_ok(), "{height} {start:?} {time}");
+                    } else {
+                        assert!(
+                            matches!(result, Err("invalid-ntime")),
+                            "{height} {start:?} {time}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1237,7 +1259,10 @@ mod tests {
                 1 => input.job_id = 2,
                 2 => input.version ^= 1,
                 3 => input.time -= 1,
-                4 => input.time += 61,
+                4 => {
+                    let template = &channel.job().unwrap().template;
+                    input.time = template.max_block_time(MiningNetwork::Chipnet, input.time) + 1;
+                }
                 5 => input.extranonce = &[1],
                 _ => channel.revoke(),
             }

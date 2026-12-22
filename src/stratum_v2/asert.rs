@@ -107,6 +107,19 @@ impl Anchor {
     }
 }
 
+/// The latest header timestamp allowed on a parent whose next block uses
+/// `interval` ticks and median time past `mtp`, at local clock `now`
+/// (CHIP-2025-03 / BCHN MR !2184 / P2Pool 4315b437).
+pub fn max_block_time(interval: i64, now: u32, mtp: u32) -> u32 {
+    if interval >= SPACING {
+        return now.saturating_add(7_200);
+    }
+    if u64::from(mtp) > u64::from(now) + 720 {
+        return now.saturating_add(7_200).min(mtp.saturating_add(1));
+    }
+    now.saturating_add(720)
+}
+
 /// The proof-of-work limit on Chipnet and mainnet, 2^224 - 1
 /// (`00000000ffff…ff`), whose bits are 0x1d00ffff.
 fn pow_limit() -> BigUint {
@@ -402,5 +415,31 @@ mod tests {
                 "{interval}"
             );
         }
+    }
+
+    #[test]
+    fn max_block_time_follows_faster_blocks_activation_and_transition_floor() {
+        let now = 1_800_000_000;
+        // Before Faster Blocks (interval 600): fixed 2-hour future limit.
+        assert_eq!(max_block_time(SPACING, now, now), now + 7_200);
+        assert_eq!(max_block_time(SPACING, now, now + 5_000), now + 7_200);
+        // Active Faster Blocks (interval 60) with MTP at or below now + 720:
+        // exactly now + 720 (+/-1 s around MTP boundary).
+        assert_eq!(max_block_time(60, now, now + 719), now + 720);
+        assert_eq!(max_block_time(60, now, now + 720), now + 720);
+        // Transition floor: MTP > now + 720 allows mtp + 1, capped at now + 7200.
+        assert_eq!(max_block_time(60, now, now + 721), now + 722);
+        assert_eq!(max_block_time(60, now, now + 7_199), now + 7_200);
+        assert_eq!(max_block_time(60, now, now + 7_200), now + 7_200);
+        assert_eq!(max_block_time(60, now, now + 8_000), now + 7_200);
+        // Chipnet activation boundary: parent 332,449 -> 600 (7200 s), 332,450 -> 60 (720 s).
+        assert_eq!(
+            max_block_time(CHIPNET.interval_after(332_449), now, now),
+            now + 7_200
+        );
+        assert_eq!(
+            max_block_time(CHIPNET.interval_after(332_450), now, now),
+            now + 720
+        );
     }
 }

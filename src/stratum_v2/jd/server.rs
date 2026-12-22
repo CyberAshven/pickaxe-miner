@@ -21,17 +21,18 @@ use crate::{
         channel::VERSION_ROLLING_MASK,
         chunks::{self, Pages, Sequences, PENDING_DECLARATIONS},
         extensions::{
-            negotiation_answer, printable_ascii, requirement_refusal, setup_strings, ungranted,
-            AllocateMiningJobTokenCoinbaseOutputs, DeclareMiningJobCoinbaseSuffix,
-            DeclareMiningJobTransactions, ExtensionMessage, PayoutOutputsChunk, PayoutOutputsStale,
-            ProvideMissingTransactionsPositions, RequestExtensions, RequestPayoutOutputs,
-            RequestPayoutOutputsError, RequestPayoutOutputsSuccess, TemplateLimits,
-            VerifyPayoutOutputs, VerifyPayoutOutputsError, VerifyPayoutOutputsSuccess,
-            CORE_FIELD_MAX, DECLARE_MINING_JOB_COINBASE_SUFFIX, DECLARE_MINING_JOB_TRANSACTIONS,
-            EXACT_OUTPUTS, INVALID_MINING_JOB_TOKEN, INVALID_REQUEST, LARGE_TEMPLATES,
-            MAX_COINBASE_SCRIPT_HEAD, NEGOTIATION, PAYOUT_OUTPUTS, PAYOUT_OUTPUTS_TOO_LARGE,
-            REQUEST_EXTENSIONS, REQUEST_PAYOUT_OUTPUTS, SEQ_MAX, STALE_PAYOUT_OUTPUTS,
-            UNKNOWN_ANCHOR, VERIFY_PAYOUT_OUTPUTS, VERIFY_RATE_LIMITED,
+            format_extensions, negotiation_answer, printable_ascii, requirement_refusal,
+            setup_strings, ungranted, AllocateMiningJobTokenCoinbaseOutputs,
+            DeclareMiningJobCoinbaseSuffix, DeclareMiningJobTransactions, ExtensionMessage,
+            PayoutOutputsChunk, PayoutOutputsStale, ProvideMissingTransactionsPositions,
+            RequestExtensions, RequestPayoutOutputs, RequestPayoutOutputsError,
+            RequestPayoutOutputsSuccess, TemplateLimits, VerifyPayoutOutputs,
+            VerifyPayoutOutputsError, VerifyPayoutOutputsSuccess, CORE_FIELD_MAX,
+            DECLARE_MINING_JOB_COINBASE_SUFFIX, DECLARE_MINING_JOB_TRANSACTIONS, EXACT_OUTPUTS,
+            INVALID_MINING_JOB_TOKEN, INVALID_REQUEST, LARGE_TEMPLATES, MAX_COINBASE_SCRIPT_HEAD,
+            NEGOTIATION, PAYOUT_OUTPUTS, PAYOUT_OUTPUTS_TOO_LARGE, REQUEST_EXTENSIONS,
+            REQUEST_PAYOUT_OUTPUTS, SEQ_MAX, STALE_PAYOUT_OUTPUTS, UNKNOWN_ANCHOR,
+            VERIFY_PAYOUT_OUTPUTS, VERIFY_RATE_LIMITED,
         },
         payout::PublicPool,
         provider::NodeRpc,
@@ -496,6 +497,7 @@ pub struct DeclaratorSession {
     /// latest VerifyPayoutOutputs were answered.
     payout_tokens: VecDeque<Vec<u8>>,
     verifies: VecDeque<Instant>,
+    peer: Option<String>,
 }
 
 impl DeclaratorSession {
@@ -518,7 +520,21 @@ impl DeclaratorSession {
             bounds: None,
             payout_tokens: VecDeque::new(),
             verifies: VecDeque::new(),
+            peer: None,
         }
+    }
+
+    pub fn set_peer(&mut self, peer: String) {
+        self.peer = Some(peer);
+    }
+
+    fn peer_label(&self) -> &str {
+        self.peer.as_deref().unwrap_or("unknown")
+    }
+
+    /// Whether the client negotiated 0x4C54 (its frames may then take 16 MiB).
+    pub fn large_templates(&self) -> bool {
+        self.large_templates
     }
 
     /// Whether the client declares its templates (its frames may then take
@@ -600,13 +616,22 @@ impl DeclaratorSession {
             MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN if self.set_up => {
                 let request: AllocateMiningJobToken = binary_sv2::from_bytes(frame.payload())
                     .map_err(|_| "malformed token request")?;
-                // What: a Full-Template client that did not negotiate 0x4C54
-                // gets RequestExtensions.Error requiring it (request id 0)
-                // instead of a token, and the connection closes; the refusal
-                // is final for the connection.
-                // Why: CHIP "Serving Bitcoin Cash" rule 2 (NEG-03).
-                // Look here if: a Full-Template client gets no tokens.
-                if self.full_template && !self.large_templates {
+                // What: every Job Declaration client (Full-Template or
+                // Coinbase-Only) must negotiate 0x4C54 before allocating a
+                // token; one that does not gets RequestExtensions.Error
+                // requiring it (request id 0) and the connection closes.
+                // Why: CHIP "Serving Bitcoin Cash" rule 2 and "Backward
+                // Compatibility" rule 4 (matches P2Pool #337).
+                if !self.large_templates {
+                    let mode = if self.full_template {
+                        "Full-Template"
+                    } else {
+                        "Coinbase-Only"
+                    };
+                    eprintln!(
+                        "Warning: SV2 JD server refused {}: sent AllocateMiningJobToken ({mode}) before negotiating 0x4C54",
+                        self.peer_label()
+                    );
                     responses
                         .frames
                         .push(requirement_refusal(0, &[], |_| false, LARGE_TEMPLATES)?);
@@ -840,10 +865,17 @@ impl DeclaratorSession {
                     .ok_or("malformed extensions request")?;
                 let supported =
                     |extension| extension == PAYOUT_OUTPUTS || extension == LARGE_TEMPLATES;
-                if self.full_template
-                    && !self.large_templates
-                    && !request.requested.contains(&LARGE_TEMPLATES)
-                {
+                if !self.large_templates && !request.requested.contains(&LARGE_TEMPLATES) {
+                    let mode = if self.full_template {
+                        "Full-Template"
+                    } else {
+                        "Coinbase-Only"
+                    };
+                    eprintln!(
+                        "Warning: SV2 JD server refused {}: RequestExtensions ({mode}) did not include 0x4C54 (requested: {})",
+                        self.peer_label(),
+                        format_extensions(&request.requested)
+                    );
                     responses.frames.push(requirement_refusal(
                         request.request_id,
                         &request.requested,

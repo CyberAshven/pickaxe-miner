@@ -14,9 +14,21 @@
 //! the group it put the lane in. When a device channel closes, or the
 //! connection ends, its donation lane closes at the pool with it, and
 //! nothing more goes either way on a closed lane.
+//!
+//! The device and the pool negotiate SV2 extensions with each other through
+//! the door, which follows what was granted: a job's coinbase suffix chunks
+//! (0x4C54 0x07) and its token leaves and proofs (0x4D4D) name the pool's
+//! channel and job, so the door sends them on under the device's.
 
 use super::super::{
     channel::MAX_ACTIVE_JOBS,
+    chunks::{self, Sequences},
+    extensions::{
+        ungranted, ExtensionMessage, NewExtendedMiningJobCoinbaseSuffix, RequestExtensions,
+        RequestExtensionsSuccess, LARGE_TEMPLATES, MERGE_DISCLOSURE, NEGOTIATION,
+        NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX, REQUEST_EXTENSIONS, REQUEST_EXTENSIONS_SUCCESS,
+    },
+    merge::disclosure::{JOB_LEAVES, WIN_PROOF},
     own_donation::{charged, OwnDonation},
     payout::{effective_donation, is_donation},
     server::WorkSplit,
@@ -25,13 +37,14 @@ use super::super::{
         P2PKH_ONLY,
     },
     telemetry::{expected_hashes, ShareEvent},
-    template::{double_sha256, fold, Hash},
-    wire::mining,
+    template::{double_sha256, fold, Hash, MAX_TX_SIZE},
+    wire::{extension_frame, mining},
     work_allocation::WorkAllocation,
 };
 use crate::donation::bch::BchDonation;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
     time::Instant,
 };
 use stratum_core::{
@@ -94,6 +107,36 @@ enum Request {
     Donation { channel: u32, retried: bool },
 }
 
+/// A job as the pool sent it, kept for when the device mines its lane.
+#[derive(Clone)]
+struct Held {
+    /// The NewExtendedMiningJob's or NewMiningJob's payload.
+    payload: Vec<u8>,
+    /// The start of its coinbase suffix, when that came ahead of the job in
+    /// chunks (0x4C54 0x07); the payload has the rest.
+    ahead: Arc<[u8]>,
+    /// The payload of its JobLeaves (0x4D4D), once the pool sent it.
+    leaves: Option<Vec<u8>>,
+}
+
+impl Held {
+    /// The earliest time the pool takes on this job, when the job names one
+    /// itself; a future job takes its parent's.
+    fn ntime_start(&self, extended: bool) -> Result<Option<u32>, String> {
+        let mut bytes = self.payload.clone();
+        let start = if extended {
+            let job: NewExtendedMiningJob =
+                binary_sv2::from_bytes(&mut bytes).map_err(invalid("invalid mining job"))?;
+            job.ntime_start.into_inner()
+        } else {
+            let job: NewMiningJob =
+                binary_sv2::from_bytes(&mut bytes).map_err(invalid("invalid mining job"))?;
+            job.ntime_start.into_inner()
+        };
+        Ok(start)
+    }
+}
+
 /// One channel at the pool, as the door follows it.
 struct Lane {
     channel: u32,
@@ -104,14 +147,18 @@ struct Lane {
     prefix: Vec<u8>,
     size: usize,
     target: [u8; 32],
-    /// Future jobs by the pool's job id, as the pool sent them.
-    future: BTreeMap<u32, Vec<u8>>,
+    /// Future jobs by the pool's job id.
+    future: BTreeMap<u32, Held>,
     /// The parent in force.
     prev: Option<Vec<u8>>,
     /// The newest job on that parent: the pool's job id and the job.
-    latest: Option<(u32, Vec<u8>)>,
+    latest: Option<(u32, Held)>,
     /// The device's job ids of this lane's jobs it has, by the pool's.
     sent: BTreeMap<u32, u32>,
+    /// The pool's and the device's ids of the lane's last jobs the device
+    /// was given, oldest first: a win's proof can come after a new parent
+    /// or a switch took the job out of `sent`.
+    issued: VecDeque<(u32, u32)>,
     sequence: u32,
     pending: BTreeMap<u32, Pending>,
 }
@@ -175,6 +222,14 @@ pub(super) struct Relay {
     /// The pool's channels of this connection that closed, whose late
     /// frames go nowhere.
     closed: BTreeSet<u32>,
+    /// The extensions the device asked for, and those of them the pool
+    /// granted.
+    asked: BTreeSet<u16>,
+    granted: BTreeSet<u16>,
+    /// Coinbase suffix chunks (0x4C54 0x07) whose job has not come yet, by
+    /// the pool's channel (or group) and job id: no cap on open sequences,
+    /// stale ones are dropped (CHIP "Chunking Rules" rule 9).
+    suffixes: Sequences<(u32, u32)>,
     pub(super) noted: Noted,
 }
 
@@ -194,6 +249,7 @@ impl Lane {
             prev: None,
             latest: None,
             sent: BTreeMap::new(),
+            issued: VecDeque::new(),
             sequence: 0,
             pending: BTreeMap::new(),
         }
@@ -201,6 +257,14 @@ impl Lane {
 
     fn addressed(&self, channel: u32) -> bool {
         self.channel == channel || (self.group != 0 && self.group == channel)
+    }
+
+    /// The lane's job `pool_job`, in force or waiting for its parent.
+    fn held_mut(&mut self, pool_job: u32) -> Option<&mut Held> {
+        match &mut self.latest {
+            Some((latest, held)) if *latest == pool_job => Some(held),
+            _ => self.future.get_mut(&pool_job),
+        }
     }
 
     // A standard channel in a P2Pool group
@@ -215,13 +279,15 @@ impl Lane {
     // Look here if: a standard-channel device at the door gets no work, or
     // its shares are refused at P2Pool.
     /// This standard lane's job of the extended job `payload` sent to its
-    /// group, as the pool would send it to the lane alone.
-    fn standard_job(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
+    /// group (`ahead`: the chunks of its suffix), as the pool would send it
+    /// to the lane alone.
+    fn standard_job(&self, payload: &[u8], ahead: &[u8]) -> Result<Vec<u8>, String> {
         let mut bytes = payload.to_vec();
         let job: NewExtendedMiningJob =
             binary_sv2::from_bytes(&mut bytes).map_err(invalid("invalid mining job"))?;
         let mut coinbase = job.coinbase_tx_prefix.as_ref().to_vec();
         coinbase.extend(&self.prefix);
+        coinbase.extend(ahead);
         coinbase.extend(job.coinbase_tx_suffix.as_ref());
         let path = job
             .merkle_path
@@ -258,16 +324,29 @@ impl Relayed {
         }
     }
 
-    /// The device's job of `lane`'s job `payload`, under a new job id, with
+    // A large coinbase through the door
+    // What: a job whose coinbase suffix is over 65,535 bytes goes to the
+    // device as the pool sent it: chunks (0x4C54 0x07), then the job with
+    // the rest, all under the device's channel and the door's job id. The
+    // pool's chunks are kept with the job, so a device that moves to the
+    // lane later gets them too, and one that mines the other lane gets none.
+    // The job's token leaves (0x4D4D) follow it the same way.
+    // Why: CHIP-2026-12, "0x07 NewExtendedMiningJob.CoinbaseSuffix" rule 1:
+    // chunks go by (channel, job id), and the door changes both. Chunks
+    // passed on as they came named a job the device never got, so it hashed
+    // a coinbase without them.
+    // Look here if: a device's shares are refused once P2Pool pays many
+    // miners in one coinbase, or it gets chunks or leaves of an unknown job.
+    /// The device's frames of `lane`'s job `held`, under a new job id, with
     /// the pool's extranonce prefix (and any padding) in the coinbase part;
     /// a future job when `future`.
     fn job_out(
         &mut self,
         down: u32,
         donation: bool,
-        payload: &[u8],
+        held: &Held,
         future: bool,
-    ) -> Result<SerializedFrame, String> {
+    ) -> Result<Vec<Out>, String> {
         let (prefix, pad, target) = {
             let lane = self.lane(donation).ok_or("unknown lane")?;
             let pad = self
@@ -277,7 +356,8 @@ impl Relayed {
         };
         self.next_job = self.next_job.wrapping_add(1).max(1);
         let job_id = self.next_job;
-        let mut bytes = payload.to_vec();
+        let mut out = Vec::new();
+        let mut bytes = held.payload.clone();
         let (frame, pool_job) = match self.extranonce {
             Some(_) => {
                 let mut job: NewExtendedMiningJob =
@@ -290,6 +370,20 @@ impl Relayed {
                     .as_slice()
                     .try_into()
                     .map_err(invalid("invalid coinbase"))?;
+                let suffix = [&held.ahead[..], job.coinbase_tx_suffix.as_ref()].concat();
+                let (chunks, tail) =
+                    chunks::split(&suffix, NewExtendedMiningJobCoinbaseSuffix::HEAD);
+                for chunk in chunks {
+                    out.push(Out::Down(
+                        NewExtendedMiningJobCoinbaseSuffix {
+                            channel_id: down,
+                            job_id,
+                            chunk: chunk.to_vec(),
+                        }
+                        .frame()?,
+                    ));
+                }
+                job.coinbase_tx_suffix = tail.try_into().map_err(invalid("invalid coinbase"))?;
                 job.channel_id = down;
                 job.job_id = job_id;
                 if future {
@@ -318,20 +412,56 @@ impl Relayed {
             while lane.sent.len() > 2 * MAX_ACTIVE_JOBS {
                 lane.sent.pop_first();
             }
+            lane.issued.push_back((pool_job, job_id));
+            while lane.issued.len() > 2 * MAX_ACTIVE_JOBS {
+                lane.issued.pop_front();
+            }
         }
-        Ok(frame)
+        out.push(Out::Down(frame));
+        if let Some(leaves) = &held.leaves {
+            out.push(Self::disclosure_out(down, JOB_LEAVES, leaves, job_id)?);
+        }
+        Ok(out)
     }
 
-    /// The parent `payload` for the device's job `job_id`.
-    fn prev_out(down: u32, payload: &[u8], job_id: u32) -> Result<SerializedFrame, String> {
+    /// The pool's 0x4D4D message `payload` for the device's job `job_id`:
+    /// both kinds start with the channel and the job id.
+    fn disclosure_out(down: u32, kind: u8, payload: &[u8], job_id: u32) -> Result<Out, String> {
+        let rest = payload.get(8..).ok_or("malformed merge disclosure")?;
+        let bytes = [&down.to_le_bytes()[..], &job_id.to_le_bytes(), rest].concat();
+        Ok(Out::Down(extension_frame(
+            MERGE_DISCLOSURE,
+            kind,
+            true,
+            &bytes,
+        )?))
+    }
+
+    /// The parent `payload` for the device's job `job_id`, whose times start
+    /// at `start` at the earliest.
+    fn prev_out(
+        down: u32,
+        payload: &[u8],
+        job_id: u32,
+        start: Option<u32>,
+    ) -> Result<SerializedFrame, String> {
         let mut bytes = payload.to_vec();
         let mut prev: SetNewPrevHash =
             binary_sv2::from_bytes(&mut bytes).map_err(invalid("invalid job activation"))?;
         prev.channel_id = down;
         prev.job_id = job_id;
+        prev.ntime_start = prev.ntime_start.max(start.unwrap_or(0));
         mining(Mining::SetNewPrevHash(prev))
     }
 
+    // A job keeps its start time through a switch
+    // What: the parent sent with a lane's newest job starts at the later of
+    // the pool's parent and that job's own `ntime_start`.
+    // Why: a switch sends the job again as a future job, which carries no
+    // time of its own. The device then started at the parent's time, older
+    // than the job's, and P2Pool refused its shares as `invalid-ntime`.
+    // Look here if: shares are refused as `invalid-ntime` after a device
+    // moves between its own work and the donation's.
     /// The device moves to the lane it now mines (`on_donation`): that
     /// lane's target, its newest job as a future job and its parent, which
     /// drops the other lane's work; nothing until the lane has both.
@@ -345,18 +475,21 @@ impl Relayed {
         };
         lane.sent.clear();
         let target = lane.target;
+        let start = job.ntime_start(self.extranonce.is_some())?;
         self.jobs.clear();
         let set = mining(Mining::SetTarget(SetTarget {
             channel_id: down,
             target: (&target).into(),
         }))?;
-        let job_frame = self.job_out(down, donation, &job, true)?;
-        let job_id = self.next_job;
-        Ok(vec![
-            Out::Down(set),
-            Out::Down(job_frame),
-            Out::Down(Self::prev_out(down, &prev, job_id)?),
-        ])
+        let mut out = vec![Out::Down(set)];
+        out.extend(self.job_out(down, donation, &job, true)?);
+        out.push(Out::Down(Self::prev_out(
+            down,
+            &prev,
+            self.next_job,
+            start,
+        )?));
+        Ok(out)
     }
 }
 
@@ -380,8 +513,17 @@ impl Relay {
             own: OwnDonation::default(),
             named: false,
             closed: BTreeSet::new(),
+            asked: BTreeSet::new(),
+            granted: BTreeSet::new(),
+            suffixes: Sequences::new(None),
             noted: Noted::default(),
         }
+    }
+
+    /// Whether the pool granted the device 0x4C54: both links then take
+    /// frames up to the full U24 payload.
+    pub(super) fn large(&self) -> bool {
+        self.granted.contains(&LARGE_TEMPLATES)
     }
 
     fn request_id(&mut self) -> u32 {
@@ -395,6 +537,7 @@ impl Relay {
             self.closed.pop_first();
         }
         self.closed.insert(channel);
+        self.suffixes.forget(|(keyed, _)| *keyed == channel);
     }
 
     /// Closes the pool's channel `channel` for `reason`.
@@ -505,7 +648,22 @@ impl Relay {
     /// One frame from the device.
     pub(super) fn device_frame(&mut self, mut frame: SerializedFrame) -> Result<Vec<Out>, String> {
         let header = frame.header();
-        if header.ext_type_without_channel_msg() != 0 {
+        let extension = header.ext_type_without_channel_msg();
+        if extension != 0 {
+            if extension == NEGOTIATION
+                && header.msg_type() == REQUEST_EXTENSIONS
+                && !header.channel_msg()
+            {
+                let request = RequestExtensions::decode(frame.payload())
+                    .ok_or("malformed extensions request")?;
+                self.asked.extend(request.requested);
+            } else if extension == LARGE_TEMPLATES
+                || ungranted(extension, |extension| self.granted.contains(&extension))
+            {
+                // A device's only 0x4C54 message is a custom job's outputs
+                // (0x06), and the door takes no custom jobs.
+                return Err("unexpected device extension message".into());
+            }
             return Ok(vec![Out::Up(frame)]);
         }
         let kind = header.msg_type();
@@ -893,6 +1051,112 @@ impl Relay {
         Ok(Vec::new())
     }
 
+    // The pool's extension frames
+    // What: what the pool grants of the device's own request is noted as it
+    // passes. A frame of 0x4C54, 0x5052 or 0x4D4D that was not granted, a
+    // 0x4C54 message other than a suffix chunk, one without the channel bit,
+    // and a chunk that breaks the chunking rules end the connection. A chunk
+    // is kept until its job comes (`pool_frame`) and drops the unfinished
+    // chunks of the channel's other jobs; JobLeaves and WinProof go to the
+    // device under its own channel and job id. Frames on a closed lane, or
+    // on a channel the door does not know, go nowhere.
+    // Why: CHIP-2026-12, "Handshake Rules" rule 5 and "Chunking Rules" rules
+    // 1, 5, 6 and 9.
+    // Look here if: a device at the door is closed on an extension frame.
+    /// One extension frame from the pool.
+    fn pool_extension(&mut self, mut frame: SerializedFrame) -> Result<Vec<Out>, String> {
+        let header = frame.header();
+        let extension = header.ext_type_without_channel_msg();
+        let (kind, channel_message) = (header.msg_type(), header.channel_msg());
+        if extension == NEGOTIATION {
+            if kind == REQUEST_EXTENSIONS_SUCCESS && !channel_message {
+                let success = RequestExtensionsSuccess::decode(frame.payload())
+                    .ok_or("malformed RequestExtensions.Success")?;
+                self.granted.extend(
+                    success
+                        .supported
+                        .iter()
+                        .filter(|id| self.asked.contains(id)),
+                );
+            }
+            return Ok(vec![Out::Down(frame)]);
+        }
+        if ungranted(extension, |extension| self.granted.contains(&extension)) {
+            return Err("the pool sent a frame of an extension it did not grant".into());
+        }
+        if channel_message
+            && frame
+                .payload()
+                .first_chunk::<4>()
+                .is_some_and(|id| self.closed.contains(&u32::from_le_bytes(*id)))
+        {
+            return Ok(Vec::new());
+        }
+        match extension {
+            LARGE_TEMPLATES => {
+                if kind != NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX || !channel_message {
+                    return Err("the pool sent an unexpected large template message".into());
+                }
+                let chunk = NewExtendedMiningJobCoinbaseSuffix::decode(frame.payload())
+                    .ok_or("malformed NewExtendedMiningJob.CoinbaseSuffix")?;
+                let (channel, job) = (chunk.channel_id, chunk.job_id);
+                if !self.addressed(channel).is_empty() {
+                    self.suffixes
+                        .drop_where(|(keyed, other)| *keyed == channel && *other != job);
+                    self.suffixes
+                        .chunk((channel, job), &chunk.chunk, MAX_TX_SIZE, 0)
+                        .map_err(|error| format!("the pool sent {error}"))?;
+                }
+                Ok(Vec::new())
+            }
+            MERGE_DISCLOSURE => self.disclosure(kind, frame.payload()),
+            _ => Ok(vec![Out::Down(frame)]),
+        }
+    }
+
+    /// The pool's JobLeaves or WinProof `payload` for the device: a job's
+    /// leaves are kept with the job and sent when the device has it, a win's
+    /// proof goes under the id the device mined the job by.
+    fn disclosure(&mut self, kind: u8, payload: &[u8]) -> Result<Vec<Out>, String> {
+        let word = |at: usize| {
+            payload
+                .get(at..)
+                .and_then(|bytes| bytes.first_chunk::<4>())
+                .map(|bytes| u32::from_le_bytes(*bytes))
+                .ok_or("malformed merge disclosure")
+        };
+        let (channel, pool_job) = (word(0)?, word(4)?);
+        let mut out = Vec::new();
+        for (down, donation) in self.addressed(channel) {
+            let Some(relayed) = self.channels.get_mut(&down) else {
+                continue;
+            };
+            let current = donation == relayed.on_donation;
+            let Some(lane) = relayed.lane_mut(donation) else {
+                continue;
+            };
+            let job_id = match kind {
+                JOB_LEAVES => {
+                    if let Some(held) = lane.held_mut(pool_job) {
+                        held.leaves = Some(payload.to_vec());
+                    }
+                    lane.sent.get(&pool_job).copied().filter(|_| current)
+                }
+                WIN_PROOF => lane
+                    .issued
+                    .iter()
+                    .rev()
+                    .find(|(job, _)| *job == pool_job)
+                    .map(|(_, job_id)| *job_id),
+                _ => None,
+            };
+            if let Some(job_id) = job_id {
+                out.push(Relayed::disclosure_out(down, kind, payload, job_id)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// One frame from the pool, at `unix` seconds.
     pub(super) fn pool_frame(
         &mut self,
@@ -901,7 +1165,7 @@ impl Relay {
     ) -> Result<Vec<Out>, String> {
         let header = frame.header();
         if header.ext_type_without_channel_msg() != 0 {
-            return Ok(vec![Out::Down(frame)]);
+            return self.pool_extension(frame);
         }
         let kind = header.msg_type();
         let channel_message = header.channel_msg();
@@ -1094,14 +1358,29 @@ impl Relay {
             }
             MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB | MESSAGE_TYPE_NEW_MINING_JOB => {
                 let extended = kind == MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB;
-                let (channel, pool_job, future) = if extended {
+                // `core`: the coinbase bytes the job itself carries.
+                let (channel, pool_job, future, core) = if extended {
                     let job: NewExtendedMiningJob = binary_sv2::from_bytes(&mut bytes)
                         .map_err(invalid("invalid mining job"))?;
-                    (job.channel_id, job.job_id, job.is_future())
+                    let core = job.coinbase_tx_prefix.as_ref().len()
+                        + job.coinbase_tx_suffix.as_ref().len();
+                    (job.channel_id, job.job_id, job.is_future(), core)
                 } else {
                     let job: NewMiningJob = binary_sv2::from_bytes(&mut bytes)
                         .map_err(invalid("invalid mining job"))?;
-                    (job.channel_id, job.job_id, job.is_future())
+                    (job.channel_id, job.job_id, job.is_future(), 0)
+                };
+                // The job ends its own chunks and drops those of the
+                // channel's other jobs.
+                let ahead: Arc<[u8]> = if extended {
+                    self.suffixes
+                        .drop_where(|(keyed, job)| *keyed == channel && *job != pool_job);
+                    self.suffixes
+                        .end((channel, pool_job), &[], MAX_TX_SIZE)
+                        .map_err(|error| format!("the pool sent {error}"))?
+                        .into()
+                } else {
+                    Arc::default()
                 };
                 let lanes = self.addressed(channel);
                 if lanes.is_empty() {
@@ -1115,13 +1394,24 @@ impl Relay {
                     let Some(lane) = relayed.lane_mut(donation) else {
                         continue;
                     };
+                    // The whole coinbase, a standard channel's extranonce
+                    // being its prefix.
+                    let extranonce = lane.prefix.len() + if standard { 0 } else { lane.size };
+                    if (core + ahead.len() + extranonce) as u64 > MAX_TX_SIZE {
+                        return Err("the pool sent a coinbase over the size limit".into());
+                    }
                     // An extended channel takes extended jobs; a standard
                     // one standard jobs, and its own of each extended job
                     // its group is sent.
-                    let job = match (standard, extended) {
-                        (true, true) => lane.standard_job(&payload)?,
-                        (false, true) | (true, false) => payload.clone(),
+                    let (payload, ahead) = match (standard, extended) {
+                        (true, true) => (lane.standard_job(&payload, &ahead)?, Arc::default()),
+                        (false, true) | (true, false) => (payload.clone(), ahead.clone()),
                         (false, false) => continue,
+                    };
+                    let job = Held {
+                        payload,
+                        ahead,
+                        leaves: None,
                     };
                     if future {
                         lane.future.insert(pool_job, job.clone());
@@ -1132,7 +1422,7 @@ impl Relay {
                         lane.latest = Some((pool_job, job.clone()));
                     }
                     if donation == relayed.on_donation {
-                        out.push(Out::Down(relayed.job_out(down, donation, &job, false)?));
+                        out.extend(relayed.job_out(down, donation, &job, false)?);
                     }
                 }
             }
@@ -1140,6 +1430,7 @@ impl Relay {
                 let prev: SetNewPrevHash = binary_sv2::from_bytes(&mut bytes)
                     .map_err(invalid("invalid job activation"))?;
                 let (channel, pool_job) = (prev.channel_id, prev.job_id);
+                self.suffixes.drop_where(|(keyed, _)| *keyed == channel);
                 let lanes = self.addressed(channel);
                 if lanes.is_empty() {
                     return Ok(vec![Out::Down(frame)]);
@@ -1166,7 +1457,7 @@ impl Relay {
                     let job_id = match sent {
                         Some(job_id) => job_id,
                         None => {
-                            out.push(Out::Down(relayed.job_out(down, donation, &job, true)?));
+                            out.extend(relayed.job_out(down, donation, &job, true)?);
                             relayed.next_job
                         }
                     };
@@ -1175,7 +1466,7 @@ impl Relay {
                     if let Some(lane) = relayed.lane_mut(donation) {
                         lane.sent.retain(|job, _| *job == pool_job);
                     }
-                    out.push(Out::Down(Relayed::prev_out(down, &payload, job_id)?));
+                    out.push(Out::Down(Relayed::prev_out(down, &payload, job_id, None)?));
                 }
             }
             MESSAGE_TYPE_SET_TARGET => {
@@ -2110,6 +2401,101 @@ mod tests {
         job_id
     }
 
+    /// `frame`'s job as one on the parent in force whose times start at
+    /// `start`.
+    fn starting(mut frame: SerializedFrame, start: u32) -> SerializedFrame {
+        if frame.header().msg_type() == MESSAGE_TYPE_NEW_MINING_JOB {
+            let mut job: NewMiningJob = binary_sv2::from_bytes(frame.payload()).unwrap();
+            job.ntime_start = Sv2Option::new(Some(start));
+            return mining(Mining::NewMiningJob(job)).unwrap();
+        }
+        let mut job: NewExtendedMiningJob = binary_sv2::from_bytes(frame.payload()).unwrap();
+        job.ntime_start = Sv2Option::new(Some(start));
+        mining(Mining::NewExtendedMiningJob(job)).unwrap()
+    }
+
+    /// The job id and start time of the parent the device got.
+    fn parent_start(mut frame: SerializedFrame) -> (u32, u32) {
+        let prev: SetNewPrevHash = binary_sv2::from_bytes(frame.payload()).unwrap();
+        (prev.job_id, prev.ntime_start)
+    }
+
+    // A switch never starts a device before its job's own time
+    // What: the donation lane's newest job starts one second before, at or
+    // one second after its parent, or is the parent's own future job. The
+    // device is moved to it: the parent it gets starts at the later of the
+    // two, on an extended and on a standard channel, whether the pool sends
+    // that one its own jobs or its group's. A parent activating a future
+    // job, on the lane the device mines, passes with its time unchanged.
+    // Look here if: P2Pool refuses shares as `invalid-ntime` after a switch.
+    #[test]
+    fn a_switch_keeps_the_jobs_own_start_time() {
+        const PARENT: u32 = 1_700_000_000;
+        for (own, expected) in [
+            (None, PARENT),
+            (Some(PARENT - 1), PARENT),
+            (Some(PARENT), PARENT),
+            (Some(PARENT + 1), PARENT + 1),
+        ] {
+            // An extended channel.
+            let mut relay = relay("100");
+            open_device(&mut relay, 1, &miner(2), 5);
+            let (up, _) = split(relay.tick(Instant::now()).unwrap());
+            let (request, _, _) = opened(up.into_iter().next().unwrap());
+            relay
+                .pool_frame(success(request, 6, 8, &[6; 4]), T)
+                .unwrap();
+            relay.pool_frame(job(6, 3, &[2; 8]), T).unwrap();
+            relay.pool_frame(prev(6, 3), T).unwrap();
+            if let Some(start) = own {
+                let newer = starting(job(6, 4, &[2; 8]), start);
+                relay.pool_frame(newer, T).unwrap();
+            }
+            let (_, down) = split(relay.tick(Instant::now()).unwrap());
+            assert_eq!(down.len(), 3, "target, job, parent");
+            let (_, job_id, _) = device_job(down[1].clone());
+            assert_eq!(parent_start(down[2].clone()), (job_id, expected), "{own:?}");
+            // On the lane it mines, a new parent keeps its own time.
+            relay.pool_frame(job(6, 5, &[2; 8]), T).unwrap();
+            let (_, down) = split(relay.pool_frame(prev(6, 5), T).unwrap());
+            assert_eq!(parent_start(down[0].clone()).1, PARENT);
+
+            // A standard channel, with its own jobs or its group's.
+            for grouped in [false, true] {
+                let group = if grouped { 9 } else { 0 };
+                let mut relay = relay_at("100");
+                let (up, _) = split(relay.device_frame(open_standard(1, &miner(2))).unwrap());
+                let (request, _) = opened_standard(up.into_iter().next().unwrap());
+                relay
+                    .pool_frame(standard_success(request, 5, group, &[5; 8]), T)
+                    .unwrap();
+                standard_work(&mut relay, grouped, &[(5, &[5; 8])], 1, &[1; 8]);
+                let (up, _) = split(relay.tick(Instant::now()).unwrap());
+                let (request, _) = opened_standard(up.into_iter().next().unwrap());
+                relay
+                    .pool_frame(standard_success(request, 6, group, &[6; 8]), T)
+                    .unwrap();
+                standard_work(&mut relay, grouped, &[(6, &[6; 8])], 3, &[2; 8]);
+                if let Some(start) = own {
+                    let newer = if grouped {
+                        group_job(9, 4, &[2; 8])
+                    } else {
+                        standard_job(6, 4, root(&[2; 8], &[6; 8]))
+                    };
+                    relay.pool_frame(starting(newer, start), T).unwrap();
+                }
+                let (_, down) = split(relay.tick(Instant::now()).unwrap());
+                assert_eq!(down.len(), 3, "target, job, parent");
+                let (_, job_id, _, _) = device_standard_job(down[1].clone());
+                assert_eq!(
+                    parent_start(down[2].clone()),
+                    (job_id, expected),
+                    "{own:?}, grouped: {grouped}"
+                );
+            }
+        }
+    }
+
     // A donation lane closes with its device channel
     // What: the device closes its channel while mining the donation: both
     // its channel and its donation lane close at P2Pool, and nothing more
@@ -2312,5 +2698,281 @@ mod tests {
         let error: OpenMiningChannelError = binary_sv2::from_bytes(down[0].payload()).unwrap();
         assert_eq!(error.request_id, 3);
         assert_eq!(error.error_code.as_ref(), b"share-address-required");
+    }
+
+    /// The device asks for `asked` and the pool grants `granted`, through
+    /// the door unchanged.
+    fn negotiate(relay: &mut Relay, asked: &[u16], granted: &[u16]) {
+        let request = RequestExtensions {
+            request_id: 4,
+            requested: asked.to_vec(),
+        };
+        let (mut up, _) = split(relay.device_frame(request.frame().unwrap()).unwrap());
+        assert_eq!(RequestExtensions::decode(up[0].payload()), Some(request));
+        let success = RequestExtensionsSuccess {
+            request_id: 4,
+            supported: granted.to_vec(),
+        };
+        let (_, mut down) = split(relay.pool_frame(success.frame().unwrap(), T).unwrap());
+        assert_eq!(
+            RequestExtensionsSuccess::decode(down[0].payload()),
+            Some(success)
+        );
+    }
+
+    fn chunk(channel_id: u32, job_id: u32, bytes: &[u8]) -> SerializedFrame {
+        NewExtendedMiningJobCoinbaseSuffix {
+            channel_id,
+            job_id,
+            chunk: bytes.to_vec(),
+        }
+        .frame()
+        .unwrap()
+    }
+
+    /// `size` suffix bytes, each run its own.
+    fn suffix(size: usize) -> Vec<u8> {
+        (0..size).map(|at| (at % 251) as u8).collect()
+    }
+
+    /// A future extended job whose suffix is `suffix`, as a pool sends it:
+    /// the chunks, then the job.
+    fn large_job(channel_id: u32, job_id: u32, suffix: &[u8]) -> Vec<SerializedFrame> {
+        let (chunks, tail) = chunks::split(suffix, NewExtendedMiningJobCoinbaseSuffix::HEAD);
+        let mut frames: Vec<_> = chunks
+            .into_iter()
+            .map(|bytes| chunk(channel_id, job_id, bytes))
+            .collect();
+        let mut core = job(channel_id, job_id, &[1; 8]);
+        let mut core: NewExtendedMiningJob = binary_sv2::from_bytes(core.payload()).unwrap();
+        core.coinbase_tx_suffix = tail.try_into().unwrap();
+        frames.push(frame(Mining::NewExtendedMiningJob(core)));
+        frames
+    }
+
+    /// What the device gets of `frames` from the pool.
+    fn relayed(relay: &mut Relay, frames: Vec<SerializedFrame>) -> Vec<SerializedFrame> {
+        frames
+            .into_iter()
+            .flat_map(|frame| split(relay.pool_frame(frame, T).unwrap()).1)
+            .collect()
+    }
+
+    /// The job the device got in `frames`, chunks first: its id, the chunks
+    /// and the whole suffix, all on the device's channel `channel`.
+    fn device_large_job(frames: &[SerializedFrame], channel: u32) -> (u32, usize, Vec<u8>) {
+        let (last, chunks) = frames.split_last().unwrap();
+        let mut last = last.clone();
+        let job: NewExtendedMiningJob = binary_sv2::from_bytes(last.payload()).unwrap();
+        assert_eq!(job.channel_id, channel);
+        let mut whole = Vec::new();
+        for frame in chunks {
+            let mut frame = frame.clone();
+            assert_eq!(frame.header().ext_type(), 0xCC54);
+            let chunk = NewExtendedMiningJobCoinbaseSuffix::decode(frame.payload()).unwrap();
+            assert_eq!((chunk.channel_id, chunk.job_id), (channel, job.job_id));
+            whole.extend(chunk.chunk);
+        }
+        whole.extend(job.coinbase_tx_suffix.as_ref());
+        (job.job_id, chunks.len(), whole)
+    }
+
+    /// Opens the donation lane beside the device's only channel as the
+    /// pool's channel `channel`, with no job yet.
+    fn open_idle_donation(relay: &mut Relay, channel: u32) {
+        let (up, _) = split(relay.tick(Instant::now()).unwrap());
+        let (request, _, _) = opened(up.into_iter().next().unwrap());
+        relay
+            .pool_frame(success(request, channel, 8, &[channel as u8; 4]), T)
+            .unwrap();
+    }
+
+    // A large coinbase through the door
+    // What: a job whose suffix is 65,535 bytes reaches the device with no
+    // chunk and one of 65,536 with one, whole, under the device's channel
+    // and the door's job id; its share goes back under the pool's. Chunks of
+    // the donation lane's job stay at the door while the device mines its
+    // own lane, and come with the job when it moves there.
+    // Look here if: `job_out`, `pool_extension` or the chunk rules change
+    // (CHIP conformance CB-01, CB-02).
+    #[test]
+    fn a_large_coinbase_reaches_the_device_whole_under_its_own_job() {
+        let mut relay = relay("100");
+        negotiate(&mut relay, &[LARGE_TEMPLATES], &[LARGE_TEMPLATES]);
+        assert!(relay.large());
+        open_device(&mut relay, 1, &miner(2), 5);
+        for (pool_job, size, chunks) in [(12, 65_535, 0), (13, 65_536, 1), (14, 900_000, 1)] {
+            let down = relayed(&mut relay, large_job(5, pool_job, &suffix(size)));
+            let (job_id, count, whole) = device_large_job(&down, 5);
+            assert_eq!((count, whole == suffix(size)), (chunks, true), "{size}");
+            assert_ne!(job_id, pool_job);
+            let down = relayed(&mut relay, vec![prev(5, pool_job)]);
+            assert_eq!(device_prev(down[0].clone()), (5, job_id));
+            let (up, _) = split(relay.device_frame(share(5, 9, job_id)).unwrap());
+            assert_eq!(pool_share(up[0].clone()).2, pool_job);
+        }
+        open_idle_donation(&mut relay, 6);
+        let mut donation = large_job(6, 8, &suffix(70_000));
+        donation.push(prev(6, 8));
+        assert!(relayed(&mut relay, donation).is_empty(), "the door's");
+        let (_, down) = split(relay.tick(Instant::now()).unwrap());
+        assert_eq!(down.len(), 4, "target, chunk, job, parent");
+        let (job_id, _, whole) = device_large_job(&down[1..3], 5);
+        assert_eq!(whole, suffix(70_000));
+        assert_eq!(device_prev(down[3].clone()), (5, job_id));
+    }
+
+    // What: a standard channel in a group gets the merkle root of the whole
+    // coinbase, the group job's chunks included.
+    #[test]
+    fn a_standard_channel_hashes_a_group_jobs_chunks() {
+        let mut relay = relay("0");
+        negotiate(&mut relay, &[LARGE_TEMPLATES], &[LARGE_TEMPLATES]);
+        let (up, _) = split(relay.device_frame(open_standard(1, &miner(2))).unwrap());
+        let (request, _) = opened_standard(up.into_iter().next().unwrap());
+        relay
+            .pool_frame(standard_success(request, 5, 9, &[5; 8]), T)
+            .unwrap();
+        let down = relayed(&mut relay, large_job(9, 1, &suffix(65_536)));
+        assert_eq!(down.len(), 1, "no chunk for a standard channel");
+        let (_, _, merkle_root, _) = device_standard_job(down[0].clone());
+        let coinbase = [&[1u8; 8][..], &[5; 8], &suffix(65_536)].concat();
+        assert_eq!(merkle_root, double_sha256(&coinbase));
+    }
+
+    // What: another job of the channel, or a new parent, drops the chunks
+    // of a job that never came (CHIP "Chunking Rules" rule 9): the later job
+    // is its own suffix alone. A channel id the pool gives again starts over.
+    #[test]
+    fn stale_chunks_are_dropped() {
+        let mut relay = relay("0");
+        negotiate(&mut relay, &[LARGE_TEMPLATES], &[LARGE_TEMPLATES]);
+        open_device(&mut relay, 1, &miner(2), 5);
+        let core = |job| large_job(5, job, &suffix(10));
+        let own = |down: &[SerializedFrame]| device_large_job(down, 5).2 == suffix(10);
+        relayed(&mut relay, vec![chunk(5, 2, &[9; 100])]);
+        assert!(own(&relayed(&mut relay, core(3))), "another job");
+        assert!(own(&relayed(&mut relay, core(2))), "its chunks are gone");
+        relayed(
+            &mut relay,
+            vec![chunk(5, 4, &[9; 100]), chunk(5, 6, &[9; 100])],
+        );
+        assert!(own(&relayed(&mut relay, core(4))), "a chunk of another job");
+        relayed(&mut relay, vec![chunk(5, 7, &[9; 100]), prev(5, 4)]);
+        assert!(own(&relayed(&mut relay, core(7))), "a new parent");
+        // A closed channel's chunks go nowhere, and its ids start over.
+        relay
+            .device_frame(frame(Mining::CloseChannel(CloseChannel {
+                channel_id: 5,
+                reason_code: "bye".try_into().unwrap(),
+            })))
+            .unwrap();
+        assert!(relayed(&mut relay, vec![chunk(5, 1, &[9; 100])]).is_empty());
+        open_device(&mut relay, 2, &miner(2), 5);
+        let down = relayed(&mut relay, large_job(5, 2, &suffix(65_536)));
+        assert_eq!(device_large_job(&down, 5).2, suffix(65_536));
+    }
+
+    // What: a whole coinbase of the size limit passes and one byte more
+    // ends the connection; so do an empty chunk, a chunk after its job, one
+    // without the channel bit, another 0x4C54 message, a frame of an
+    // extension the pool did not grant (or the device did not ask for), and
+    // a device's own 0x4C54 message.
+    // Look here if: the rules of CHIP "Handshake Rules" 5 or "Chunking
+    // Rules" 1, 5 and 6 change.
+    #[test]
+    fn frames_that_break_the_extensions_rules_end_the_connection() {
+        let ready = |asked: &[u16], granted: &[u16]| {
+            let mut relay = relay("0");
+            negotiate(&mut relay, asked, granted);
+            open_device(&mut relay, 1, &miner(2), 5);
+            relay
+        };
+        let large = || ready(&[LARGE_TEMPLATES], &[LARGE_TEMPLATES]);
+        // The job's own 8 bytes, the pool's 4-byte prefix and 8 miner bytes.
+        let most = MAX_TX_SIZE as usize - 8 - 4 - 8;
+        assert!(!relayed(&mut large(), large_job(5, 2, &suffix(most))).is_empty());
+        let mut over = large_job(5, 2, &suffix(most + 1));
+        let mut relay = large();
+        let last = over.pop().unwrap();
+        relayed(&mut relay, over);
+        assert!(relay.pool_frame(last, T).is_err());
+        let raw = |kind, channel, payload: &[u8]| {
+            extension_frame(LARGE_TEMPLATES, kind, channel, payload).unwrap()
+        };
+        let suffix_kind = NEW_EXTENDED_MINING_JOB_COINBASE_SUFFIX;
+        let mut good = chunk(5, 2, &[1]);
+        let good = good.payload().to_vec();
+        assert!(large().pool_frame(raw(suffix_kind, true, &good), T).is_ok());
+        for bad in [
+            raw(suffix_kind, true, &[5, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]),
+            raw(suffix_kind, true, &good[..good.len() - 1]),
+            raw(suffix_kind, false, &good),
+            raw(0x06, true, &good),
+            chunk(5, 1, &[1]),
+            extension_frame(MERGE_DISCLOSURE, WIN_PROOF, true, &[0; 8]).unwrap(),
+        ] {
+            assert!(large().pool_frame(bad, T).is_err());
+        }
+        for (asked, granted) in [(&[LARGE_TEMPLATES][..], &[][..]), (&[], &[LARGE_TEMPLATES])] {
+            let mut relay = ready(asked, granted);
+            assert!(!relay.large());
+            assert!(relay.pool_frame(chunk(5, 2, &[1]), T).is_err());
+        }
+        assert!(large().device_frame(raw(0x06, true, &good)).is_err());
+        assert!(large()
+            .device_frame(extension_frame(MERGE_DISCLOSURE, 0, true, &good).unwrap())
+            .is_err());
+        // An extension the CHIP does not name passes, as before.
+        let other = extension_frame(0x0777, 0, false, &[1]).unwrap();
+        assert_eq!(split(large().pool_frame(other, T).unwrap()).1.len(), 1);
+    }
+
+    // What: a job's token leaves reach the device under its own channel and
+    // job id, right after the job; the donation lane's only once the device
+    // mines that lane, between its job and parent. A win's proof names the
+    // job the device mined, even after a new parent; a proof for a job it
+    // never had goes nowhere.
+    // Look here if: a device at the door cannot match leaves to its jobs.
+    #[test]
+    fn token_leaves_and_proofs_name_the_devices_job() {
+        let disclosed = |kind, channel: u32, job: u32| {
+            let bytes = [&channel.to_le_bytes()[..], &job.to_le_bytes(), &[7; 40]].concat();
+            extension_frame(MERGE_DISCLOSURE, kind, true, &bytes).unwrap()
+        };
+        let named = |frame: &SerializedFrame| {
+            let mut frame = frame.clone();
+            assert_eq!(frame.header().ext_type(), 0xCD4D);
+            let payload = frame.payload();
+            assert_eq!(payload[8..], [7; 40]);
+            let word = |at: usize| u32::from_le_bytes(payload[at..at + 4].try_into().unwrap());
+            (word(0), word(4))
+        };
+        let mut relay = relay("100");
+        negotiate(&mut relay, &[MERGE_DISCLOSURE], &[MERGE_DISCLOSURE]);
+        let first = open_device(&mut relay, 1, &miner(2), 5);
+        let down = relayed(&mut relay, vec![disclosed(JOB_LEAVES, 5, 1)]);
+        assert_eq!(named(&down[0]), (5, first));
+        let down = relayed(&mut relay, vec![job(5, 2, &[1; 8]), prev(5, 2)]);
+        let (_, second, _) = device_job(down[0].clone());
+        let proofs = vec![
+            disclosed(WIN_PROOF, 5, 1),
+            disclosed(WIN_PROOF, 5, 2),
+            disclosed(WIN_PROOF, 5, 99),
+        ];
+        let down = relayed(&mut relay, proofs);
+        let names: Vec<_> = down.iter().map(named).collect();
+        assert_eq!(names, vec![(5, first), (5, second)]);
+        open_idle_donation(&mut relay, 6);
+        let donation = vec![job(6, 8, &[2; 8]), disclosed(JOB_LEAVES, 6, 8), prev(6, 8)];
+        assert!(relayed(&mut relay, donation).is_empty(), "the door's");
+        let (_, down) = split(relay.tick(Instant::now()).unwrap());
+        assert_eq!(down.len(), 4, "target, job, leaves, parent");
+        let (_, moved, _) = device_job(down[1].clone());
+        assert_eq!(named(&down[2]), (5, moved));
+        assert_eq!(device_prev(down[3].clone()), (5, moved));
+        // A malformed one closes.
+        let short = extension_frame(MERGE_DISCLOSURE, JOB_LEAVES, true, &[5, 0, 0, 0, 1]).unwrap();
+        assert!(relay.pool_frame(short, T).is_err());
     }
 }

@@ -14,6 +14,7 @@ pub mod plan;
 pub mod policy;
 pub mod server;
 pub mod token;
+pub mod verify;
 
 use super::template::Hash;
 use std::time::Duration;

@@ -125,6 +125,12 @@ pub struct ServerOptions {
     /// Declaration); `None` mines the pool's own jobs.
     pub job_declaration: Option<crate::config::SavedDeclaration>,
     pub p2pool_prepare_api: Option<String>,
+    /// The pool's second node, `stratum2+tcp://HOST:PORT/KEY`, which checks
+    /// each payout answer the pool gives declared jobs; `None` checks none.
+    pub jd_verify_node: Option<String>,
+    /// The joined P2Pool node's API, for P2Pool's screens; `None` looks for
+    /// it on the pool's host (see `p2pool_screens_api`).
+    pub p2pool_api: Option<String>,
     /// The Job Declaration modes an ASIC pool accepts; `None` accepts none.
     pub accept_job_declaration: Option<crate::config::SavedAccept>,
     /// Pools solo mining falls back on while the node gives no work, each a
@@ -155,6 +161,8 @@ impl Default for ServerOptions {
             template_port: None,
             job_declaration: None,
             p2pool_prepare_api: None,
+            jd_verify_node: None,
+            p2pool_api: None,
             accept_job_declaration: None,
             fallback_pools: Vec::new(),
             asic_token: None,
@@ -428,9 +436,17 @@ pub fn asic_serve_command(
         p2pool_prepare_api: options.p2pool_prepare_api.clone().filter(|_| {
             matches!(server, ServerSetup::JoinP2Pool { .. }) && options.job_declaration.is_some()
         }),
-        // P2Pool's screens: a joined P2Pool node's API follows from its
-        // address (see `p2pool_screens_api`).
-        p2pool_api: None,
+        // A pool's second node checks the pool's payout answers; P2Pool
+        // prepares its payouts over HTTP instead.
+        jd_verify_node: options.jd_verify_node.clone().filter(|_| {
+            matches!(server, ServerSetup::JoinPool { .. }) && options.job_declaration.is_some()
+        }),
+        // P2Pool's screens: left out, a joined P2Pool node's API follows from
+        // its address (see `p2pool_screens_api`).
+        p2pool_api: options
+            .p2pool_api
+            .clone()
+            .filter(|_| matches!(server, ServerSetup::JoinP2Pool { .. })),
         fallback_pool: if (solo && options.asic_token.is_none()) || own_p2pool {
             options.fallback_pools.clone()
         } else {
@@ -916,6 +932,10 @@ enum SettingsRow {
     PoolAddress,
     PoolKey,
     P2PoolApi,
+    /// Join a pool's second node, which checks the pool's payouts.
+    VerifyNode,
+    /// The joined P2Pool node's API, which P2Pool's screens read.
+    P2PoolScreens,
     PoolFee,
     FeeFrom,
     FeeAddress,
@@ -982,6 +1002,8 @@ enum TextField {
     PoolAddress,
     PoolKey,
     P2PoolApi,
+    VerifyNode,
+    P2PoolScreens,
     FeeAddress,
     PoolName,
     /// The Advanced section's text rows.
@@ -1075,6 +1097,10 @@ struct SetupFlow {
     /// Join a pool's Job Declaration; `None` is off.
     job_declaration: Option<crate::config::SavedDeclaration>,
     p2pool_prepare_api: String,
+    /// Empty: no second node checks the pool's payouts.
+    jd_verify_node: String,
+    /// Empty: the joined P2Pool node's API is looked for on its host.
+    p2pool_api: String,
     /// With P2Pool as the pool type, run your own P2Pool node
     /// with your node (true) or join someone's P2Pool node (false).
     own_p2pool: bool,
@@ -1366,6 +1392,8 @@ impl SetupFlow {
             pool_user: String::new(),
             job_declaration: None,
             p2pool_prepare_api: String::new(),
+            jd_verify_node: String::new(),
+            p2pool_api: String::new(),
             own_p2pool: false,
             accept_jd: None,
             fallback_pools: Vec::new(),
@@ -2616,6 +2644,7 @@ impl SetupFlow {
                     } else {
                         vec![
                             SettingsRow::Backups,
+                            SettingsRow::P2PoolScreens,
                             SettingsRow::Donation,
                             SettingsRow::Sv1Port,
                             SettingsRow::Sv2Port,
@@ -2644,6 +2673,7 @@ impl SetupFlow {
                 [SettingsRow::Backups, SettingsRow::PoolUser]
                     .into_iter()
                     .chain(self.job_declaration.map(|_| SettingsRow::NodeZmq))
+                    .chain(self.job_declaration.map(|_| SettingsRow::VerifyNode))
                     .chain([
                         SettingsRow::Donation,
                         SettingsRow::StartDifficulty,
@@ -2795,6 +2825,14 @@ impl SetupFlow {
                     && self.pool_kind == PoolKind::P2PoolV2
                     && !self.own_p2pool
                     && self.job_declaration.is_some()
+            }),
+            jd_verify_node: Some(self.jd_verify_node.trim().to_owned()).filter(|v| {
+                !v.is_empty()
+                    && self.pool_kind != PoolKind::P2PoolV2
+                    && self.job_declaration.is_some()
+            }),
+            p2pool_api: Some(self.p2pool_api.trim().to_owned()).filter(|v| {
+                !v.is_empty() && self.pool_kind == PoolKind::P2PoolV2 && !self.own_p2pool
             }),
             accept_job_declaration: self.accept_jd,
             fallback_pools: self.fallback_pools.clone(),
@@ -3153,6 +3191,15 @@ impl SetupFlow {
                 .p2pool_prepare_api
                 .clone()
                 .filter(|_| mode == SavedMode::AsicJoin),
+            jd_verify_node: options
+                .jd_verify_node
+                .clone()
+                .filter(|_| mode == SavedMode::AsicJoin),
+            // Saved with a node to join only, as the profile's check asks.
+            p2pool_api: options
+                .p2pool_api
+                .clone()
+                .filter(|_| mode == SavedMode::AsicJoin && join.is_some()),
             accept_job_declaration: None,
             fallback_pools: Vec::new(),
             asic_token: None,
@@ -3303,6 +3350,8 @@ impl SetupFlow {
         self.pool_user.clear();
         self.job_declaration = None;
         self.p2pool_prepare_api.clear();
+        self.jd_verify_node.clear();
+        self.p2pool_api.clear();
         self.accept_jd = None;
         self.fallback_pools.clear();
         self.asic_target = 0;
@@ -3350,6 +3399,8 @@ impl SetupFlow {
         self.pool_user = server.pool_user.clone().unwrap_or_default();
         self.job_declaration = server.job_declaration;
         self.p2pool_prepare_api = server.p2pool_prepare_api.clone().unwrap_or_default();
+        self.jd_verify_node = server.jd_verify_node.clone().unwrap_or_default();
+        self.p2pool_api = server.p2pool_api.clone().unwrap_or_default();
         self.accept_jd = server.accept_job_declaration;
         self.fallback_pools = server.fallback_pools.clone();
         self.node_zmq = server.node_zmq.clone().unwrap_or_default();
@@ -4278,6 +4329,12 @@ impl SetupFlow {
                 SettingsRow::P2PoolApi => {
                     self.begin_edit(TextField::P2PoolApi, self.p2pool_prepare_api.clone())
                 }
+                SettingsRow::VerifyNode => {
+                    self.begin_edit(TextField::VerifyNode, self.jd_verify_node.clone())
+                }
+                SettingsRow::P2PoolScreens => {
+                    self.begin_edit(TextField::P2PoolScreens, self.p2pool_api.clone())
+                }
                 SettingsRow::FeeAddress => {
                     let value = self.pool_fee_address.clone();
                     self.begin_edit(TextField::FeeAddress, value);
@@ -4803,6 +4860,23 @@ impl SetupFlow {
             TextField::P2PoolApi => {
                 crate::config::validate_p2pool_preparation_url(&value)?;
                 self.p2pool_prepare_api = value;
+                Ok(String::new())
+            }
+            // Empty clears it: no second node checks the payouts.
+            TextField::VerifyNode => {
+                if !value.is_empty() {
+                    crate::config::validate_verify_node(&value)?;
+                }
+                self.jd_verify_node = value;
+                Ok(String::new())
+            }
+            // Empty clears it: the API is looked for on the node's host.
+            TextField::P2PoolScreens => {
+                self.p2pool_api = if value.is_empty() {
+                    value
+                } else {
+                    crate::config::p2pool_api_base(&value)?
+                };
                 Ok(String::new())
             }
             TextField::FeeAddress => {
@@ -7235,6 +7309,8 @@ fn settings_kind(state: &SetupFlow, row: SettingsRow) -> ItemKind {
         SettingsRow::PoolAddress
         | SettingsRow::PoolKey
         | SettingsRow::P2PoolApi
+        | SettingsRow::VerifyNode
+        | SettingsRow::P2PoolScreens
         | SettingsRow::FeeAddress
         | SettingsRow::PoolName
         | SettingsRow::Sv1Port
@@ -7416,6 +7492,26 @@ fn settings_line(state: &SetupFlow, row: SettingsRow) -> (&'static str, Piece, &
                 TextField::P2PoolApi,
                 &state.p2pool_prepare_api,
                 "HTTPS URL of the node's /jd_prepare",
+            ),
+            "[Enter]",
+        ),
+        SettingsRow::VerifyNode => (
+            "Verifying node",
+            edit_value(
+                state,
+                TextField::VerifyNode,
+                &state.jd_verify_node,
+                "off; or the pool's second node, stratum2+tcp://HOST:PORT/KEY",
+            ),
+            "[Enter]",
+        ),
+        SettingsRow::P2PoolScreens => (
+            "P2Pool API",
+            edit_value(
+                state,
+                TextField::P2PoolScreens,
+                &state.p2pool_api,
+                "port 46884 on the node's host; or http://HOST:PORT",
             ),
             "[Enter]",
         ),
@@ -11757,6 +11853,70 @@ mod tests {
             }
             _ => panic!("wrong command"),
         }
+    }
+
+    // What: a joined P2Pool node's API typed in the setup is checked, kept in
+    // the profile and given to the server; a normal pool, your own P2Pool
+    // node and a cleared row give none, and the server looks for it itself.
+    // Look here if: the P2Pool API row, SavedServer or asic_serve_command
+    // changes.
+    #[test]
+    fn a_joined_p2pool_nodes_api_is_kept_and_given_to_the_server() {
+        let started_with = |setup: &SetupFlow| match asic_serve_command(
+            &setup.server_setup().unwrap(),
+            &setup.server_options(),
+        )
+        .unwrap()
+        {
+            crate::cli::StratumV2Command::Serve { p2pool_api, .. } => p2pool_api,
+            _ => panic!("wrong command"),
+        };
+        // Typed as the row's editor hands it over.
+        let typed = |setup: &mut SetupFlow, value: &str| {
+            setup.begin_edit(TextField::P2PoolScreens, value.to_owned());
+            setup.commit_text(TextField::P2PoolScreens)
+        };
+        let mut setup = setup_for(MiningMode::Asic);
+        setup.asic_mining = AsicMining::JoinPool;
+        setup.pool_kind = PoolKind::P2PoolV2;
+        setup.config.payout_address = chipnet_payout(4);
+        setup.join_address = "pool.example:3336".into();
+        setup.join_key = "KEY".into();
+        assert_eq!(started_with(&setup), None);
+        setup.advanced_open = true;
+        assert!(setup.settings_rows().contains(&SettingsRow::P2PoolScreens));
+        for wrong in ["pool.example:5000", "http://user:secret@pool.example"] {
+            assert!(typed(&mut setup, wrong).is_err());
+        }
+        typed(&mut setup, "http://pool.example:5000/").unwrap();
+        let api = Some("http://pool.example:5000".to_owned());
+        assert_eq!(started_with(&setup), api);
+        let saved = setup.saved_server().unwrap();
+        assert_eq!(saved.p2pool_api, api);
+        saved.validate(MiningNetwork::Chipnet).unwrap();
+        let mut reopened = setup_for(MiningMode::Asic);
+        reopened.config.payout_address = chipnet_payout(4);
+        reopened.apply_saved_server(Some(&saved));
+        reopened.apply_choices(&setup.profile_choices());
+        assert_eq!(started_with(&reopened), api);
+        // Left typed, but not this pool's.
+        setup.pool_kind = PoolKind::Normal;
+        assert_eq!(started_with(&setup), None);
+        assert_eq!(setup.saved_server().unwrap().p2pool_api, None);
+        setup.pool_kind = PoolKind::P2PoolV2;
+        setup.own_p2pool = true;
+        assert_eq!(started_with(&setup), None);
+        assert_eq!(setup.saved_server().unwrap().p2pool_api, None);
+        setup.own_p2pool = false;
+        typed(&mut setup, "").unwrap();
+        assert_eq!(started_with(&setup), None);
+        // A profile edited by hand is checked too.
+        let mut wrong = saved.clone();
+        wrong.p2pool_api = Some("pool.example".into());
+        assert!(wrong.validate(MiningNetwork::Chipnet).is_err());
+        let mut solo = saved;
+        solo.join = None;
+        assert!(solo.validate(MiningNetwork::Chipnet).is_err());
     }
 
     // The choices kept beside the profiles, by profile name.
