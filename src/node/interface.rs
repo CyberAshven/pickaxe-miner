@@ -166,7 +166,7 @@ pub const METHODS: &[Method] = &[
     },
     Method {
         name: "scantxoutset",
-        bchd_grpc: None,
+        bchd_grpc: Some("`ScanTxOutSet`"),
         knuth_grpc: None,
         knuth_capnp: None,
     },

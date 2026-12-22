@@ -28,7 +28,7 @@ Knuth was checked live, read-only, against Knuth 1.7.0 on Chipnet on
 | `getrawmempool` (verbose: `depends`, `spentby`) | a baton already spent in the mempool | ✅ | ✅ answers; its mempool was empty when checked |
 | `getmempoolinfo` | `mempoolminfee`, the mempool's dynamic fee minimum | ✅ | ⚠️ leaves `mempoolminfee` out (k-nuth/kth#1085, open); Pickaxe then uses `relayfee`, the minimum such a node enforces |
 | `sendrawtransaction` | claims and refunds | ✅ | ✅ |
-| `scantxoutset` | finding the PHOTON baton on a first start with no known baton; an ELECTRIC fee pot's coins on a node-only setup | ✅ (also its own `tok(<category>)` scan object) | ❌ Method not found: requested as k-nuth/kth#1092, see [below](#scantxoutset-on-knuth) |
+| `scantxoutset` | finding the PHOTON baton on a first start with no known baton; an ELECTRIC fee pot's coins on a node-only setup | ✅ (also its own `tok(<category>)` scan object); bchd from gcash/bchd#796 on, when it runs with `--scantxoutset` | ❌ Method not found: requested as k-nuth/kth#1092, see [below](#scantxoutset-on-knuth) |
 | ZMQ `zmqpubhashblock` | new blocks reach the ASICs at once | ✅ | ❌ no ZMQ: the ASIC server asks the node for its tip about every 250 ms instead |
 
 `testmempoolaccept` is not used by Pickaxe (Knuth master has it since
@@ -141,7 +141,7 @@ Pickaxe, CashTokens included. "—" is a call the interface does not answer.
 | `sendrawtransaction` | `SubmitTransaction` | — | — |
 | `getnetworkinfo` | — | — | — |
 | `testmempoolaccept` | — | — | — |
-| `scantxoutset` | — | — | — |
+| `scantxoutset` | `ScanTxOutSet` | — | — |
 | `getblocktemplate` | — | — | — |
 | `getblocktemplatelight` | — | — | — |
 | `submitblock` | — | — | — |
