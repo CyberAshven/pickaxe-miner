@@ -156,9 +156,9 @@ impl Session for Grpc<Channel> {
     }
 }
 
-/// A gRPC client that reads replies up to `session::MAX_REPLY_BYTES`.
+/// A gRPC client that reads replies up to `node::MAX_REPLY_BYTES`.
 fn client<T>(service: T) -> tonic::client::Grpc<T> {
-    tonic::client::Grpc::new(service).max_decoding_message_size(session::MAX_REPLY_BYTES)
+    tonic::client::Grpc::new(service).max_decoding_message_size(super::MAX_REPLY_BYTES)
 }
 
 /// `host:port` as a URI authority: an IPv6 host gets the brackets the URI
@@ -1420,7 +1420,7 @@ mod tests {
     // What: a reply past gRPC's default 4 MiB is read, as a mainnet block or
     // template over 4 MiB is; the library default refuses it.
     // Why: tonic refuses replies over 4 MiB unless told otherwise.
-    // Look here if: `client` or `session::MAX_REPLY_BYTES` changes.
+    // Look here if: `client` or `node::MAX_REPLY_BYTES` changes.
     #[test]
     fn a_reply_past_4_mib_is_read() {
         // 45,001 items of 102 bytes: 4,590,102 bytes.
