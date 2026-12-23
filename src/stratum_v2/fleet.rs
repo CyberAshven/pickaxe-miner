@@ -1299,16 +1299,20 @@ mod tests {
             .lock()
             .unwrap()
             .insert(ip, Known::Unknown(Instant::now()));
+        let password = hex::encode(rand::random::<[u8; 16]>());
         fleet.set_login(
             ip,
-            Some((Some("AntMiner Stock".into()), MinerAuth::new("root", "x"))),
+            Some((
+                Some("AntMiner Stock".into()),
+                MinerAuth::new("root", &password),
+            )),
         );
         assert!(fleet.shared.known.lock().unwrap().get(&ip).is_none());
         assert!(fleet.shared.logins.lock().unwrap().contains_key(&ip));
         // Without a logins file nothing is saved, and the login stays in
         // memory only.
         assert!(fleet
-            .save_login(ip, "AntMiner Stock", "root", "x")
+            .save_login(ip, "AntMiner Stock", "root", &password)
             .unwrap_err()
             .contains("no device logins file"));
         fleet.set_login(ip, None);

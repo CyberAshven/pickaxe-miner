@@ -17,6 +17,10 @@ crashes on it with an access violation
 ([gfx-rs/wgpu#9845](https://github.com/gfx-rs/wgpu/issues/9845), Pickaxe
 issue #30).
 
+One line differs from upstream too, in `src/auxil/renderdoc.rs`: the RenderDoc
+debugger's function table is read only when its pointer is not null (CodeQL's
+`rust/access-invalid-pointer`).
+
 Remove this directory and the `[patch.crates-io]` entry once a wgpu-hal
 release contains #10124. It is licensed MIT OR Apache-2.0, like wgpu
 (`wgpu-hal/LICENSE.MIT`, `wgpu-hal/LICENSE.APACHE`).

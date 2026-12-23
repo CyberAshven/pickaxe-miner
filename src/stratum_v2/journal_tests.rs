@@ -8,33 +8,30 @@ use crate::config::MiningNetwork;
 use std::{fs, sync::Arc};
 use stratum_core::bitcoin::{block::Header, consensus};
 
-pub(crate) fn solved_share(salt: u8) -> ValidatedShare {
-    solved_share_with_payout(salt, Default::default())
+/// A solved block; each call's is another one, by its random salt.
+pub(crate) fn solved_share() -> ValidatedShare {
+    solved_share_with_payout(Default::default())
 }
 
-fn solved_share_with_payout(
-    salt: u8,
-    payout_policy: crate::donation::bch::BchPayout,
-) -> ValidatedShare {
-    solved_share_for(salt, payout_policy, &payout(), None)
+fn solved_share_with_payout(payout_policy: crate::donation::bch::BchPayout) -> ValidatedShare {
+    solved_share_for(payout_policy, &payout(), None)
 }
 
 /// A block solved for any miner, with any pool fee address.
 fn solved_share_for(
-    salt: u8,
     payout_policy: crate::donation::bch::BchPayout,
     miner: &str,
     operator: Option<&str>,
 ) -> ValidatedShare {
     let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
-    solved_share_on(template, salt, payout_policy, miner, operator)
+    solved_share_on(template, rand::random(), payout_policy, miner, operator)
 }
 
 /// The same on any template (one with merge-mined tokens too),
 /// through a channel's share path.
 fn solved_share_on(
     template: BchTemplate,
-    salt: u8,
+    salt: [u8; 12],
     payout_policy: crate::donation::bch::BchPayout,
     miner: &str,
     operator: Option<&str>,
@@ -44,7 +41,7 @@ fn solved_share_on(
         1,
         ChannelKind::Standard,
         [255; 32],
-        [salt; 12],
+        salt,
         MiningNetwork::Chipnet,
         miner,
     )
@@ -95,11 +92,17 @@ fn open(dir: &TestDirectory) -> Journal {
 
 /// A block solved with the test token merge-mined: a
 /// commitment as output 0, before the payouts.
-fn solved_token_share(salt: u8) -> ValidatedShare {
+fn solved_token_share() -> ValidatedShare {
     use super::merge::set::tests::test_set;
     let mut template = BchTemplate::from_rpc(&rpc_template()).unwrap();
     template.commit(Arc::new(test_set()));
-    let share = solved_share_on(template, salt, Default::default(), &payout(), None);
+    let share = solved_share_on(
+        template,
+        rand::random(),
+        Default::default(),
+        &payout(),
+        None,
+    );
     assert!(share.block && share.aux.is_some());
     share
 }
@@ -111,7 +114,7 @@ fn opens_after(change: impl FnOnce(&mut Vec<stratum_core::bitcoin::TxOut>)) -> b
     use stratum_core::bitcoin::Block;
     let dir = TestDirectory::new();
     let mut journal = open(&dir);
-    assert!(journal.enqueue(&solved_token_share(3)).unwrap());
+    assert!(journal.enqueue(&solved_token_share()).unwrap());
     drop(journal);
     let mut state: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.journal()).unwrap()).unwrap();
@@ -156,7 +159,7 @@ fn edit_script(output: &mut stratum_core::bitcoin::TxOut, change: impl FnOnce(&m
 #[test]
 fn a_block_with_a_commitment_enqueues_and_survives_reopen() {
     let dir = TestDirectory::new();
-    let share = solved_token_share(1);
+    let share = solved_token_share();
     let mut journal = open(&dir);
     assert!(journal.enqueue(&share).unwrap());
     assert!(!journal.enqueue(&share).unwrap());
@@ -231,8 +234,8 @@ fn legacy_pending_blocks_still_open() {
     use stratum_core::bitcoin::Block;
     let dir = TestDirectory::new();
     let mut journal = open(&dir);
-    journal.enqueue(&solved_share(50)).unwrap();
-    journal.enqueue(&solved_share(51)).unwrap();
+    journal.enqueue(&solved_share()).unwrap();
+    journal.enqueue(&solved_share()).unwrap();
     drop(journal);
     // Turn the first block into a pre-donation one (one output, no policy),
     // as journals held before PR #38.
@@ -257,7 +260,7 @@ fn legacy_pending_blocks_still_open() {
     fs::write(dir.journal(), serde_json::to_vec(&state).unwrap()).unwrap();
     // A token block joins the legacy and the current one.
     let mut journal = open(&dir);
-    assert!(journal.enqueue(&solved_token_share(52)).unwrap());
+    assert!(journal.enqueue(&solved_token_share()).unwrap());
     let snapshot = fs::read(dir.journal()).unwrap();
     drop(journal);
     let mut journal = open(&dir);
@@ -294,7 +297,7 @@ fn a_public_pool_block_for_another_miner_survives_a_restart() {
         ..BchPayout::default()
     };
     let dir = TestDirectory::new();
-    let share = solved_share_for(7, policy, &miner, Some(&operator));
+    let share = solved_share_for(policy, &miner, Some(&operator));
     let hash = {
         let mut journal = open(&dir);
         assert!(journal.enqueue(&share).unwrap());
@@ -319,7 +322,7 @@ fn journal_recovers_each_jobs_rate_and_rejects_policy_tampering() {
     use crate::donation::bch::BchPayout;
     let dir = TestDirectory::new();
     let mut journal = open(&dir);
-    for (index, policy) in [
+    for policy in [
         BchPayout::default(),
         BchPayout {
             donation: "2".parse().unwrap(),
@@ -331,13 +334,8 @@ fn journal_recovers_each_jobs_rate_and_rejects_policy_tampering() {
             donation_work: true,
             ..BchPayout::default()
         },
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        journal
-            .enqueue(&solved_share_with_payout(index as u8, policy))
-            .unwrap();
+    ] {
+        journal.enqueue(&solved_share_with_payout(policy)).unwrap();
     }
     let original = fs::read(dir.journal()).unwrap();
     drop(journal);
@@ -369,7 +367,7 @@ fn pre_donation_solved_blocks_are_recovered_without_rewriting_the_coinbase() {
     use stratum_core::bitcoin::{Amount, Block};
     let dir = TestDirectory::new();
     let mut journal = open(&dir);
-    journal.enqueue(&solved_share(42)).unwrap();
+    journal.enqueue(&solved_share()).unwrap();
     drop(journal);
     let mut state: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.journal()).unwrap()).unwrap();
@@ -392,7 +390,7 @@ fn pre_donation_solved_blocks_are_recovered_without_rewriting_the_coinbase() {
     let mut journal = open(&dir);
     assert_eq!(fs::read(dir.journal()).unwrap(), legacy);
     assert_eq!(journal.pending(&hash).unwrap().block, bytes);
-    journal.enqueue(&solved_share(43)).unwrap();
+    journal.enqueue(&solved_share()).unwrap();
     drop(journal);
     let mut journal = open(&dir);
     assert_eq!(journal.pending(&hash).unwrap().block, bytes);
@@ -403,7 +401,7 @@ fn pre_donation_solved_blocks_are_recovered_without_rewriting_the_coinbase() {
 #[test]
 fn solved_block_and_completion_receipt_survive_reopen_without_double_counting() {
     let dir = TestDirectory::new();
-    let share = solved_share(8);
+    let share = solved_share();
     let mut journal = open(&dir);
     assert!(journal.enqueue(&share).unwrap());
     assert!(!journal.enqueue(&share).unwrap());
@@ -518,12 +516,12 @@ fn journal_refuses_concurrent_writer_foreign_context_and_corrupt_state() {
 fn corrupt_saved_block_and_failed_atomic_commit_cannot_be_acknowledged() {
     let dir = TestDirectory::new();
     let mut journal = open(&dir);
-    assert!(journal.enqueue(&solved_share(1)).unwrap());
+    assert!(journal.enqueue(&solved_share()).unwrap());
     let original = fs::read(dir.journal()).unwrap();
     let saved = dir.0.join("prior-state.json");
     fs::rename(dir.journal(), &saved).unwrap();
     fs::create_dir(dir.journal()).unwrap();
-    assert!(journal.enqueue(&solved_share(2)).is_err());
+    assert!(journal.enqueue(&solved_share()).is_err());
     assert_eq!(journal.counts(), (1, 0, 0));
     assert_eq!(fs::read(&saved).unwrap(), original);
     drop(journal);
@@ -566,16 +564,17 @@ fn source_identity_survives_credentials_rotation_but_not_node_changes() {
 fn journal_capacity_refuses_new_work_without_losing_pending_blocks() {
     let dir = TestDirectory::new();
     let mut journal = open(&dir);
-    for salt in 0..64 {
-        assert!(journal.enqueue(&solved_share(salt)).unwrap());
+    for _ in 0..64 {
+        assert!(journal.enqueue(&solved_share()).unwrap());
     }
+    let refused = solved_share();
     let disk = fs::read(dir.journal()).unwrap();
-    assert!(journal.enqueue(&solved_share(64)).is_err());
+    assert!(journal.enqueue(&refused).is_err());
     assert_eq!(journal.counts(), (64, 0, 0));
     assert_eq!(fs::read(dir.journal()).unwrap(), disk);
     let first = journal.pending_hashes()[0].clone();
     journal.finish(&first, false).unwrap();
-    assert!(journal.enqueue(&solved_share(64)).unwrap());
+    assert!(journal.enqueue(&refused).unwrap());
     drop(journal);
     assert_eq!(open(&dir).counts(), (64, 0, 1));
 }
@@ -583,6 +582,12 @@ fn journal_capacity_refuses_new_work_without_losing_pending_blocks() {
 #[test]
 fn pending_block_and_receipt_survive_process_exit_without_destructors() {
     const CHILD: &str = "PICKAXE_BLOCK_JOURNAL_CRASH_TEST";
+    // The salt of the child's block, so that the parent can solve it again.
+    const SALT: &str = "PICKAXE_BLOCK_JOURNAL_CRASH_TEST_SALT";
+    let salted = |salt| {
+        let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        solved_share_on(template, salt, Default::default(), &payout(), None)
+    };
     if let Some(path) = std::env::var_os(CHILD) {
         let mut journal = Journal::open(
             std::path::Path::new(&path),
@@ -592,7 +597,9 @@ fn pending_block_and_receipt_survive_process_exit_without_destructors() {
         )
         .unwrap();
         if journal.counts().0 == 0 {
-            assert!(journal.enqueue(&solved_share(77)).unwrap());
+            let salt = hex::decode(std::env::var(SALT).unwrap()).unwrap();
+            let share = salted(salt.try_into().unwrap());
+            assert!(journal.enqueue(&share).unwrap());
         } else {
             let hash = journal.pending_hashes()[0].clone();
             journal.finish(&hash, true).unwrap();
@@ -602,6 +609,7 @@ fn pending_block_and_receipt_survive_process_exit_without_destructors() {
         std::process::exit(23);
     }
     let dir = TestDirectory::new();
+    let salt = rand::random();
     for expected in [(1, 0, 0), (0, 1, 0)] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -610,12 +618,13 @@ fn pending_block_and_receipt_survive_process_exit_without_destructors() {
                 "--test-threads=1",
             ])
             .env(CHILD, dir.journal())
+            .env(SALT, hex::encode(salt))
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(23));
         let mut journal = open(&dir);
         assert_eq!(journal.counts(), expected);
-        assert!(!journal.enqueue(&solved_share(77)).unwrap());
+        assert!(!journal.enqueue(&salted(salt)).unwrap());
     }
 }
 
@@ -630,7 +639,7 @@ fn relay_journal_is_owner_only_and_never_mixes_with_the_block_journal() {
     let path = dir.0.join("relay-blocks.json");
     let pool =
         crate::tx::p2pkh_hash_to_cashaddr_for_network(&[0x56; 20], MiningNetwork::Chipnet).unwrap();
-    let share = solved_share_for(5, Default::default(), &pool, None);
+    let share = solved_share_for(Default::default(), &pool, None);
     let bytes = share.template.block(&share.coinbase, share.header).unwrap();
     let mut relay = Journal::open_relay(&path, MiningNetwork::Chipnet).unwrap();
     assert!(relay.enqueue(&share).is_err(), "no payout-bound shares");
@@ -676,7 +685,7 @@ fn declared_blocks_enqueue_and_reopen_and_never_mix_with_other_journals() {
     let path = dir.0.join("jd-blocks.json");
     let pool =
         crate::tx::p2pkh_hash_to_cashaddr_for_network(&[0x56; 20], MiningNetwork::Chipnet).unwrap();
-    let share = solved_share_for(6, Default::default(), &pool, None);
+    let share = solved_share_for(Default::default(), &pool, None);
     let mut declared = Journal::open_declared(&path, MiningNetwork::Chipnet).unwrap();
     assert!(declared.enqueue(&share).unwrap());
     assert!(!declared.enqueue(&share).unwrap());

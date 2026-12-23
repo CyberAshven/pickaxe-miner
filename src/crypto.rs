@@ -55,9 +55,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = HmacSha256::new_from_slice(key).expect("hmac key");
     mac.update(data);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&mac.finalize().into_bytes());
-    out
+    mac.finalize().into_bytes().into()
 }
 
 /// Reduces a message modulo the secp256k1 group order.

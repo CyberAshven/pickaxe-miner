@@ -380,7 +380,8 @@ impl<R: NodeRpc> TemplateProvider<R> {
 #[cfg(test)]
 mod durable_tests {
     use super::*;
-    use crate::stratum_v2::journal_tests::solved_share;
+    use crate::stratum_v2::{channel::ValidatedShare, journal_tests::solved_share};
+    use std::sync::LazyLock;
 
     struct Rpc(VecDeque<(&'static str, Result<Value, String>)>);
     impl NodeRpc for Rpc {
@@ -393,8 +394,10 @@ mod durable_tests {
             response
         }
     }
+    /// The one block that these tests submit and look up.
     fn pending() -> PendingBlock {
-        let share = solved_share(99);
+        static SHARE: LazyLock<ValidatedShare> = LazyLock::new(solved_share);
+        let share = &*SHARE;
         let block = share.template.block(&share.coinbase, share.header).unwrap();
         let mut hash = super::double_sha256(&share.header);
         hash.reverse();

@@ -222,30 +222,30 @@ mod tests {
     fn logins_are_owner_only_bound_to_their_firmware_and_never_in_debug() {
         let (_dir, config) = store();
         let rig: IpAddr = "192.168.7.40".parse().unwrap();
+        let [secret, second, changed] =
+            std::array::from_fn(|_| hex::encode(rand::random::<[u8; 16]>()));
         let mut logins = Logins::load(&config).unwrap();
         assert!(logins.all().is_empty());
-        logins
-            .save(rig, "AntMiner Stock", "root", "owner-secret")
-            .unwrap();
+        logins.save(rig, "AntMiner Stock", "root", &secret).unwrap();
         assert!(logins
             .save(
                 "203.0.113.9".parse().unwrap(),
                 "AntMiner Stock",
                 "root",
-                "x"
+                &secret
             )
             .is_err());
         let again = Logins::load(&config).unwrap();
         let login = again.get(rig, "AntMiner Stock").unwrap();
         assert_eq!(login.username, "root");
-        assert_eq!(login.password(), "owner-secret");
+        assert_eq!(login.password(), secret);
         assert_eq!(login.auth().username(), "root");
         assert!(again.get(rig, "Braiins").is_none(), "another firmware");
         assert!(again
             .get("192.168.7.41".parse().unwrap(), "AntMiner Stock")
             .is_none());
         for debug in [format!("{again:?}"), format!("{login:?}")] {
-            assert!(!debug.contains("owner-secret"), "{debug}");
+            assert!(!debug.contains(&secret), "{debug}");
             assert!(!debug.contains("192.168"), "{debug}");
         }
         #[cfg(unix)]
@@ -260,17 +260,14 @@ mod tests {
         // Saving again keeps what another Pickaxe saved meanwhile.
         let mut other = Logins::load(&config).unwrap();
         other
-            .save("192.168.7.41".parse().unwrap(), "VNish", "", "second")
+            .save("192.168.7.41".parse().unwrap(), "VNish", "", &second)
             .unwrap();
         logins
-            .save(rig, "AntMiner Stock", "root", "changed")
+            .save(rig, "AntMiner Stock", "root", &changed)
             .unwrap();
         let both = Logins::load(&config).unwrap();
         assert_eq!(both.all().len(), 2);
-        assert_eq!(
-            both.get(rig, "AntMiner Stock").unwrap().password(),
-            "changed"
-        );
+        assert_eq!(both.get(rig, "AntMiner Stock").unwrap().password(), changed);
         logins.forget(rig).unwrap();
         assert_eq!(Logins::load(&config).unwrap().all().len(), 1);
     }

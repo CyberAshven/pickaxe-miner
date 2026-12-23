@@ -836,10 +836,8 @@ mod tests {
         }
 
         fn receive(&mut self) -> Value {
-            let mut line = String::new();
-            self.read.read_line(&mut line).unwrap();
-            assert!(!line.is_empty(), "the adapter closed the connection");
-            serde_json::from_str(&line).unwrap()
+            crate::stratum_v2::server_tests::read_json(&mut self.read)
+                .expect("the adapter closed the connection")
         }
 
         /// Waits until the adapter ends this connection.

@@ -2873,15 +2873,15 @@ mod retry_tests {
         use super::super::channel::{Channel, ChannelKind};
         let start = Instant::now();
         let payout = super::super::template_tests::payout();
+        let salt = rand::random();
         let mut mining =
-            MiningSession::new(MiningNetwork::Chipnet, payout.clone(), [17; 12], [255; 32])
-                .unwrap();
+            MiningSession::new(MiningNetwork::Chipnet, payout.clone(), salt, [255; 32]).unwrap();
         mining.insert_channel(
             Channel::new(
                 1,
                 ChannelKind::Standard,
                 [255; 32],
-                [17; 12],
+                salt,
                 MiningNetwork::Chipnet,
                 &payout,
             )
@@ -2986,15 +2986,16 @@ mod retry_tests {
         };
         let job = published(plain_test_set());
         let session = || {
+            let salt = rand::random();
             let mut mining =
-                MiningSession::new(MiningNetwork::Chipnet, payout.clone(), [17; 12], [255; 32])
+                MiningSession::new(MiningNetwork::Chipnet, payout.clone(), salt, [255; 32])
                     .unwrap();
             mining.insert_channel(
                 Channel::new(
                     1,
                     ChannelKind::Standard,
                     [255; 32],
-                    [17; 12],
+                    salt,
                     MiningNetwork::Chipnet,
                     &payout,
                 )
@@ -3101,7 +3102,7 @@ mod retry_tests {
         let mut mining = MiningSession::new(
             MiningNetwork::Chipnet,
             super::super::template_tests::payout(),
-            [17; 12],
+            rand::random(),
             [255; 32],
         )
         .unwrap();
@@ -3177,15 +3178,16 @@ mod retry_tests {
         let start = Instant::now();
         let payout = super::super::template_tests::payout();
         let session = || {
+            let salt = rand::random();
             let mut mining =
-                MiningSession::new(MiningNetwork::Chipnet, payout.clone(), [17; 12], [255; 32])
+                MiningSession::new(MiningNetwork::Chipnet, payout.clone(), salt, [255; 32])
                     .unwrap();
             mining.insert_channel(
                 Channel::new(
                     1,
                     ChannelKind::Standard,
                     [255; 32],
-                    [17; 12],
+                    salt,
                     MiningNetwork::Chipnet,
                     &payout,
                 )
@@ -3727,13 +3729,14 @@ mod p2pool_tests {
 
     impl Device {
         fn new() -> Self {
+            let salt = rand::random();
             let mut mining =
-                MiningSession::new(MiningNetwork::Chipnet, payout(), [17; 12], [255; 32]).unwrap();
+                MiningSession::new(MiningNetwork::Chipnet, payout(), salt, [255; 32]).unwrap();
             let mut channel = Channel::new(
                 1,
                 ChannelKind::Standard,
                 [255; 32],
-                [17; 12],
+                salt,
                 MiningNetwork::Chipnet,
                 &payout(),
             )
