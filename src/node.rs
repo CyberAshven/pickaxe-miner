@@ -2406,6 +2406,33 @@ fn rpc_read_timeout(method: &str) -> Duration {
     }
 }
 
+/// The largest reply read from a node, over any interface
+/// What: 4 GiB, the most one P2P message (so one block) can carry. The
+/// libraries' own defaults (gRPC 4 MiB, Cap'n Proto 64 MiB) do not apply.
+/// Why: a block or a template is as large as the block size limit, which
+/// follows ABLA (CHIP-2023-04) and has no fixed top; at 4 MiB a mainnet
+/// template or block over 4 MiB already failed.
+/// Look here if: a large block or template fails as "too large".
+const MAX_REPLY_BYTES: usize = u32::MAX as usize;
+
+/// The largest JSON-RPC reply that holds no block, mempool or UTXO scan: far
+/// above one transaction of the 1 MB consensus maximum, decoded.
+const MAX_SMALL_REPLY_BYTES: usize = 64 * 1024 * 1024;
+
+// The largest JSON-RPC reply to each method
+// What: `MAX_REPLY_BYTES` for a block, a full template, the mempool and a
+// UTXO scan, `MAX_SMALL_REPLY_BYTES` for every other method.
+// Why: a faulty node could send without end and fill the memory. A scan
+// counts as large because anyone can send outputs to the PHOTON covenant; a
+// small limit there would let them stop a node's miners.
+// Look here if: a call fails with "the node's reply is over".
+fn rpc_reply_limit(method: &str) -> usize {
+    match method {
+        "getblock" | "getblocktemplate" | "getrawmempool" | "scantxoutset" => MAX_REPLY_BYTES,
+        _ => MAX_SMALL_REPLY_BYTES,
+    }
+}
+
 /// Sends a JSON-RPC request and validates its response.
 pub(crate) fn rpc_call(url: &str, method: &str, params: Value) -> Result<Value, String> {
     rpc_call_timed(
@@ -2566,15 +2593,24 @@ fn json_rpc_http_request(
     req
 }
 
-fn json_rpc_exchange(stream: &mut dyn NodeRpcStream, req: &str) -> Result<Value, String> {
+/// Sends `req` and reads its reply, headers included, up to `limit` bytes.
+fn json_rpc_exchange(
+    stream: &mut dyn NodeRpcStream,
+    req: &str,
+    limit: usize,
+) -> Result<Value, String> {
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("write: {e}"))?;
 
     let mut resp = Vec::new();
     stream
+        .take(limit as u64 + 1)
         .read_to_end(&mut resp)
         .map_err(|e| format!("read: {e}"))?;
+    if resp.len() > limit {
+        return Err(format!("the node's reply is over {limit} bytes"));
+    }
     let text = String::from_utf8_lossy(&resp);
     let Some(idx) = text.find("\r\n\r\n") else {
         return Err("malformed HTTP response".into());
@@ -2630,7 +2666,7 @@ fn json_rpc_call(
     } else {
         Box::new(tcp_stream)
     };
-    json_rpc_exchange(stream.as_mut(), &req)
+    json_rpc_exchange(stream.as_mut(), &req, rpc_reply_limit(method))
 }
 
 /// Base64-encodes credentials for the RPC authorization header.
@@ -4607,6 +4643,64 @@ mod gbt_tests {
         }
     }
 
+    /// A node that answers one call with a JSON-RPC result of 1 in a reply of
+    /// `size` bytes, headers included, padded with spaces.
+    fn node_answering(size: usize) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 2048]).unwrap();
+            let mut reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+            let body = br#"{"result":1,"error":null}"#;
+            reply.resize(size - body.len(), b' ');
+            reply.extend(body);
+            // Pickaxe hangs up on a reply past its limit.
+            let _ = stream.write_all(&reply);
+        });
+        (url, server)
+    }
+
+    // What: a reply of exactly the limit is read and one byte more is
+    // refused; a method whose reply can hold a block reads past the small
+    // limit.
+    // Why: without a limit a faulty node fills the memory; with a wrong one
+    // a large block or template would stop the miners.
+    // Look here if: `rpc_reply_limit` or `json_rpc_exchange` changes.
+    #[test]
+    fn a_node_reply_is_read_up_to_its_methods_limit() {
+        let ask = |method: &str, size: usize| {
+            let (url, server) = node_answering(size);
+            let result = rpc_call(&url, method, json!([]));
+            server.join().unwrap();
+            result
+        };
+        assert_eq!(
+            ask("getblockcount", MAX_SMALL_REPLY_BYTES).unwrap(),
+            json!(1)
+        );
+        let refused = ask("getblockcount", MAX_SMALL_REPLY_BYTES + 1).unwrap_err();
+        assert_eq!(refused, "the node's reply is over 67108864 bytes");
+        assert_eq!(
+            ask("getblock", MAX_SMALL_REPLY_BYTES + 1).unwrap(),
+            json!(1)
+        );
+        let large: Vec<_> = interface::METHODS
+            .iter()
+            .map(|method| method.name)
+            .filter(|method| rpc_reply_limit(method) == MAX_REPLY_BYTES)
+            .collect();
+        assert_eq!(
+            large,
+            [
+                "getblock",
+                "getrawmempool",
+                "scantxoutset",
+                "getblocktemplate"
+            ]
+        );
+    }
+
     #[test]
     fn remote_plaintext_grpc_rejects_unmapped_methods_before_rpc_fallback() {
         let error = rpc_call(
@@ -4660,7 +4754,10 @@ mod gbt_tests {
             });
             let req = json_rpc_http_request(&remote_http, "getblockcount", &json!([]), auth);
             let mut client = TcpStream::connect(addr).unwrap();
-            assert_eq!(json_rpc_exchange(&mut client, &req).unwrap(), json!(1));
+            assert_eq!(
+                json_rpc_exchange(&mut client, &req, 1024).unwrap(),
+                json!(1)
+            );
             server.join().unwrap()
         };
         let probe_wire = send_wire(local_only_auth.as_deref());

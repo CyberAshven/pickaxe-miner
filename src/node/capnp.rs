@@ -30,10 +30,10 @@ use std::time::Duration;
 
 const LABEL: &str = "Knuth Cap'n Proto";
 
-/// Reads messages up to `session::MAX_REPLY_BYTES`.
+/// Reads messages up to `node::MAX_REPLY_BYTES`.
 fn reader_options() -> capnp::message::ReaderOptions {
     let mut options = capnp::message::ReaderOptions::new();
-    options.traversal_limit_in_words(Some(session::MAX_REPLY_BYTES / 8));
+    options.traversal_limit_in_words(Some(super::MAX_REPLY_BYTES / 8));
     options
 }
 
@@ -310,7 +310,7 @@ mod tests {
     // falling back.
     // What: a reply past Cap'n Proto's default 64 MiB is read, as a block
     // or template above 64 MiB will be under ABLA; the default refuses it.
-    // Look here if: `reader_options` or `session::MAX_REPLY_BYTES` changes.
+    // Look here if: `reader_options` or `node::MAX_REPLY_BYTES` changes.
     #[test]
     fn a_reply_past_64_mib_is_read() {
         let big = vec![7u8; 64 * 1024 * 1024 + 8];

@@ -86,6 +86,10 @@ Pickaxe follows Knuth's rules for its interfaces:
   `bchd.conf`; another computer's needs it from you, because bchd sets its
   two listeners independently and the port below its gRPC one is not
   necessarily its JSON-RPC one.
+- Replies have a size limit. A block, a full template, the mempool and a UTXO
+  scan may take 4 GiB, because the block size limit follows ABLA and has no
+  fixed top. Every other JSON-RPC reply may take 64 MiB. A larger reply is
+  refused, so a faulty node cannot fill the memory with a small call.
 - A search is not a login. The setup probes an address only to see what
   answers. Until you confirm a bchd certificate's fingerprint, a probe sends
   no password or token from the environment; it does read `bchd.conf` for
