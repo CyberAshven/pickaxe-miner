@@ -42,7 +42,6 @@ class ReleaseChannelTest(unittest.TestCase):
                 ('push', 'branch', '0.0.3', str(root / 'missing-remote'), None),
                 ('pull_request', 'branch', '0.0.3', str(root), 'dry-run'),
                 ('push', 'tag', '0.0.3', str(root), 'publish'),
-                ('workflow_dispatch', 'branch', '0.0.3', str(root), 'publish'),
             ]
             for event, ref_type, version, remote, expected_mode in cases:
                 with self.subTest(event=event, ref_type=ref_type,
@@ -55,7 +54,7 @@ class ReleaseChannelTest(unittest.TestCase):
                         [shutil.which('bash'), '--noprofile', '--norc', '-c', script],
                         cwd=root, capture_output=True, text=True,
                         env=dict(os.environ, GITHUB_EVENT_NAME=event,
-                                 PUSH_REF_TYPE=ref_type, PUSH_TAG=tag, MANUAL_TAG=tag,
+                                 PUSH_REF_TYPE=ref_type, PUSH_TAG=tag,
                                  REPO_URL=remote, GITHUB_OUTPUT=str(output)))
                     self.assertEqual(result.returncode == 0, expected_mode is not None,
                                      result.stdout + result.stderr)
@@ -122,7 +121,7 @@ class ReleaseChannelTest(unittest.TestCase):
                         [shutil.which('bash'), '--noprofile', '--norc', '-c', script],
                         cwd=root, capture_output=True, text=True,
                         env=dict(os.environ, GITHUB_EVENT_NAME='push', PUSH_REF_TYPE='branch',
-                                 PUSH_TAG='master', MANUAL_TAG='', PUSH_BEFORE=before,
+                                 PUSH_TAG='master', PUSH_BEFORE=before,
                                  REPO_URL=str(root), GITHUB_OUTPUT=str(output)))
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     values = dict(line.split('=', 1) for line in
@@ -168,8 +167,21 @@ class ReleaseChannelTest(unittest.TestCase):
                     self.assertTrue((root / 'dist' / f'{tag}-macos-arm64.tar.gz').is_file())
                     self.assertTrue((root / 'dist' / f'{tag}-browser.tar.gz').is_file())
 
+    def test_the_source_is_checked_before_its_code_runs(self):
+        """Take no typed-in revision, and check the channel before running cargo."""
+        workflow = (Path(__file__).resolve().parents[1] /
+                    '.github/workflows/release.yml').read_text(encoding='utf-8')
+        self.assertNotIn('workflow_dispatch:', workflow)
+        self.assertNotIn('inputs.', workflow)
+        self.assertIsNone(re.search(
+            r'(?m)^ +cache: |uses: (actions/cache|\S+/rust-cache)\b', workflow))
+        validate = workflow[workflow.index('\n  validate:'):workflow.index('\n  scanner-docker:')]
+        checked = validate.index('- name: Verify release channel')
+        for code in ('rustup ', 'cargo metadata'):
+            self.assertGreater(validate.index(code), checked, code)
+
     def test_download_replacement_never_creates_a_release(self):
-        """Keep explicit download replacement confined to an existing release."""
+        """Keep download replacement confined to an existing release."""
         workflow = (Path(__file__).resolve().parents[1] /
                     '.github/workflows/release.yml').read_text(encoding='utf-8')
         block = re.search(
@@ -186,23 +198,19 @@ class ReleaseChannelTest(unittest.TestCase):
         '''
         with tempfile.TemporaryDirectory() as directory:
             calls = Path(directory) / 'gh.calls'
-            for rebuild, missing, allowed in [(True, False, True),
-                                               (True, True, False),
-                                               (False, True, True)]:
-                with self.subTest(rebuild=rebuild, missing=missing):
+            for missing in (False, True):
+                with self.subTest(publish=True, missing=missing):
                     calls.unlink(missing_ok=True)
                     env = dict(os.environ, MODE='publish',
                                TAG='pickaxe-miner-v0.0.3', SHA='a' * 40,
                                GH_REPO='example/miner',
-                               REBUILD_SHA='a' * 40 if rebuild else '',
                                RELEASE_MISSING=str(int(missing)))
                     result = subprocess.run(
                         [shutil.which('bash'), '--noprofile', '--norc', '-c', mock_gh + script],
                         cwd=directory, env=env, capture_output=True, text=True)
-                    self.assertEqual(result.returncode == 0, allowed,
-                                     result.stdout + result.stderr)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     commands = calls.read_text(encoding='utf-8')
-                    self.assertEqual('release create ' in commands, not rebuild)
+                    self.assertEqual('release create ' in commands, missing)
                     self.assertEqual('release upload ' in commands, not missing)
                     self.assertEqual('release edit ' in commands, not missing)
                     self.assertNotIn('git/refs/tags', commands)
@@ -211,7 +219,7 @@ class ReleaseChannelTest(unittest.TestCase):
                     calls.unlink(missing_ok=True)
                     env = dict(os.environ, MODE='replace',
                                TAG='pickaxe-miner-v0.0.3', SHA='a' * 40,
-                               GH_REPO='example/miner', REBUILD_SHA='',
+                               GH_REPO='example/miner',
                                RELEASE_MISSING=str(int(missing)))
                     result = subprocess.run(
                         [shutil.which('bash'), '--noprofile', '--norc', '-c', mock_gh + script],
@@ -226,7 +234,7 @@ class ReleaseChannelTest(unittest.TestCase):
                     self.assertEqual('release upload ' in commands, not missing)
 
     def test_publication_and_promotion_channels(self):
-        """Enforce stable and prerelease ancestry plus replacement provenance."""
+        """Enforce stable and prerelease ancestry."""
         workflow = (Path(__file__).resolve().parents[1] /
                     '.github/workflows/release.yml').read_text(encoding='utf-8')
         block = re.search(
@@ -286,21 +294,6 @@ class ReleaseChannelTest(unittest.TestCase):
                 with self.subTest(mode=mode, branch=branch, version=version, sha=sha):
                     env = dict(os.environ, MODE=mode, BRANCH=branch,
                                TAG=f'pickaxe-miner-v{version}', SHA=sha)
-                    result = subprocess.run(
-                        [shutil.which('bash'), '--noprofile', '--norc', '-c', script],
-                        cwd=clone, env=env, capture_output=True, text=True)
-                    self.assertEqual(result.returncode == 0, allowed,
-                                     result.stdout + result.stderr)
-            for rebuild, workflow_sha, tag, allowed in [
-                (master, master, 'pickaxe-miner-v0.0.2', True),
-                (dev, master, 'pickaxe-miner-v0.0.2', False),
-                (master, dev, 'pickaxe-miner-v0.0.2', False),
-                ('master', master, 'pickaxe-miner-v0.0.2', False),
-                (master, master, 'pickaxe-miner-v0.0.3', False),
-            ]:
-                with self.subTest(rebuild=rebuild, workflow_sha=workflow_sha, tag=tag):
-                    env = dict(os.environ, MODE='publish', BRANCH='master', TAG=tag,
-                               SHA=master, REBUILD_SHA=rebuild, WORKFLOW_SHA=workflow_sha)
                     result = subprocess.run(
                         [shutil.which('bash'), '--noprofile', '--norc', '-c', script],
                         cwd=clone, env=env, capture_output=True, text=True)
