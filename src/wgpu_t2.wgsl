@@ -11,7 +11,9 @@ struct T2Control { base: u32, count: u32, windows: u32, unused: u32 };
 @group(0) @binding(18) var<uniform> t2Control: T2Control;
 
 // Each record contains a prefix state through byte 447 and three padded
-// transaction blocks (448..639). Signatures never leave the GPU.
+// transaction blocks (448..639). At shift 17 the 632-byte transaction pads
+// into an eleventh block, which holds only the length; the filter builds it.
+// Signatures never leave the GPU.
 @compute @workgroup_size(64)
 fn pickaxe_t2_prepare(@builtin(global_invocation_id) gid: vec3<u32>) {
     let index = gid.x + gid.y * 1048576u;
@@ -29,8 +31,8 @@ fn pickaxe_t2_prepare(@builtin(global_invocation_id) gid: vec3<u32>) {
                 byte = m9_completed_tx_byte(offset, nonce, r, s);
             } else if (offset == input.txLength) {
                 byte = 128u;
-            } else if (offset >= 636u) {
-                byte = ((input.txLength * 8u) >> ((639u - offset) * 8u)) & 255u;
+            } else if (offset >= (input.txLength + 72u) / 64u * 64u - 4u) {
+                byte = ((input.txLength * 8u) >> (((input.txLength + 72u) / 64u * 64u - 1u - offset) * 8u)) & 255u;
             }
             word = (word << 8u) | byte;
         }
@@ -93,6 +95,11 @@ fn pickaxe_t2_filter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(loc
         state = t2_compress(state, t2_block1(window, newBatonLo, newBatonHi, newRewardLo, newRewardHi));
     }
     state = t2_compress(state, t2_block2(window, newBatonLo, newBatonHi, newRewardLo, newRewardHi));
+    if (615u + T2_SHIFT + 9u > 640u) {
+        var pad: array<u32, 16>;
+        pad[15] = (615u + T2_SHIFT) * 8u;
+        state = t2_compress(state, pad);
+    }
     var last: array<u32, 16>;
     for (var i = 0u; i < 8u; i++) { last[i] = state[i]; }
     last[8] = 0x80000000u;

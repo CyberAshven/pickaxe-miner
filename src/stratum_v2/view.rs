@@ -104,7 +104,7 @@ impl From<PanelKey> for KeyEvent {
 }
 
 /// One tick of the server, as its terminal pages show it. It holds no
-/// payout, credential or device address.
+/// credential or device address, and the payout only for `p2pool`.
 #[derive(Debug, Clone)]
 pub struct ServerFrame {
     pub network: MiningNetwork,
@@ -140,6 +140,17 @@ pub struct ServerFrame {
     pub connect: ConnectInfo,
     /// The open Device panel's page.
     pub panel: Option<PanelFrame>,
+    /// The P2Pool node the server runs or joins, whose screens `p` opens.
+    pub p2pool: Option<P2poolNode>,
+}
+
+/// A P2Pool node whose screens a view can open
+/// (`crate::p2pool::view::Screens`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P2poolNode {
+    pub api: String,
+    /// The payout address, whose place in the PPLNS window shows first.
+    pub own: String,
 }
 
 /// The open Device panel: its page as the terminal shows it, and what the

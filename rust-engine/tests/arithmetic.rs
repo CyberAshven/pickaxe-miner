@@ -393,10 +393,98 @@ fn portable_rfc6979_retry_steps_match_model() {
     }
 }
 
+/// SHA-256 message padding, written out independently of the engine.
+fn sha256_padded(message: &[u8]) -> Vec<u8> {
+    let mut padded = message.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&(message.len() as u64 * 8).to_be_bytes());
+    padded
+}
+
+/// The native T2 block assembler at every layout, the eleventh block of
+/// shift 17 included, against an independently serialized transaction, and
+/// the compression chain over those blocks against RustCrypto's HASH256.
+#[test]
+fn t2_blocks_match_serialized_transactions_at_every_shift() {
+    use pickaxe_rust_engine::{sha256, t2_block};
+    macro_rules! check {
+        ($shift:literal) => {{
+            const SHIFT: usize = $shift;
+            assert_eq!(
+                t2_block::padded_bytes(SHIFT),
+                if SHIFT < 17 { 640 } else { 704 }
+            );
+            for j in [0u32, 1, 255, 256, 65535] {
+                let baton = 0xffff_ffffu64 - SHIFT as u64;
+                let reward = 0x1_0000_0000u64 + SHIFT as u64;
+                let mut tx: Vec<u8> = (0..615 + SHIFT)
+                    .map(|i| ((i * 137 + SHIFT * 73) ^ (i >> 2)) as u8)
+                    .collect();
+                tx[491 + SHIFT..499 + SHIFT].copy_from_slice(&baton.to_le_bytes());
+                tx[578 + SHIFT..586 + SHIFT].copy_from_slice(&reward.to_le_bytes());
+                // Bytes past the transaction must never reach the blocks.
+                let mut source = tx.clone();
+                source.resize(704, 0xa5);
+                let mut completed = tx.clone();
+                completed[491 + SHIFT..499 + SHIFT]
+                    .copy_from_slice(&(baton + u64::from(j)).to_le_bytes());
+                completed[578 + SHIFT..586 + SHIFT]
+                    .copy_from_slice(&(reward - u64::from(j)).to_le_bytes());
+                let padded = sha256_padded(&completed);
+                assert_eq!(padded.len(), t2_block::sha256_blocks(SHIFT) * 64);
+                let expected = |block: usize| -> [u32; 16] {
+                    core::array::from_fn(|i| {
+                        let at = block * 64 + i * 4;
+                        u32::from_be_bytes(padded[at..at + 4].try_into().unwrap())
+                    })
+                };
+                // Block 10 exists only when the layout has eleven blocks,
+                // as in the engine; its padding offsets assume it.
+                let mut blocks = unsafe {
+                    vec![
+                        t2_block::block::<SHIFT, 7>(source.as_ptr(), baton, reward, j),
+                        t2_block::block::<SHIFT, 8>(source.as_ptr(), baton, reward, j),
+                        t2_block::block::<SHIFT, 9>(source.as_ptr(), baton, reward, j),
+                    ]
+                };
+                if t2_block::sha256_blocks(SHIFT) > 10 {
+                    blocks.push(unsafe {
+                        t2_block::block::<SHIFT, 10>(source.as_ptr(), baton, reward, j)
+                    });
+                }
+                assert_eq!(7 + blocks.len(), t2_block::sha256_blocks(SHIFT));
+                let mut state = sha256::INITIAL;
+                for block in padded[..448].chunks_exact(64) {
+                    sha256::compress_bytes(&mut state, block.try_into().unwrap());
+                }
+                for (index, block) in blocks.iter().enumerate() {
+                    assert_eq!(*block, expected(7 + index), "shift {SHIFT}, j {j}");
+                    sha256::compress(&mut state, *block);
+                }
+                let digest: [u8; 32] = Sha256::digest(Sha256::digest(&completed)).into();
+                assert_eq!(sha256::hash_state(state), digest, "shift {SHIFT}, j {j}");
+            }
+        }};
+    }
+    check!(0);
+    check!(1);
+    check!(2);
+    check!(3);
+    check!(13);
+    check!(14);
+    check!(15);
+    check!(16);
+    check!(17);
+}
+
 #[test]
 fn portable_transaction_words_match_serialized_bytes() {
     use pickaxe_rust_engine::window;
-    for shift in 0..=16usize {
+    // Shift 17 (632 bytes) pads into an eleventh block.
+    for shift in 0..=17usize {
         let length = 615 + shift;
         let seed = |tag: &str| -> [u8; 32] { Sha256::digest(format!("{tag}{shift}")).into() };
         let mut template: Vec<u8> = (0..length).map(|i| (i * 7 + shift) as u8).collect();
@@ -407,18 +495,16 @@ fn portable_transaction_words_match_serialized_bytes() {
         completed[390 + shift..394 + shift].copy_from_slice(&nonce.to_le_bytes());
         completed[426 + shift..458 + shift].copy_from_slice(&r);
         completed[458 + shift..490 + shift].copy_from_slice(&s);
-        let mut padded = completed.clone();
-        padded.push(0x80);
-        padded.resize(632, 0);
-        padded.extend_from_slice(&(length as u64 * 8).to_be_bytes());
-        assert_eq!(padded.len(), 640);
+        let padded = sha256_padded(&completed);
+        assert_eq!(padded.len(), if shift < 17 { 640 } else { 704 });
+        assert_eq!(window::padded_end(length), padded.len());
         let mut packed = template.clone();
         packed.resize(632, 0);
         let packed: Vec<u32> = packed
             .chunks(4)
             .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
             .collect();
-        for w in 0..64 {
+        for w in 0..(padded.len() - 384) / 4 {
             let expected = u32::from_be_bytes(padded[384 + w * 4..388 + w * 4].try_into().unwrap());
             assert_eq!(
                 window::tx_word(&packed, shift, length, nonce, be_words(&r), be_words(&s), w),

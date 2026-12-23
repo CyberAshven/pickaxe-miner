@@ -4,7 +4,8 @@
 //! and its `/ws` feed of new shares and peers, only while the screens are
 //! open. `p` opens them on the P2Pool screen and on the ASIC server's
 //! dashboards while Pickaxe runs or joins P2Pool; `pickaxe p2pool view`
-//! opens them for any node. Esc, p or q comes back.
+//! opens them for any node. Esc, p or q comes back. The desktop window draws
+//! the same screens on its ASIC server's P2Pool page (`gui/p2pool.rs`).
 //! Why: P2Pool's own view of the share chain, its miners, a miner's place in
 //! the PPLNS window, the blocks found and the peers, one key away. Pickaxe
 //! stays a user of P2Pool: it reads the API with GETs and draws P2Pool's
@@ -43,33 +44,25 @@ const LIVE_RETRY: Duration = Duration::from_secs(15);
 const LIVE_READ: Duration = Duration::from_secs(1);
 /// The Miners tab in [`POOL_TABS`].
 const MINERS_TAB: usize = 2;
+/// The rows P2Pool's tab bar takes at the top of its screens.
+const TAB_BAR_ROWS: u16 = 3;
 
-/// The API port of P2Pool's sample configuration, where the screens look
-/// for a joined P2Pool node's API unless told otherwise.
-pub const SAMPLE_API_PORT: u16 = 46884;
+/// The screens' tabs, in order.
+pub const TABS: [&str; 5] = POOL_TABS;
+
+/// Neighbouring cells of one row drawn in one style.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub text: String,
+    pub style: ratatui::style::Style,
+}
+
+pub use crate::config::{p2pool_api_base as api_base, P2POOL_SAMPLE_API_PORT as SAMPLE_API_PORT};
 
 /// The API of the P2Pool node Pickaxe runs (`pickaxe p2pool run`, or the ASIC
 /// server's own P2Pool).
 pub fn own_api() -> String {
     format!("http://127.0.0.1:{}", super::launch::API_PORT)
-}
-
-/// `url` as the API's base: http or https, with no login, query or trailing
-/// slash.
-pub fn api_base(url: &str) -> Result<String, String> {
-    let url = url.trim().trim_end_matches('/');
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(format!(
-            "{url}: P2Pool's API is an http:// or https:// address, such as \
-             http://127.0.0.1:{SAMPLE_API_PORT}"
-        ));
-    }
-    if url.contains(['@', '?', '#']) || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return Err("P2Pool's API address takes no login, query or spaces".into());
-    }
-    crate::http::host_of(url)?;
-    Ok(url.to_owned())
 }
 
 /// The API of a P2Pool node joined at `upstream` (`HOST:PORT`): at the port
@@ -415,7 +408,8 @@ impl Screens {
         &self.api
     }
 
-    fn miner_addresses(&self) -> Vec<String> {
+    /// The miners on this node, as the Miners tab lists them.
+    pub fn miner_addresses(&self) -> Vec<String> {
         lock(&self.feed.data)
             .miners
             .ready()
@@ -448,11 +442,17 @@ impl Screens {
         use ratatui::layout::{Constraint, Layout};
         let areas =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(frame.area());
+        self.draw_pool(frame, areas[0]);
+        frame.render_widget(ratatui::widgets::Paragraph::new(self.hints()), areas[1]);
+    }
+
+    /// P2Pool's own views in `area`, without the key hints.
+    fn draw_pool(&self, frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect) {
         let data = lock(&self.feed.data);
         let count = data.miners.ready().map_or(0, |miners| miners.miners.len());
         pool::render(
             frame,
-            areas[0],
+            area,
             &PoolScreen {
                 tab: self.tab,
                 expected: Some(self.expected),
@@ -473,21 +473,101 @@ impl Screens {
                 live_error: data.live_error.as_deref(),
             },
         );
-        frame.render_widget(ratatui::widgets::Paragraph::new(self.hints()), areas[1]);
+    }
+
+    // What: the open tab as rows of styled text, `width` cells wide and as
+    // tall as its table (at least `height` rows), without P2Pool's tab bar.
+    // Why: the window scrolls and has its own tabs, and draws P2Pool's views
+    // rather than a second version of them.
+    // Look here if: the window's P2Pool page starts with a cut border, or
+    // misses rows the terminal shows.
+    pub fn rows(&self, width: u16, height: u16) -> Vec<Vec<Run>> {
+        use ratatui::{backend::TestBackend, Terminal};
+        let height = self.table_rows().max(height).saturating_add(TAB_BAR_ROWS);
+        let Ok(mut terminal) = Terminal::new(TestBackend::new(width, height));
+        let Ok(_) = terminal.draw(|frame| self.draw_pool(frame, frame.area()));
+        let buffer = terminal.backend().buffer();
+        (TAB_BAR_ROWS..height)
+            .map(|y| {
+                let mut runs: Vec<Run> = Vec::new();
+                for x in 0..width {
+                    let cell = &buffer[(x, y)];
+                    let style = cell.style();
+                    match runs.last_mut() {
+                        Some(run) if run.style == style => run.text.push_str(cell.symbol()),
+                        _ => runs.push(Run {
+                            text: cell.symbol().to_owned(),
+                            style,
+                        }),
+                    }
+                }
+                runs
+            })
+            .collect()
+    }
+
+    /// The rows the open tab needs to show every entry it has: the entries
+    /// (each list is bounded where it is read) and what is drawn around them.
+    fn table_rows(&self) -> u16 {
+        let data = lock(&self.feed.data);
+        let count = |entries: usize, around: u16| {
+            u16::try_from(entries)
+                .unwrap_or(u16::MAX)
+                .saturating_add(around)
+        };
+        match self.tab {
+            1 => count(
+                pool::merged_shares(&data.shares, &data.live_shares).len(),
+                5,
+            ),
+            MINERS_TAB => count(data.miners.ready().map_or(0, |m| m.miners.len()), 13),
+            3 => count(data.found_blocks.ready().map_or(0, Vec::len), 4),
+            4 => count(data.peers.ready().map_or(0, Vec::len), 15),
+            _ => 0,
+        }
+    }
+
+    /// The open tab in [`TABS`].
+    pub fn tab(&self) -> usize {
+        self.tab
+    }
+
+    pub fn open_tab(&mut self, tab: usize) {
+        self.tab = tab.min(TABS.len() - 1);
+        self.miners_focused = false;
+    }
+
+    /// Whether the open tab lists the node's miners.
+    pub fn on_miners(&self) -> bool {
+        self.tab == MINERS_TAB
+    }
+
+    /// Reads every route again now.
+    pub fn refresh(&self) {
+        let _ = self.feed.wake.send(());
+    }
+
+    /// The miner whose place in the PPLNS window shows.
+    pub fn shown_miner(&self) -> Option<String> {
+        lock(&self.feed.data).miner_address.clone()
+    }
+
+    /// Shows the place of the miner at `address` in the PPLNS window.
+    pub fn show_miner(&self, address: &str) {
+        let mut data = lock(&self.feed.data);
+        if data.miner_address.as_deref() != Some(address) {
+            data.miner_address = Some(address.to_owned());
+            data.miner = Remote::Loading;
+        }
+        drop(data);
+        self.refresh();
     }
 
     /// Asks for the miner under the cursor's place in the PPLNS window.
     fn pick(&mut self, addresses: &[String]) {
-        let Some(address) = addresses.get(self.miners_selected) else {
-            return;
-        };
-        let mut data = lock(&self.feed.data);
-        if data.miner_address.as_deref() != Some(address.as_str()) {
-            data.miner_address = Some(address.clone());
-            data.miner = Remote::Loading;
+        if let Some(address) = addresses.get(self.miners_selected) {
+            self.show_miner(address);
         }
-        drop(data);
-        let _ = self.feed.wake.send(());
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Step {
@@ -531,9 +611,7 @@ impl Screens {
                     self.miners_focused = true;
                 }
             }
-            KeyCode::Char('r' | 'R') => {
-                let _ = self.feed.wake.send(());
-            }
+            KeyCode::Char('r' | 'R') => self.refresh(),
             KeyCode::Esc | KeyCode::Char('p' | 'P' | 'q' | 'Q') => return Step::Back,
             _ => {}
         }
@@ -580,7 +658,7 @@ pub fn run(api: &str, network: MiningNetwork, own: Option<&str>) -> Result<(), S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -633,7 +711,7 @@ mod tests {
 
     /// A node on 127.0.0.1 answering every route as [`answer`] says, and
     /// the paths it was asked for.
-    fn fake_node() -> (String, Arc<Mutex<Vec<String>>>) {
+    pub(crate) fn fake_node() -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -728,6 +806,74 @@ mod tests {
             masked("│ bchtest:qq9z…k3f │ bitcoincash:qpx"),
             "│ bchtest:<address> │ bitcoincash:<address>"
         );
+    }
+
+    // What: the window's rows are the terminal's without the tab bar and the
+    // key hints, at least as tall as asked, and grow with the tab's table.
+    // Look here if: rows, table_rows or TAB_BAR_ROWS changes, or the pinned
+    // p2poolv2_tui changes the height of its tab bar.
+    #[test]
+    fn the_windows_rows_are_the_terminals_without_its_tab_bar() {
+        let (api, _) = fake_node();
+        let mut screens = Screens::open(&api, MiningNetwork::Chipnet, Some(PAYOUT), None).unwrap();
+        wait_for(&screens, "the last route", |data| {
+            !matches!(data.peers, Remote::Loading)
+        });
+        let text = |screens: &Screens, height| {
+            screens
+                .rows(100, height)
+                .iter()
+                .map(|row| row.iter().map(|run| run.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        for (tab, title) in [
+            " Overview ",
+            " Shares ",
+            " Miners on",
+            " Blocks found",
+            " Share chain peers ",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            screens.open_tab(tab);
+            let rows = text(&screens, 24);
+            assert_eq!(rows.len(), 24);
+            assert!(rows[0].starts_with(&format!("┌{title}")), "{}", rows[0]);
+            assert!(rows.iter().all(|row| !row.contains("Esc")), "{rows:?}");
+            assert!(rows.iter().all(|row| row.chars().count() == 100));
+        }
+        // Every block shows, however short the page.
+        screens.open_tab(3);
+        for blocks in [1usize, 20, MAX_FOUND_BLOCKS] {
+            {
+                let mut data = lock(&screens.feed.data);
+                let Remote::Ready(found) = &mut data.found_blocks else {
+                    panic!("no blocks");
+                };
+                let one = found[0].clone();
+                *found = (0..blocks)
+                    .map(|index| FoundBlock {
+                        bitcoin_height: 1_000 + index as u64,
+                        ..one.clone()
+                    })
+                    .collect();
+            }
+            let rows = text(&screens, 1);
+            assert_eq!(rows.len(), blocks + 4);
+            for index in [0, blocks - 1] {
+                let height = format!("1,{index:03}");
+                assert!(rows.iter().any(|row| row.contains(&height)), "{height}");
+            }
+        }
+        // A miner chosen by address, as with Enter on its row.
+        screens.open_tab(MINERS_TAB);
+        assert_eq!(screens.miner_addresses(), [OTHER, PAYOUT]);
+        assert_eq!(screens.shown_miner().as_deref(), Some(PAYOUT));
+        screens.show_miner(OTHER);
+        assert_eq!(screens.shown_miner().as_deref(), Some(OTHER));
+        screens.open_tab(usize::MAX);
+        assert_eq!(screens.tab(), TABS.len() - 1);
     }
 
     // What: the screens read every route of a node's API, show P2Pool's own

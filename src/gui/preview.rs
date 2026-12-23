@@ -390,6 +390,7 @@ fn asic_board() -> AsicBoard {
             )),
         },
         panel: None,
+        p2pool: None,
     };
     AsicBoard {
         live: true,
@@ -896,6 +897,113 @@ fn gui_preview_asic() {
         });
     }
     save("asic-panel.png", SIZE, |ui| asic::show(ui, &asic, &servers));
+}
+
+/// A server at a P2Pool node whose API is `api`, on P2Pool's page.
+#[cfg(feature = "stratum-v2")]
+fn p2pool_board(api: String) -> AsicBoard {
+    let mut board = asic_board();
+    if let Some(frame) = board.frame.as_mut() {
+        frame.p2pool = Some(crate::stratum_v2::view::P2poolNode {
+            api,
+            own: "bchtest:qrpayoutexample".into(),
+        });
+    }
+    board
+}
+
+/// The P2Pool page opens by its tab, shows what the node answers on each of
+/// P2Pool's tabs, reads the node only while it shows, and is offered only
+/// while the server runs with a P2Pool node.
+#[cfg(feature = "stratum-v2")]
+#[test]
+fn the_p2pool_page_shows_the_nodes_screens() {
+    use egui_kittest::{kittest::Queryable, Harness};
+    fn wait(harness: &mut Harness<'_>, text: &str) {
+        let start = Instant::now();
+        while harness.query_all_by_label_contains(text).next().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{text}");
+            std::thread::sleep(Duration::from_millis(20));
+            harness.run_steps(1);
+        }
+    }
+    let (api, asked) = crate::p2pool::view::tests::fake_node();
+    let board = std::cell::RefCell::new(p2pool_board(api));
+    let link = AsicLink::default();
+    let mut harness = Harness::builder()
+        .with_size(SIZE)
+        .with_context_setup(super::setup_context)
+        .build_ui(|ui| asic::show(ui, &board.borrow(), &link));
+    harness.run_steps(4);
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "read before it was opened"
+    );
+    harness.get_by_label("P2Pool").click();
+    harness.run_steps(2);
+    wait(&mut harness, "Share chain tip");
+    for (tab, shows) in [
+        ("P2Pool Shares", "aa11bb22"),
+        ("P2Pool Blocks", "329,096"),
+        ("P2Pool Peers", "needs this node's API login"),
+        ("P2Pool Miners", "Next block payout"),
+    ] {
+        harness.get_by_label(tab).click();
+        harness.run_steps(2);
+        wait(&mut harness, shows);
+    }
+    harness.check_accessibility();
+    // Its keys: 1 is the Overview, Esc goes back to the workers.
+    harness.event(egui::Event::Text("1".into()));
+    harness.run_steps(2);
+    wait(&mut harness, "Share chain tip");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert!(harness.query_by_label_contains("Workers · ").is_some());
+    // Without a P2Pool node, or once the server ended, there is no page.
+    harness.event(egui::Event::Text("p".into()));
+    harness.run_steps(2);
+    wait(&mut harness, "Share chain tip");
+    board.borrow_mut().ended = true;
+    harness.run_steps(3);
+    assert!(harness.query_by_label("P2Pool").is_none());
+    assert!(harness.query_by_label_contains("Workers · ").is_some());
+}
+
+/// P2Pool's page, at the window's usual and smallest sizes.
+#[cfg(feature = "stratum-v2")]
+#[test]
+#[ignore = "renders with the GPU; run on request"]
+fn gui_preview_p2pool() {
+    let (api, asked) = crate::p2pool::view::tests::fake_node();
+    let api = std::env::var("PICKAXE_P2POOL_API").unwrap_or(api);
+    let board = p2pool_board(api);
+    let link = AsicLink::default();
+    for (name, size, tab) in [
+        ("p2pool-overview.png", SIZE, "P2Pool Overview"),
+        ("p2pool-shares.png", SIZE, "P2Pool Shares"),
+        ("p2pool-miners.png", SIZE, "P2Pool Miners"),
+        ("p2pool-blocks.png", SIZE, "P2Pool Blocks"),
+        ("p2pool-peers.png", SIZE, "P2Pool Peers"),
+        ("p2pool-small.png", SMALL, "P2Pool Overview"),
+    ] {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(size)
+            .with_context_setup(super::setup_context)
+            .wgpu()
+            .build_ui(|ui| asic::show(ui, &board, &link));
+        use egui_kittest::kittest::Queryable;
+        harness.run_steps(2);
+        harness.get_by_label("P2Pool").click();
+        harness.run_steps(2);
+        std::thread::sleep(Duration::from_secs(2));
+        harness.get_by_label(tab).click();
+        harness.run_steps(4);
+        let path = out_dir().join(name);
+        harness.render().expect("render").save(&path).unwrap();
+        println!("wrote {}", path.display());
+    }
+    drop(asked);
 }
 
 /// The GPU dashboard keeps the token donations on its Advanced settings

@@ -8,7 +8,7 @@ use super::{
     server::{self, ServerConfig, ServerStats},
     telemetry::{AddressIssue, DeviceSnapshot},
     template::{compact_target, BchTemplate},
-    view::{ConnectInfo, PanelFrame, ServerControl, ServerFrame, ServerView},
+    view::{ConnectInfo, P2poolNode, PanelFrame, ServerControl, ServerFrame, ServerView},
 };
 use crate::{
     cli::StratumV2Command,
@@ -415,6 +415,7 @@ fn serve(
         job_declaration,
         p2pool_prepare_api,
         p2pool_api,
+        jd_verify_node,
         ..
     } = action
     else {
@@ -434,6 +435,19 @@ fn serve(
         crate::p2pool::http::validate_preparation_url(api)?;
         if !declaring || pools.is_empty() || !fallbacks.is_empty() {
             return Err("P2Pool own templates need an upstream, Job Declaration and no pool-template fallback".into());
+        }
+    }
+    // The pool's second node, which checks its payout answers
+    // (VerifyPayoutOutputs): its address with its key, as a pool's.
+    let jd_verify_node = jd_verify_node.as_deref().map(verify_node).transpose()?;
+    if let Some(verify) = &jd_verify_node {
+        if pools
+            .iter()
+            .any(|pool| crate::config::same_sv2_endpoint(&pool.address, &verify.address))
+        {
+            return Err(
+                "--jd-verify-node must be a different address than the declaring pool".into(),
+            );
         }
     }
     // The pool name under Job Declaration
@@ -756,6 +770,7 @@ fn serve(
                     && !super::sv1::names_donation(&pool.identity))
                 .then(|| donation.clone()),
                 operator_name: operator_name.clone(),
+                verify: jd_verify_node.clone(),
             })
             .collect();
         if p2pool_prepare_api.is_some() {
@@ -1345,6 +1360,10 @@ fn serve(
                     started: started.clone(),
                     devices_hint: devices_at.clone(),
                     connect: view_connect.clone().unwrap_or_default(),
+                    p2pool: p2pool_screens_api.as_ref().map(|api| P2poolNode {
+                        api: api.clone(),
+                        own: config.payout_address.clone(),
+                    }),
                     donation: donation_value,
                     next_donation,
                     setting_error,
@@ -1641,6 +1660,19 @@ fn donation_route(
             fallback: None,
         },
     }
+}
+
+/// The pool's second node from `--jd-verify-node`:
+/// stratum2+tcp://HOST:PORT/KEY, the key in the address as a pool's.
+fn verify_node(address: &str) -> Result<super::jd::verify::VerifyNode, String> {
+    let (address, key) =
+        super::split_pool_address(address).map_err(|error| format!("--jd-verify-node: {error}"))?;
+    let key = key.ok_or(
+        "--jd-verify-node needs the node's key in its address: stratum2+tcp://HOST:PORT/KEY",
+    )?;
+    let authority = authority_key(&key)
+        .map_err(|_| "--jd-verify-node's key is not an SV2 authority public key")?;
+    Ok(super::jd::verify::VerifyNode { address, authority })
 }
 
 /// The remote SV2 pools from `--upstream`, `--upstream-key` and
@@ -6033,6 +6065,22 @@ mod tests {
         ]);
         super::serve(action, &config, &path, false, false, None, Some(&view)).unwrap();
         view.frames.into_inner().unwrap().remove(0)
+    }
+
+    // What: a view gets the API of the P2Pool node joined, with the payout
+    // whose place its screens show first; a pool that is not P2Pool has none.
+    // Look here if: p2pool_screens_api or ServerFrame's p2pool changes.
+    #[test]
+    fn a_frame_names_the_joined_p2pool_node() {
+        assert_eq!(pool_frame(&[]).p2pool, None);
+        let joined = pool_frame(&["--p2pool-api", "http://127.0.0.1:46885/"]);
+        assert_eq!(
+            joined.p2pool,
+            Some(P2poolNode {
+                api: "http://127.0.0.1:46885".into(),
+                own: crate::config::CHIPNET_DONATION_ADDRESS.into(),
+            })
+        );
     }
 
     // What: with --upstream, an explicit --listen opens the SV2 door —

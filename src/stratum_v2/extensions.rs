@@ -478,6 +478,17 @@ pub fn requirement_refusal(
     .frame()
 }
 
+/// Formats requested extension ids for refusal warnings (`none` when empty).
+pub fn format_extensions(ids: &[u16]) -> String {
+    if ids.is_empty() {
+        return "none".to_owned();
+    }
+    ids.iter()
+        .map(|id| format!("0x{id:04X}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The CashTokens merge-mining disclosure extension's id.
 pub const MERGE_DISCLOSURE: u16 = 0x4D4D;
 

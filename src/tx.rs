@@ -381,12 +381,13 @@ impl PhotonLayout {
     /// Layout of the age 0..=16 reference vector.
     pub const BASE: Self = Self { shift: 0 };
     /// Layout shifts with GPU kernels: the v0 reference vector at every age
-    /// push width, and the 273-byte v3.2 contract (14 bytes past v0) up to
-    /// age 32767. Its age 32768..=65534 layout (shift 17) would need an
-    /// eleventh SHA-256 block. Each shift is a separate kernel build.
-    pub const GPU_SHIFTS: [usize; 7] = [0, 1, 2, 3, 14, 15, 16];
+    /// push width, and the 273-byte v3.2 contract (14 bytes past v0) at every
+    /// age the covenant accepts. Its age 32768..=65534 layout (shift 17, 632
+    /// bytes) pads into an eleventh SHA-256 block. Each shift is a separate
+    /// kernel build.
+    pub const GPU_SHIFTS: [usize; 8] = [0, 1, 2, 3, 14, 15, 16, 17];
     /// Widest layout the GPU kernels are built for.
-    pub const MAX_SHIFT: usize = 16;
+    pub const MAX_SHIFT: usize = 17;
     /// Covenant bound: `age < 65535`.
     pub const MAX_AGE: u32 = 65_534;
 
@@ -582,7 +583,7 @@ pub struct TemplateParams {
 }
 
 /// Builds a template with GPU layout `shift` for kernel tests: the v0
-/// reference contract for shifts 0..=3 and the v3.2 contract for 14..=16.
+/// reference contract for shifts 0..=3 and the v3.2 contract for 14..=17.
 #[cfg(test)]
 pub fn template_for_shift(shift: usize, params: impl Fn(u32) -> TemplateParams) -> Vec<u8> {
     let (deployment, age) = match shift {
@@ -593,11 +594,25 @@ pub fn template_for_shift(shift: usize, params: impl Fn(u32) -> TemplateParams) 
         14 => (&crate::protocol::MAINNET_PHOTON, 10),
         15 => (&crate::protocol::MAINNET_PHOTON, 17),
         16 => (&crate::protocol::MAINNET_PHOTON, 128),
+        17 => (&crate::protocol::MAINNET_PHOTON, 32_768),
         _ => panic!("no GPU kernels for layout shift {shift}"),
     };
     let tx = build_photon_template_bytes_for_deployment(&params(age), deployment).unwrap();
     assert_eq!(PhotonLayout::for_tx_len(tx.len()).unwrap().shift(), shift);
     tx
+}
+
+// What: a baton amount for kernel tests whose low bytes carry when T2 adds
+// up to 65535, with the carry kept inside the grind block at `shift`.
+// Why: at shift 17 only the low 4 baton bytes sit in bytes 448..511, so a
+// carry out of the low 32 bits changes block 8 and `supports_t2_window`
+// refuses the job. Shifts 0..=16 keep at least 5 bytes there.
+// Look here if: a T2 kernel test fails `supports_t2_window` at a new shift.
+#[cfg(test)]
+pub fn t2_carry_baton(shift: usize) -> u128 {
+    let window_bytes = 512 - (491 + shift).min(512);
+    let carry_bit = 8 * window_bytes.clamp(4, 5) - 8;
+    (1u128 << 49) + (1u128 << carry_bit) - 8
 }
 
 /// Reference layout from miner.js `buildPhotonTemplateBytes` (single reward
@@ -1050,14 +1065,14 @@ mod tests {
                 (127, 630, 15),
                 (128, 631, 16),
                 (32_767, 631, 16),
+                // The eleventh SHA-256 block, up to the covenant bound.
+                (32_768, 632, 17),
+                (65_534, 632, 17),
             ] {
                 let layout = PhotonLayout::for_age_with_deployment(age, &deployment).unwrap();
                 assert_eq!(layout.tx_bytes(), bytes);
                 assert_eq!(layout.shift(), shift);
             }
-            // Age 32768 and older would need an eleventh SHA-256 block.
-            let error = PhotonLayout::for_age_with_deployment(32_768, &deployment).unwrap_err();
-            assert!(error.contains("shift 17"), "{error}");
             assert!(PhotonLayout::for_age_with_deployment(65_535, &deployment).is_err());
         }
         assert_eq!(
@@ -1305,9 +1320,10 @@ mod tests {
         }
         assert!(PhotonLayout::for_age(65_535).is_err());
         assert!(PhotonLayout::for_tx_len(614).is_err());
-        for len in [619, 628, 632] {
+        for len in [619, 628, 633] {
             assert!(PhotonLayout::for_tx_len(len).is_err(), "{len}");
         }
+        assert_eq!(PhotonLayout::for_tx_len(632).unwrap().shift(), 17);
     }
 
     #[test]

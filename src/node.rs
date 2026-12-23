@@ -504,6 +504,36 @@ fn fetch_native_chain_tip(url: &str) -> Result<(u32, String), String> {
     Ok((height, bestblock))
 }
 
+/// The timestamps of blocks first..=last from the node: `getblockhash` for
+/// the last, then verbose `getblockheader` back along `previousblockhash`,
+/// which every node interface answers.
+fn native_block_times(url: &str, first: u32, last: u32) -> Result<Vec<u32>, String> {
+    let hash = rpc_call(url, "getblockhash", json!([last]))?;
+    let mut hash = hash
+        .as_str()
+        .ok_or("getblockhash returned a non-string result")?
+        .to_owned();
+    let mut times = Vec::with_capacity((last - first + 1) as usize);
+    for height in (first..=last).rev() {
+        let header = rpc_call(url, "getblockheader", json!([hash, true]))?;
+        times.push(
+            header
+                .get("time")
+                .and_then(Value::as_u64)
+                .and_then(|time| u32::try_from(time).ok())
+                .ok_or_else(|| format!("getblockheader omitted the time of block {height}"))?,
+        );
+        if height > first {
+            hash = header
+                .get("previousblockhash")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("getblockheader omitted the parent of block {height}"))?
+                .to_owned();
+        }
+    }
+    Ok(times)
+}
+
 /// Validates and publishes the native PHOTON snapshot.
 fn finalize_native_photon_snapshot(
     url: &str,
@@ -542,11 +572,19 @@ fn finalize_native_photon_snapshot(
         return Err("native PHOTON baton changed during consistency check".into());
     }
 
+    let switch = crate::protocol::faster_blocks_switch(
+        deployment,
+        height,
+        bestblock,
+        crate::live_job::unix_now(),
+        |first, last| native_block_times(url, first, last),
+    )?;
     let derived = derive_photon_state(
         &second_baton.commitment_hex,
         second_baton.token_amount,
         height,
         second_baton.height,
+        switch,
     )?;
     let job = LiveJob {
         url: redact_url(url),
@@ -4210,6 +4248,35 @@ mod gbt_tests {
     // published).
     // Why: the operator wants Pickaxe proven compatible with Knuth.
     // Look here if: a Knuth release changes what it answers.
+    #[test]
+    fn native_block_times_walk_back_from_the_last_block() {
+        let (url, server) = serve_json_rpc_sequence(vec![
+            ("getblockhash", json!("cc".repeat(32))),
+            (
+                "getblockheader",
+                json!({"time": 1_300, "previousblockhash": "bb".repeat(32)}),
+            ),
+            (
+                "getblockheader",
+                json!({"time": 1_200, "previousblockhash": "aa".repeat(32)}),
+            ),
+            ("getblockheader", json!({"time": 1_100})),
+        ]);
+        assert_eq!(
+            native_block_times(&url, 10, 12),
+            Ok(vec![1_300, 1_200, 1_100])
+        );
+        server.join().unwrap();
+
+        // A header without its parent ends the walk with an error.
+        let (url, server) = serve_json_rpc_sequence(vec![
+            ("getblockhash", json!("cc".repeat(32))),
+            ("getblockheader", json!({"time": 1_300})),
+        ]);
+        assert!(native_block_times(&url, 11, 12).is_err());
+        server.join().unwrap();
+    }
+
     // What: the reads every interface offers, checked live against one
     // node URL (`grpcs://` bchd, `grpc://` or `capnp://` Knuth, or
     // JSON-RPC): the node's report, its tip by height and hash, the tip's
@@ -4293,6 +4360,37 @@ mod gbt_tests {
         };
         let refused = rpc_call(&wrong, "getblockcount", json!([])).unwrap_err();
         report("wrong login", &refused);
+    }
+
+    #[test]
+    // Compares what a bchd with `--scantxoutset` finds over its two interfaces.
+    // Look here if: bchd changes the messages of `ScanTxOutSet`.
+    #[ignore = "needs PICKAXE_LIVE_NODE_URL (bchd gRPC), PICKAXE_LIVE_JSON_RPC_URL and PICKAXE_LIVE_SCAN"]
+    fn live_bchd_scan_is_the_same_over_grpc_and_json_rpc() {
+        let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} required"));
+        let (grpc, json_rpc) = (
+            env("PICKAXE_LIVE_NODE_URL"),
+            env("PICKAXE_LIVE_JSON_RPC_URL"),
+        );
+        let start = json!(["start", [env("PICKAXE_LIVE_SCAN")]]);
+        let over_grpc = rpc_call(&grpc, "scantxoutset", start.clone()).unwrap();
+        println!("{over_grpc:#}");
+        assert_eq!(over_grpc["success"], true);
+        assert_ne!(over_grpc["unspents"], json!([]), "nothing to compare");
+        assert_eq!(
+            over_grpc,
+            rpc_call(&json_rpc, "scantxoutset", start).unwrap()
+        );
+        for (action, answer) in [("status", Value::Null), ("abort", json!(false))] {
+            for url in [&grpc, &json_rpc] {
+                assert_eq!(
+                    rpc_call(url, "scantxoutset", json!([action])).unwrap(),
+                    answer
+                );
+            }
+        }
+        let refused = rpc_call(&grpc, "scantxoutset", json!(["start", ["raw(zz)"]])).unwrap_err();
+        assert!(refused.contains("scan object 0"), "{refused}");
     }
 
     #[test]

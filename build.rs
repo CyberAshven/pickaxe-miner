@@ -9,7 +9,7 @@ fn main() {
         return;
     }
     // (generated directory, shaders, shared sources) per portable artifact set.
-    verify("reference/shared-t2", 17, 10);
+    verify("reference/shared-t2", 18, 10);
     verify("reference/shared-stages", 2, 15);
     verify("reference/shared-electric", 1, 10);
 }

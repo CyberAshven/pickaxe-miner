@@ -88,9 +88,9 @@ Unchanged Rust PTX SHA-256:
 
 ## Replacing the existing downloads
 
-After merge and successful checks, dispatch Release from the exact merged
-commit with `tag=pickaxe-miner-v0.0.3` and `source_commit=<full merged SHA>`.
-The workflow requires that commit to be on master and descend from the original
-tag. It rebuilds the archives, checksums and attestations, and records the actual
-source commit and source archive in the release notes. The original tag and
-already-installed binaries remain unchanged.
+Releases are no longer started by hand. To rebuild the downloads of the current
+version, change `.github/release-replace` so that it names the tag, and merge
+that to `master`. The workflow requires the merged commit to be on master and to
+descend from the tag. It rebuilds the archives, checksums and attestations, moves
+the tag forward to that commit and records the source commit in the release
+notes. Already-installed binaries remain unchanged.

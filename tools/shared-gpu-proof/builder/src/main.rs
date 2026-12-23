@@ -87,8 +87,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err("Expected one portable module per layout".into());
         };
         let directory = output.join("filter");
-        if modules.len() != 17 {
-            return Err("Expected exactly 17 layout kernels".into());
+        if modules.len() != 18 {
+            return Err("Expected exactly 18 layout kernels".into());
         }
         fs::create_dir_all(&directory)?;
         for (name, path) in modules {
