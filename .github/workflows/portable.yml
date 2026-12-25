@@ -85,18 +85,15 @@ jobs:
           PICKAXE_WGPU_STAGES=wgsl cargo test --locked --release --lib --no-default-features --features portable-wgpu wgpu_photon::tests::t2_gpu_end_to_end_boundaries_and_rotations -- --ignored --exact --test-threads=1 --nocapture
           cargo test --locked --release --lib --no-default-features --features portable-wgpu electric::gpu::tests::electric_portable_matches_independent_hashes_if_wgpu_present -- --ignored --exact --test-threads=1 --nocapture
 
-  apple-silicon:
-    name: macOS ARM64
+  # What: Apple's compiler, which exists only on macOS, accepts the shaders
+  # the job above generated.
+  # Why: a job of its own, so the macOS package does not wait for them.
+  metal-shaders:
+    name: Shared Rust shaders on Apple Metal
     needs: shared-rust-gpu
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.source-ref }}
-          persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: pickaxe-shared-gpu-${{ inputs.source-ref }}
@@ -107,6 +104,18 @@ jobs:
           for shader in artifacts/shared-gpu-proof/filter/*.metal artifacts/shared-gpu-proof/stages/*.metal artifacts/shared-gpu-proof/electric/*.metal; do
             xcrun -sdk macosx metal -c "$shader" -o "${shader%.metal}.air"
           done
+
+  apple-silicon:
+    name: macOS ARM64
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.source-ref }}
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy
       - name: Check shared application and Metal backend
         run: |
           rustup default stable

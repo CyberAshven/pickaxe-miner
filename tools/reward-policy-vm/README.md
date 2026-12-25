@@ -33,3 +33,9 @@ Run:
 npm ci
 npm test
 ```
+
+`npm test` compiles the miner to export the transactions it checks. A test run
+can write them instead: set `PICKAXE_DIRECT_REWARD_PROOF`,
+`PICKAXE_ELECTRIC_PROOF` and `PICKAXE_MERGE_VM_PROOF` to absolute file paths,
+run the whole Rust suite, then `npm test` with the same variables. The release
+workflow does that on every platform, so the proof covers its release build.

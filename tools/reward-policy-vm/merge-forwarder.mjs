@@ -13,8 +13,10 @@ import { createVirtualMachineBch2026, hexToBin } from '@bitauth/libauth';
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), 'pickaxe-merge-vm-'));
 try {
-  const path = process.argv[2] ?? join(temp, 'forwarders.json');
-  if (!process.argv[2]) {
+  // As in direct-reward.mjs: a test run that set the variable wrote the file.
+  const written = process.argv[2] || process.env.PICKAXE_MERGE_VM_PROOF;
+  const path = written || join(temp, 'forwarders.json');
+  if (!written) {
     const run = spawnSync('cargo', ['test', '--locked', '--no-default-features',
       '--features', 'stratum-v2', '--lib',
       'stratum_v2::merge::header::tests::vm_forwarder_vectors', '--', '--exact'], {

@@ -1,0 +1,71 @@
+name: HIP code objects
+
+# Called for ordinary CI and by the release workflow, which packs the result
+# into both x86_64 archives. Always use the source revision chosen by the
+# caller.
+on:
+  workflow_call:
+    inputs:
+      source-ref:
+        description: Exact source revision shared with the calling build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # What: every supported Radeon target (RDNA2, RDNA3 and RDNA4) for native
+  # HIP T2, three or four per runner, built side by side there.
+  # Why: one build uses one of a runner's four processors, and one runner per
+  # target took ten of the twenty jobs GitHub runs at once for us.
+  # Look here if: a new target is added; give it to the shortest row, and
+  # name it in the packaging steps of release.yml.
+  build:
+    name: ${{ matrix.archs }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        archs:
+          - gfx1030 gfx1031 gfx1032 gfx1034
+          - gfx1036 gfx1200 gfx1201
+          - gfx1100 gfx1101 gfx1102
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.source-ref }}
+          persist-credentials: false
+
+      - name: Install pinned ROCm HIP compiler
+        run: tools/install-hip-compiler.sh
+
+      - name: Install pinned Rust GPU compiler
+        run: rustup toolchain install nightly-2026-04-02 --profile minimal --component rust-src
+
+      - name: Build and verify the HSACO sets
+        shell: bash
+        env:
+          ARCHS: ${{ matrix.archs }}
+        run: |
+          set -euo pipefail
+          export PATH="/opt/rocm/bin:/opt/rocm/lib/llvm/bin:/opt/rocm/llvm/bin:${PATH}"
+          hipcc --version
+          read -ra archs <<< "${ARCHS}"
+          python3 tools/build_hip_set.py "${archs[@]}"
+
+      - name: Test the artifact validation on the built gfx1036 set
+        if: contains(matrix.archs, 'gfx1036')
+        run: python3 -m unittest tools.test_verify_hip_artifacts -v
+
+      # One folder per target; the packaging steps merge the three uploads.
+      - name: Upload verified code objects
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hip-codeobjects-${{ strategy.job-index }}
+          path: hip/build/
+          if-no-files-found: error
+          retention-days: 14

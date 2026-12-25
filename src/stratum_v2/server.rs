@@ -257,7 +257,7 @@ impl WorkSplit {
     /// there is any.
     pub fn shares(&self) -> Option<(f64, f64)> {
         let total = self.total();
-        (total > 0.0).then(|| (self.donation / total, self.fee / total))
+        (total > 0.0).then_some((self.donation / total, self.fee / total))
     }
 }
 
