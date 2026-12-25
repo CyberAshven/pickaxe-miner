@@ -182,17 +182,25 @@ class ReleaseChannelTest(unittest.TestCase):
 
     def test_publication_waits_for_the_tests(self):
         """Publish after the release tests, which packaging does not wait for."""
-        workflow = (Path(__file__).resolve().parents[1] /
-                    '.github/workflows/release.yml').read_text(encoding='utf-8')
+        workflows = Path(__file__).resolve().parents[1] / '.github/workflows'
+        workflow = (workflows / 'release.yml').read_text(encoding='utf-8')
         jobs = dict(re.findall(r'(?ms)^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:\n|\Z)',
                                workflow[workflow.index('\njobs:\n'):]))
-        needs = {name: re.findall(r'[\w-]+', re.search(
+        needs = {name: re.findall(r'\w[\w-]*', re.search(
                      r'(?m)^    needs:((?: \S+)?\n(?:      - \S+\n)*)', job)[1])
                  for name, job in jobs.items() if name != 'validate'}
         self.assertLessEqual({'tests', 'checksums', 'scanner-docker', 'runtime-docker'},
                              set(needs['release']))
-        self.assertNotIn('always()', jobs['release'])
-        self.assertIn('cargo test --locked --release --all-features', jobs['tests'])
+        # GitHub skips the release when a job before it failed or was cancelled,
+        # unless one of these says otherwise.
+        for name in ('release', 'hip', 'portable', 'scanner-docker'):
+            self.assertNotRegex((workflows / f'{name}.yml').read_text(encoding='utf-8'),
+                                r'continue-on-error|\b(always|cancelled|failure)\(', name)
+        for command in ('cargo test --locked --release --all-features', 'npm test'):
+            self.assertIn(f'run: {command}', jobs['tests'])
+        tested, packaged = (sorted(re.findall(r'(?m)^          - name: (.*)$', jobs[name]))
+                            for name in ('tests', 'package'))
+        self.assertEqual(tested, packaged)
         self.assertLessEqual({'build', 'cuda', 'hip'}, set(needs['package']))
         # A master push without a new version starts none of the builds.
         for name, before in needs.items():
