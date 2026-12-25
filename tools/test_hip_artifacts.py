@@ -5,15 +5,19 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import build_hip
+import build_hip_set
 import verify_hip_artifacts as verifier
 
 CONTRACT = json.loads(verifier.CONTRACT_PATH.read_text(encoding="utf-8"))
@@ -299,6 +303,65 @@ class BuildCliTests(unittest.TestCase):
                 build_hip.main()
             self.assertEqual(error.exception.code, 2)
             find.assert_not_called()
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_every_target_is_built_once_and_packaged(self) -> None:
+        workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        built = (workflows / "hip.yml").read_text(encoding="utf-8")
+        rows = re.findall(r"(?m)^          - (gfx.*)$", built)
+        self.assertEqual(sorted(" ".join(rows).split()), sorted(CONTRACT["architectures"]))
+        release = (workflows / "release.yml").read_text(encoding="utf-8")
+        linux = re.search(r"for arch in (gfx[^;]*); do", release)[1].split()
+        windows = re.findall(r"gfx\w+", re.search(r"foreach \(\$arch in @\((.*?)\)\)", release)[1])
+        self.assertEqual(sorted(linux), sorted(CONTRACT["architectures"]))
+        self.assertEqual(sorted(windows), sorted(CONTRACT["architectures"]))
+
+
+class BuildSetTests(unittest.TestCase):
+    # Stands in for one compiler: writes its own code object, and fails for gfx1101.
+    BUILD = (
+        "import pathlib, sys\n"
+        "arch, kind = sys.argv[1:]\n"
+        "print(kind, 'log of', arch)\n"
+        "if (arch, kind) == ('gfx1101', 'cpp'): sys.exit(3)\n"
+        "folder = pathlib.Path('hip/build', arch)\n"
+        "folder.mkdir(parents=True, exist_ok=True)\n"
+        "(folder / f'{kind}.hsaco').write_bytes(f'{arch} {kind}'.encode())\n"
+    )
+
+    def build(self, *archs: str) -> tuple[int, str, dict[str, str]]:
+        """Run the set builder; return its status, its output and the checksum files."""
+        def commands(arch: str) -> list[list[str]]:
+            return [[sys.executable, "-c", self.BUILD, arch, kind] for kind in ("rust", "cpp")]
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(build_hip_set, "ROOT", Path(directory)), \
+             patch.object(build_hip_set, "commands", commands), \
+             patch("sys.argv", ["build_hip_set.py", *archs]), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            status = build_hip_set.main()
+            sums = {path.parent.name: path.read_text(encoding="utf-8")
+                    for path in Path(directory).glob("hip/build/*/SHA256SUMS.txt")}
+        return status, output.getvalue(), sums
+
+    def test_every_target_gets_both_builds_and_its_checksums(self) -> None:
+        status, output, sums = self.build("gfx1100", "gfx1102")
+        self.assertEqual(status, 0, output)
+        self.assertEqual(sums, {
+            arch: "".join(f"{hashlib.sha256(f'{arch} {kind}'.encode()).hexdigest()}  {kind}.hsaco\n"
+                          for kind in ("cpp", "rust"))
+            for arch in ("gfx1100", "gfx1102")})
+
+    def test_one_failed_build_fails_the_set_and_keeps_every_log(self) -> None:
+        status, output, sums = self.build("gfx1100", "gfx1101")
+        self.assertEqual(status, 1)
+        self.assertEqual(sums, {})
+        for line in ("rust log of gfx1100", "cpp log of gfx1100",
+                     "rust log of gfx1101", "cpp log of gfx1101"):
+            self.assertIn(line, output)
+        self.assertEqual(output.count("FAILED"), 1)
 
 
 if __name__ == "__main__":

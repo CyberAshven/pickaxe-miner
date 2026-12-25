@@ -26,18 +26,21 @@ jobs:
           ref: ${{ inputs.source-ref }}
           persist-credentials: false
 
-      - name: Build scanner Docker image
+      # What: builds the unchanged audit Dockerfile, then runs its tests again
+      # without network access as one more build step.
+      # Why: nothing here uses the image itself. Handing it to Docker took four
+      # minutes, and the tests were compiled again in it, because an exported
+      # image rounds the file times cargo compares.
+      # Look here if: the audit image builds here but its tests fail offline.
+      - name: Build scanner Docker image and test it without network access
         shell: bash
         run: |
           set -euo pipefail
-          docker build --progress=plain --pull \
-            -f .oss-scanner/Dockerfile \
-            -t pickaxe-miner-scanner-ci .
+          {
+            cat .oss-scanner/Dockerfile
+            cat <<'OFFLINE'
 
-      - name: Verify tests still run without network access
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker run --rm --network none --entrypoint bash \
-            pickaxe-miner-scanner-ci -c \
-            'set -euo pipefail; cargo test --locked --offline --all-features --no-fail-fast -- --skip if_cuda --skip if_wgpu; cargo test --locked --offline --manifest-path rust-engine/Cargo.toml'
+          RUN --network=none cargo test --locked --offline --all-features --no-fail-fast -- --skip if_cuda --skip if_wgpu
+          RUN --network=none cargo test --locked --offline --manifest-path rust-engine/Cargo.toml
+          OFFLINE
+          } | docker build --progress=plain --pull --output type=cacheonly -f - .

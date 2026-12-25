@@ -12,8 +12,11 @@ import { cashAddressToLockingBytecode, createVirtualMachineBch2026,
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), 'pickaxe-direct-proof-'));
 try {
-  const path = process.argv[2] ?? join(temp, 'transactions.json');
-  if (!process.argv[2]) {
+  // A file named by the variable was written by a test run that set it too
+  // (release.yml); without one, run the Rust test that writes it.
+  const written = process.argv[2] || process.env.PICKAXE_DIRECT_REWARD_PROOF;
+  const path = written || join(temp, 'transactions.json');
+  if (!written) {
   const result = spawnSync('cargo', ['test', '--locked', '--no-default-features', '--features', 'tail-grind',
     'runtime::tests::direct_reward_lifecycle_and_recovery', '--', '--exact'], {
     cwd: root, stdio: 'inherit', env: { ...process.env, PICKAXE_DIRECT_REWARD_PROOF: path },

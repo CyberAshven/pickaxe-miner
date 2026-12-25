@@ -19,8 +19,10 @@ const LIVE_MAINNET_LOCK =
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), 'pickaxe-electric-proof-'));
 try {
-  const path = process.argv[2] ?? join(temp, 'electric.json');
-  if (!process.argv[2]) {
+  // As in direct-reward.mjs: a test run that set the variable wrote the file.
+  const written = process.argv[2] || process.env.PICKAXE_ELECTRIC_PROOF;
+  const path = written || join(temp, 'electric.json');
+  if (!written) {
     const result = spawnSync('cargo', ['test', '--locked', '--no-default-features', '--lib',
       'electric::tests::vm_proof_vectors', '--', '--exact'], {
       cwd: root, stdio: 'inherit', env: { ...process.env, PICKAXE_ELECTRIC_PROOF: path },
