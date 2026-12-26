@@ -886,7 +886,10 @@ yet), a device's target is made easier, up to the easiest token target that
 needs no block. It is never more than 15 times easier than vardiff's (about 5
 shares a second), and never easier than the device allows. Within that range
 firmware sends every hash that wins a token. A token target easier than that
-is mined best effort. Vardiff counts and estimates only at its own target.
+is mined best effort. Under Job Declaration a device's target is made easier
+up to the pool's share target too, by at most 96 times (see
+[job-declaration.md](job-declaration.md#mining-at-a-pool-with-your-nodes-templates)).
+Vardiff counts and estimates only at its own target.
 Only the first solved block on each parent is saved; later
 solutions on the same parent count as shares. SV1 adapter rejects count in the
 shared dashboard totals; separate adapter/native connection error fields can

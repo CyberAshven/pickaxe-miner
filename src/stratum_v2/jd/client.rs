@@ -12,7 +12,7 @@
 use super::{
     codec::{parse_outputs, serialize_outputs},
     payouts::{exact_coinbase, PayoutAsk, Payouts, PAYOUT_RESTARTS},
-    plan::JdPlan,
+    plan::{JdPlan, PoolTarget},
     token::PxToken,
     verify::{Verdict, Verifier, VerifyNode},
     ForwardShare, JdMode, JD_COMPACT_ROLLABLE, JD_ROLLABLE, MAX_DECLARED_TXS,
@@ -179,6 +179,16 @@ impl JdTarget {
                 )
             }
             None => self.identity.clone(),
+        }
+    }
+
+    /// The extensions the Job Declaration connection asks for: with P2Pool's
+    /// own preparation the outputs come from there, so 0x5052 is left out.
+    fn extensions(&self) -> &'static [u16] {
+        if self.p2pool_prepare_api.is_some() {
+            &[LARGE_TEMPLATES]
+        } else {
+            &[PAYOUT_OUTPUTS, LARGE_TEMPLATES]
         }
     }
 }
@@ -576,36 +586,33 @@ fn uplink(
     // a Coinbase-Only grant of 0x4C54 carries outputs over 65,535 bytes
     // (0x0A and 0x5052 0x07). Once 0x4C54 is granted the connection takes
     // frames up to the full U24 payload. A P2Pool session, whose coinbase
-    // P2Pool prepares, does not ask.
+    // P2Pool prepares, asks for 0x4C54 alone.
     // Why: CHIP-2026-12, "Handshake Rules" rule 3, "Serving Bitcoin Cash"
     // rules 3 and 4, "Job Declaration Mode Granting Rules" rules 2 and 5,
-    // "Frame Size and Merkle Path Depth" rule 1.
+    // "Frame Size and Merkle Path Depth" rule 1. A P2Pool node closes a JD
+    // connection that takes a token without 0x4C54.
     // Look here if: a pool's JD connection is opened twice, a granted
-    // extension goes unused, or a Full-Template pool without 0x4C54 is
-    // mined on.
+    // extension goes unused, a Full-Template pool without 0x4C54 is mined
+    // on, or a P2Pool node closes the JD connection at its first token.
     let wait = negotiation_wait(setup_rtt);
-    let granted = if target.p2pool_prepare_api.is_some() {
-        Granted::default()
-    } else {
-        match negotiate(&mut jd, &mut jd_replies, wait)? {
-            Some(granted) if full && !granted.large => {
-                return Err(NO_LARGE_TEMPLATES.into());
-            }
-            Some(granted) => granted,
-            None if full => return Err(NO_LARGE_TEMPLATES.into()),
-            None => {
-                jd.close();
-                jd_replies.close();
-                (jd, jd_replies) = connect(target, limits(full))?;
-                setup(
-                    target,
-                    &mut jd,
-                    &mut jd_replies,
-                    Protocol::JobDeclarationProtocol,
-                    u32::from(full),
-                )?;
-                Granted::default()
-            }
+    let granted = match negotiate(&mut jd, &mut jd_replies, wait, target.extensions())? {
+        Some(granted) if full && !granted.large => {
+            return Err(NO_LARGE_TEMPLATES.into());
+        }
+        Some(granted) => granted,
+        None if full => return Err(NO_LARGE_TEMPLATES.into()),
+        None => {
+            jd.close();
+            jd_replies.close();
+            (jd, jd_replies) = connect(target, limits(full))?;
+            setup(
+                target,
+                &mut jd,
+                &mut jd_replies,
+                Protocol::JobDeclarationProtocol,
+                u32::from(full),
+            )?;
+            Granted::default()
         }
     };
     if granted.large {
@@ -684,7 +691,7 @@ fn uplink(
         )?;
     }
     let login_refused = target.pickaxe_donation.is_some() && refuses_login(&mut frame);
-    let (channel, mut group, mut pool_target, prefix, rollable) = match frame.header().msg_type() {
+    let (channel, mut group, pool_target, prefix, rollable) = match frame.header().msg_type() {
         MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS => {
             let opened: OpenExtendedMiningChannelSuccess =
                 binary_sv2::from_bytes(frame.payload()).map_err(|_| "malformed channel")?;
@@ -765,7 +772,7 @@ fn uplink(
         compact,
         scripts,
         rates: first.rates,
-        pool_target,
+        pool_target: PoolTarget::new(pool_target),
         p2pool,
         payouts,
         full_template: full,
@@ -793,7 +800,9 @@ fn uplink(
     let mut declaring: HashMap<u32, Declaring> = HashMap::new();
     let mut published: VecDeque<(u64, Arc<BchTemplate>)> = VecDeque::new();
     let mut refusals = Refusals::default();
-    let mut jobs: VecDeque<(u64, u32)> = VecDeque::new();
+    // The jobs the pool confirmed: the template's serial, the pool's job id
+    // and the pool's share target then (see `for_pool`).
+    let mut jobs: VecDeque<(u64, u32, Hash)> = VecDeque::new();
     let mut verdicts = Verdicts::default();
     let mut cache: HashMap<u64, Vec<ForwardShare>> = HashMap::new();
     let mut sequence = 0u32;
@@ -1111,7 +1120,8 @@ fn uplink(
                     let Some((serial, _)) = pending.remove(&success.request_id) else {
                         continue;
                     };
-                    jobs.push_back((serial, success.job_id));
+                    let pool_target = plan.pool_target.get();
+                    jobs.push_back((serial, success.job_id, pool_target));
                     while jobs.len() > KEPT_JOBS {
                         jobs.pop_front();
                     }
@@ -1121,7 +1131,11 @@ fn uplink(
                         summary.state = "active";
                         summary.last_error = None;
                     });
-                    for share in cache.remove(&serial).unwrap_or_default() {
+                    let held = cache.remove(&serial).unwrap_or_default();
+                    for share in held
+                        .into_iter()
+                        .filter(|share| for_pool(share, &pool_target))
+                    {
                         forward(
                             &mut pool,
                             channel,
@@ -1164,8 +1178,9 @@ fn uplink(
                     }
                 }
                 Mining::SetTarget(set) if addressed_to(set.channel_id, channel, group) => {
-                    pool_target =
-                        <Hash>::try_from(set.target.as_ref()).map_err(|_| "malformed target")?;
+                    plan.pool_target.set(
+                        <Hash>::try_from(set.target.as_ref()).map_err(|_| "malformed target")?,
+                    );
                 }
                 Mining::SetGroupChannel(set) => {
                     if set.channel_ids.iter().any(|id| *id == channel) {
@@ -1286,14 +1301,17 @@ fn uplink(
                     .map(|(_, template)| push_solution(&plan, template, &share))
                     .transpose()?;
                 let credit = || {
-                    if !for_pool(&share, &pool_target) {
+                    if !for_pool(&share, &plan.pool_target.get()) {
                         return Ok(());
                     }
-                    if let Some((_, job)) = jobs
+                    if let Some((_, job, pool_target)) = jobs
                         .iter()
                         .rev()
-                        .find(|(serial, _)| *serial == share.serial)
+                        .find(|(serial, ..)| *serial == share.serial)
                     {
+                        if !for_pool(&share, pool_target) {
+                            return Ok(());
+                        }
                         return forward(&mut pool, channel, *job, &mut sequence, share, status);
                     }
                     if pending.values().any(|(serial, _)| *serial == share.serial)
@@ -1372,12 +1390,12 @@ fn negotiate(
     jd: &mut Sender,
     replies: &mut Receiver,
     wait: Duration,
+    requested: &[u16],
 ) -> Result<Option<Granted>, String> {
-    let requested = vec![PAYOUT_OUTPUTS, LARGE_TEMPLATES];
     jd.send(
         RequestExtensions {
             request_id: 1,
-            requested: requested.clone(),
+            requested: requested.to_vec(),
         }
         .frame()?,
     )?;
@@ -1392,7 +1410,7 @@ fn negotiate(
             Err(_) => return Ok(None),
         }
     };
-    granted_by(&mut reply, &requested).map(Some)
+    granted_by(&mut reply, requested).map(Some)
 }
 
 /// Asks the pool's Mining connection for 0x4C54 before its channel opens:
@@ -1909,7 +1927,8 @@ fn open_verifier(target: &JdTarget, node: &VerifyNode) -> Result<Verifier, Strin
     };
     let named = |error: String| format!("the pool's second node: {error}");
     let (mut sender, mut replies, full, rtt) = setup_jd(&endpoint, false).map_err(named)?;
-    match negotiate(&mut sender, &mut replies, negotiation_wait(rtt)).map_err(named)? {
+    let asked = [PAYOUT_OUTPUTS, LARGE_TEMPLATES];
+    match negotiate(&mut sender, &mut replies, negotiation_wait(rtt), &asked).map_err(named)? {
         Some(granted) if full && !granted.large => {
             Err(format!("the pool's second node: {NO_LARGE_TEMPLATES}"))
         }
@@ -2151,11 +2170,9 @@ fn token_for(
     };
     // A Pickaxe pool's token carries its rates; another pool's is opaque,
     // and its fee and donation cannot be known, so its custom jobs could
-    // not pay them, unless the pool names the outputs (0x5052).
+    // not pay them, unless the pool names the outputs (0x5052) or P2Pool
+    // prepares the coinbase.
     let (rates, local_rates) = if p2pool {
-        if bytes.first() != Some(&1) || !(65..=255).contains(&bytes.len()) {
-            return Err("unsupported BCH P2Pool token format".into());
-        }
         (none, false)
     } else {
         match PxToken::decode(&bytes) {
@@ -2448,16 +2465,20 @@ fn custom_job(
 
 // Only the pool's shares go to the pool
 // What: a local share goes to the pool only when its hash meets the pool's
-// current share target. A share that meets only a merge-mined token's
+// share target, both the current one and the one the pool had when it
+// confirmed the share's job. A share that meets only a merge-mined token's
 // target (the local device target is eased toward it, `Channel::settle`) is
 // a token-only hit: it stays local, journaled and claimed by this server,
 // and is never sent as a share.
 // Why: the pool credits shares at its own target; token-only hits are work
 // the pool did not ask for, and sending them would leak the local token
-// easing upstream.
+// easing upstream. A pool's SetTarget is for later jobs (Stratum V2,
+// `SetTarget`): after an easier one, a share that meets it alone would be
+// refused on the job before, and `REJECT_LIMIT` of those end the session.
 // Look here if: the pool rejects low-difficulty shares while tokens are
-// merge-mined, or a token win reaches the pool as a share.
-/// Whether `share` is one for the pool: its hash meets the pool's target.
+// merge-mined or after it moved its target, or a token win reaches the pool
+// as a share.
+/// Whether `share` is one for a pool with the share target `pool_target`.
 pub(crate) fn for_pool(share: &ForwardShare, pool_target: &Hash) -> bool {
     meets_target(&share.hash, pool_target)
 }
@@ -2555,7 +2576,7 @@ mod tests {
         assert!(!refuses_login(&mut refusal("no-template-available")));
         assert!(!refuses_login(&mut refusal("max-target-out-of-range")));
     }
-    use crate::stratum_v2::template_tests::rpc_template;
+    use crate::stratum_v2::template_tests::{payout, rpc_template};
 
     fn template() -> BchTemplate {
         BchTemplate::from_rpc(&rpc_template()).unwrap()
@@ -2716,7 +2737,7 @@ mod tests {
                 donation_output: None,
                 fee_output: None,
             },
-            pool_target: [255; 32],
+            pool_target: PoolTarget::new([0xff; 32]),
             p2pool: None,
             payouts: None,
             full_template: true,
@@ -3033,7 +3054,7 @@ mod tests {
                 donation_output: None,
                 fee_output: None,
             },
-            pool_target: [0xff; 32],
+            pool_target: PoolTarget::new([0xff; 32]),
             p2pool: None,
             payouts: None,
             full_template: true,
@@ -3077,7 +3098,7 @@ mod tests {
                 donation_output: None,
                 fee_output: None,
             },
-            pool_target: [0xff; 32],
+            pool_target: PoolTarget::new([0xff; 32]),
             p2pool: None,
             payouts: None,
             full_template: true,
@@ -3399,6 +3420,287 @@ mod tests {
         }
     }
 
+    /// What a scripted pool saw.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Seen {
+        /// The extensions its Job Declaration connection had been asked for
+        /// when the client wanted a token.
+        Asked(Vec<u16>),
+        /// A share: the job it names, and its nonce.
+        Share(u32, u32),
+    }
+
+    /// A scripted pool for one session, and the target that reaches it. As a
+    /// BCH P2Pool node does, it grants 0x4C54 and ends a Job Declaration
+    /// connection that wants a token without it. Its tokens are `token`, its
+    /// channel opens at `opened`, and it confirms the first custom job at
+    /// once, the second when a share arrives, with SetTarget to `moved`
+    /// before it.
+    fn scripted_pool(
+        mode: JdMode,
+        token: Vec<u8>,
+        opened: Hash,
+        moved: Hash,
+    ) -> (JdTarget, mpsc::Receiver<Seen>) {
+        use stratum_core::common_messages_sv2::SetupConnectionSuccess;
+        let secret = [7; 32];
+        let public = crate::stratum_v2::server::authority_public(&secret).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (report, seen) = mpsc::channel();
+        let confirm = |request_id: u32, job_id: u32| {
+            mining(Mining::SetCustomMiningJobSuccess(
+                SetCustomMiningJobSuccess {
+                    channel_id: 5,
+                    request_id,
+                    job_id,
+                },
+            ))
+            .unwrap()
+        };
+        let serve = move |stream: TcpStream, report: mpsc::Sender<Seen>, token: Vec<u8>| {
+            let (mut send, mut receive) =
+                Session::accept_with(stream, &public, &secret, Limits::JD)
+                    .unwrap()
+                    .split();
+            let mut asked = Vec::new();
+            let mut jobs = 0;
+            let mut held = None;
+            while let Ok(frame) = receive.receive(Duration::from_millis(50)) {
+                let Some(mut frame) = frame else { continue };
+                if frame.header().ext_type_without_channel_msg() == NEGOTIATION {
+                    let request = RequestExtensions::decode(frame.payload()).unwrap();
+                    asked = request.requested;
+                    let success = RequestExtensionsSuccess {
+                        request_id: request.request_id,
+                        supported: vec![LARGE_TEMPLATES],
+                    };
+                    send.send(success.frame().unwrap()).unwrap();
+                    continue;
+                }
+                let replies = match frame.header().msg_type() {
+                    common::MESSAGE_TYPE_SETUP_CONNECTION => vec![encoded(
+                        SetupConnectionSuccess {
+                            used_version: 2,
+                            flags: 0,
+                        },
+                        common::MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
+                        false,
+                    )
+                    .unwrap()],
+                    MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN => {
+                        let _ = report.send(Seen::Asked(asked.clone()));
+                        if !asked.contains(&LARGE_TEMPLATES) {
+                            return;
+                        }
+                        let request: AllocateMiningJobToken =
+                            binary_sv2::from_bytes(frame.payload()).unwrap();
+                        vec![encoded(
+                            AllocateMiningJobTokenSuccess {
+                                request_id: request.request_id,
+                                mining_job_token: token.as_slice().try_into().unwrap(),
+                                coinbase_outputs: serialize_outputs(&[(0, vec![0x51])])
+                                    .as_slice()
+                                    .try_into()
+                                    .unwrap(),
+                            },
+                            MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN_SUCCESS,
+                            false,
+                        )
+                        .unwrap()]
+                    }
+                    MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL => {
+                        vec![mining(Mining::OpenExtendedMiningChannelSuccess(
+                            OpenExtendedMiningChannelSuccess {
+                                request_id: 1,
+                                channel_id: 5,
+                                target: (&opened).into(),
+                                extranonce_size: JD_COMPACT_ROLLABLE as u16,
+                                extranonce_prefix: [9u8; 4].as_slice().try_into().unwrap(),
+                                group_channel_id: 0,
+                            },
+                        ))
+                        .unwrap()]
+                    }
+                    MESSAGE_TYPE_SET_CUSTOM_MINING_JOB => {
+                        let request: SetCustomMiningJob =
+                            binary_sv2::from_bytes(frame.payload()).unwrap();
+                        jobs += 1;
+                        if jobs == 1 {
+                            vec![confirm(request.request_id, jobs)]
+                        } else {
+                            held = Some(request.request_id);
+                            Vec::new()
+                        }
+                    }
+                    MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED => {
+                        let share: SubmitSharesExtended =
+                            binary_sv2::from_bytes(frame.payload()).unwrap();
+                        let _ = report.send(Seen::Share(share.job_id, share.nonce));
+                        match held.take() {
+                            Some(request) => vec![
+                                mining(Mining::SetTarget(SetTarget {
+                                    channel_id: 5,
+                                    target: (&moved).into(),
+                                }))
+                                .unwrap(),
+                                confirm(request, jobs),
+                            ],
+                            None => Vec::new(),
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                for reply in replies {
+                    send.send(reply).unwrap();
+                }
+            }
+        };
+        thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let (report, token, stream) = (report.clone(), token.clone(), stream.unwrap());
+                thread::spawn(move || serve(stream, report, token));
+            }
+        });
+        let target = JdTarget {
+            address,
+            authority: public,
+            identity: payout(),
+            retry: Duration::from_secs(30),
+            mode,
+            p2pool_prepare_api: None,
+            required: true,
+            pickaxe_donation: None,
+            operator_name: String::new(),
+            verify: None,
+        };
+        (target, seen)
+    }
+
+    /// Waits up to 5 seconds for `found`, or says why the session ended.
+    #[track_caller]
+    fn until<T>(handle: &UplinkHandle, found: impl Fn() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(found) = found() {
+                return found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{:?}",
+                handle.status.summary.lock().unwrap()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // What: a session whose coinbase P2Pool prepares asks for 0x4C54 alone
+    // before its first token, in either mode, and gets its plan with a token
+    // of P2Pool's present layout, 5.
+    // Why: a P2Pool node ends a Job Declaration connection that takes a token
+    // without it, and the outputs come from the preparation, so 0x5052 is not
+    // asked for. The token is the node's to read, not Pickaxe's.
+    // Look here if: `JdTarget::extensions`, `token_for` or the negotiation in
+    // `uplink` changes.
+    #[test]
+    fn a_session_with_p2pools_preparation_asks_for_large_templates_alone() {
+        for mode in [JdMode::CoinbaseOnly, JdMode::FullTemplate] {
+            let (mut target, seen) = scripted_pool(mode, vec![5; 93], [0xff; 32], [0xff; 32]);
+            target.identity.push_str(",p2p=owner");
+            target.p2pool_prepare_api = Some("http://127.0.0.1:1/jd_prepare".into());
+            let stop = Arc::new(AtomicBool::new(false));
+            let (handle, worker) = spawn(vec![target], stop.clone());
+            assert_eq!(
+                seen.recv_timeout(Duration::from_secs(5)),
+                Ok(Seen::Asked(vec![LARGE_TEMPLATES])),
+                "{}",
+                mode.as_str()
+            );
+            let plan = until(&handle, || handle.status.plan.read().unwrap().clone());
+            assert!(plan.p2pool.is_some() && plan.payouts.is_none());
+            stop.store(true, Ordering::Relaxed);
+            worker.join().unwrap();
+        }
+    }
+
+    // What: the plan opens at the channel's share target and follows the
+    // pool's SetTarget. A share goes to the pool only when it meets the
+    // target as it is now and as it was when the pool confirmed the share's
+    // job, also one that waited for that.
+    // Why: devices mine at the plan's target, and a pool judges a share at
+    // its job's, so after a move the shares of the job before would come back
+    // as refusals; five of twenty end the session.
+    // Look here if: the SetTarget arm of `uplink`, or how it keeps the jobs
+    // the pool confirmed, changes.
+    #[test]
+    fn a_share_meets_the_pools_target_now_and_at_its_job() {
+        let (hard, easy) = ([0x22; 32], [0x44; 32]);
+        for (opened, moved, sent) in [
+            (hard, easy, vec![(1, 3), (2, 2), (1, 5), (2, 6), (2, 8)]),
+            (easy, hard, vec![(1, 3), (2, 2), (1, 5), (2, 8)]),
+        ] {
+            let token = PxToken {
+                rates: super::super::token::PoolRates {
+                    donation_bps: 0,
+                    fee_bps: 0,
+                    donation_output: None,
+                    fee_output: None,
+                },
+                declared: false,
+                full_template: false,
+                serial: 1,
+                secret: [0; 8],
+            };
+            let (target, seen) =
+                scripted_pool(JdMode::CoinbaseOnly, token.encode().to_vec(), opened, moved);
+            let stop = Arc::new(AtomicBool::new(false));
+            let (handle, worker) = spawn(vec![target], stop.clone());
+            let plan = until(&handle, || handle.status.plan.read().unwrap().clone());
+            assert_eq!(plan.pool_target.get(), opened);
+            let mut template = template();
+            template.declare(plan.clone());
+            let template = Arc::new(template);
+            let confirmed = |serial| (handle.acknowledged() >= serial).then_some(());
+            let share = |serial, nonce, byte| {
+                handle.forward(ForwardShare {
+                    donation: false,
+                    serial,
+                    version: 2,
+                    ntime: 1,
+                    nonce,
+                    extranonce: vec![0; 8],
+                    hash: [byte; 32],
+                    block: false,
+                });
+            };
+            handle.publish(1, template.clone()).unwrap();
+            until(&handle, || confirmed(1));
+            handle.publish(2, template).unwrap();
+            // Two shares wait for the second job; the third makes the pool
+            // move its target and confirm that job.
+            share(2, 1, 0x33);
+            share(2, 2, 0x11);
+            share(1, 3, 0x11);
+            until(&handle, || confirmed(2));
+            assert_eq!(plan.pool_target.get(), moved);
+            share(1, 4, 0x33);
+            share(1, 5, 0x11);
+            share(2, 6, 0x33);
+            share(2, 7, 0x55);
+            share(2, 8, 0x11);
+            let mut shares = Vec::new();
+            while shares.last() != Some(&(2, 8)) {
+                match seen.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Seen::Share(job, nonce) => shares.push((job, nonce)),
+                    Seen::Asked(_) => (),
+                }
+            }
+            assert_eq!(shares, sent);
+            stop.store(true, Ordering::Relaxed);
+            worker.join().unwrap();
+        }
+    }
+
     // What: the answer to RequestExtensions: Success grants what it lists of
     // what was asked; Error with nothing required grants nothing; Error
     // requiring an extension this client lacks ends the session; any other
@@ -3532,7 +3834,13 @@ mod tests {
             let (mut jd, mut replies) = Session::initiate_with(stream, public, Limits::JD)
                 .unwrap()
                 .split();
-            let granted = negotiate(&mut jd, &mut replies, Duration::from_millis(300)).unwrap();
+            let granted = negotiate(
+                &mut jd,
+                &mut replies,
+                Duration::from_millis(300),
+                &[PAYOUT_OUTPUTS, LARGE_TEMPLATES],
+            )
+            .unwrap();
             let request = server.join().unwrap();
             assert_eq!(request.request_id, 1);
             assert_eq!(

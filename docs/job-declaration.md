@@ -332,6 +332,13 @@ counts as the overview line below.
   local server first, then the pools' own jobs. Accepted shares that meet the
   pool's target go to the pool on the custom job; until the pool confirms a
   job, up to 256 wait. The local server never waits on the pool.
+- A device mines at the pool's share target where that is easier than its
+  own from vardiff, by at most 96 times (32 shares a second), and never
+  easier than the device allows. Firmware sends only what meets its own
+  target, so a harder one would keep shares from the pool that it credits: a
+  P2Pool node pays a miner whose jobs are at its minimum in full only when
+  every weak share arrives. A new target of the pool reaches the devices
+  with their next job. Vardiff counts and estimates at its own target.
 - Blocks: your node builds and submits them, after they are saved in
   `<config>.sv2-jd-blocks.json` (owner-only, apart from the solo block
   journal). With Full-Template the block also goes to the pool as
@@ -454,13 +461,18 @@ The pool (`--accept-job-declaration`):
 
 The client (`--job-declaration`):
 
-- Right after the JD setup it asks for 0x5052 and, in Full-Template, 0x4C54.
-  No answer within 10 seconds, or a pool that closes the connection on the
-  request (as Pickaxe pools did before), is not a refusal: that JD connection
-  is closed and one new connection sets up without asking. A refusal leaves
-  both off, and the coinbase is built as without them. A required extension
-  the client does not implement ends the session (the fallback). A P2Pool
-  session does not ask.
+- Right after the JD setup it asks for 0x5052 and 0x4C54. A session whose
+  coinbase P2Pool prepares (`--p2pool-prepare-api`) asks for 0x4C54 alone:
+  its outputs come from the preparation, and a P2Pool node ends a Job
+  Declaration connection that takes a token without 0x4C54.
+- In Full-Template a pool that does not grant 0x4C54 ends the session (the
+  fallback). In Coinbase-only no answer within twice the time the setup took
+  (at least 250 ms, at most 10 seconds), or a pool that closes the
+  connection on the request (as Pickaxe pools did before), is not a refusal:
+  that JD connection is closed and one new connection sets up without
+  asking. A refusal leaves both off, and the coinbase is built as without
+  them. A required extension the client does not implement ends the session
+  (the fallback).
 - With 0x5052 each template's coinbase is prepared before devices get it
   (the preparation P2Pool's coinbases use): the client takes a held token,
   sends `RequestPayoutOutputs` with the template's revenue, height, parent,
@@ -541,7 +553,9 @@ bullet above (`operator_name`, `node_subversion`) in place of a whole prefix.
 P2Pool writes its coinbase tag after the head and answers the scriptSig
 before the extranonce (`script_prefix`); Pickaxe takes it only if it starts
 with the head sent and is the returned coinbase's, and the declaration and
-the custom job carry it. An answer of version 1 is refused.
+the custom job carry it. An answer of version 1 is refused. The job token goes
+along unread, whatever its first byte: its layout is P2Pool's own and moves with
+the share chain. The answer has to name the token's hash (`token_hash`).
 
 Preparation runs off the thread that submits found blocks. Each helper request
 has one 2-second deadline for the name lookup, connection, TLS and every read.

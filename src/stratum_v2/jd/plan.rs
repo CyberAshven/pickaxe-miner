@@ -4,6 +4,34 @@
 
 use super::{policy::PayoutRule, token::PoolRates};
 use crate::stratum_v2::template::Hash;
+use std::sync::{Arc, PoisonError, RwLock};
+
+/// The pool's current share target. The uplink follows the pool's
+/// `SetTarget` with it, and every job of the plan reads it.
+#[derive(Debug)]
+pub struct PoolTarget(RwLock<Hash>);
+
+impl PoolTarget {
+    pub fn new(target: Hash) -> Arc<Self> {
+        Arc::new(Self(RwLock::new(target)))
+    }
+
+    pub fn get(&self) -> Hash {
+        *self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set(&self, target: Hash) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = target;
+    }
+}
+
+impl PartialEq for PoolTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for PoolTarget {}
 
 /// One plan per pool session; a new session or token rates make a new one,
 /// with a new serial.
@@ -22,8 +50,9 @@ pub struct JdPlan {
     /// The pool's outputs, in its order: the miner's own script first.
     pub scripts: Vec<Vec<u8>>,
     pub rates: PoolRates,
-    /// Shares meeting this go to the pool.
-    pub pool_target: Hash,
+    /// Shares meeting this go to the pool, and devices mine at it or easier
+    /// (`Channel::settle`).
+    pub pool_target: Arc<PoolTarget>,
     /// PPLNS construction belongs to the independently verified P2Pool node.
     pub p2pool: Option<std::sync::Arc<crate::p2pool::jd::Plan>>,
     /// The pool granted Requested Payout Outputs (0x5052): templates ask it
@@ -120,8 +149,29 @@ impl JdPlan {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::stratum_v2) mod tests {
     use super::*;
+
+    /// The plan of a session whose pool's share target is `target`.
+    pub(in crate::stratum_v2) fn plan_at(target: Hash) -> Arc<JdPlan> {
+        Arc::new(JdPlan {
+            serial: 1,
+            upstream_prefix: vec![0xee; 16],
+            pad: Vec::new(),
+            compact: false,
+            scripts: vec![vec![0x51]],
+            rates: PoolRates {
+                donation_bps: 0,
+                fee_bps: 0,
+                donation_output: None,
+                fee_output: None,
+            },
+            pool_target: PoolTarget::new(target),
+            p2pool: None,
+            payouts: None,
+            full_template: false,
+        })
+    }
 
     // What: a plan pays the pool's rule exactly: at 1.5% and 1%, 312,500,000
     // satoshis go 304,734,375 to the miner, 3,078,125 to the fee and
@@ -142,7 +192,7 @@ mod tests {
                 donation_output: Some(2),
                 fee_output: Some(1),
             },
-            pool_target: [0xff; 32],
+            pool_target: PoolTarget::new([0xff; 32]),
             p2pool: None,
             payouts: None,
             full_template: true,

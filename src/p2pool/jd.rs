@@ -96,9 +96,6 @@ impl Plan {
         // Replenish even if the HTTP helper fails or its anchor is stale.
         // Otherwise two preparation failures would permanently empty the queue.
         self.consumed.fetch_add(1, Ordering::Relaxed);
-        if token.first() != Some(&1) || !(65..=255).contains(&token.len()) {
-            return Err("unsupported BCH P2Pool job token".into());
-        }
         // The merge-mining commitment as P2Pool's MergeMiningCommitment
         // reads it: the root as hashed, the tree height and the salt.
         let aux = auxiliary.unwrap_or(AuxCommitment::EMPTY);
@@ -129,12 +126,15 @@ fn validate(
     aux: &AuxCommitment,
 ) -> Result<Prepared, String> {
     use sha2::{Digest, Sha256};
+    // The answer is bound to the token by its hash alone. Its anchor share is
+    // in the token too, but only P2Pool reads that: the layout is its own and
+    // moves with its share chain.
     if reply.version != 2
         || reply.extranonce_size != 12
         || reply.height != height
         || reply.coinbase_value != value
         || reply.token_hash != hex::encode(Sha256::digest(token))
-        || reply.anchor != hex::encode(token[33..65].iter().rev().copied().collect::<Vec<_>>())
+        || hex::decode_to_slice(&reply.anchor, &mut [0; 32]).is_err()
         || reply.script_prefix.len() > 510
         || reply.coinbase_prefix.len() > 131070
         || reply.coinbase_suffix.len() > 131070
@@ -259,8 +259,9 @@ mod tests {
         let (mut reply, token, aux) = fixture();
         reply.token_hash = hex::encode([0; 32]);
         assert!(validate(reply, &token, 100, 10000, &[1, 100], &aux).is_err());
+        // The anchor names a share, 32 bytes.
         let (mut reply, token, aux) = fixture();
-        reply.anchor = hex::encode([0; 32]);
+        reply.anchor = hex::encode([0x37; 31]);
         assert!(validate(reply, &token, 100, 10000, &[1, 100], &aux).is_err());
         let (reply, token, aux) = fixture();
         assert!(validate(reply, &token, 100, 10001, &[1, 100], &aux).is_err());
@@ -348,6 +349,24 @@ mod tests {
         tagged.extend(super::fake::tag_push(" /MyPool/ ", "/Knuth:1.9.0/"));
         assert_eq!(prepared.coinbase.head, tagged);
         assert_eq!(prepared.coinbase.prefix[41] as usize, tagged.len() + 12);
+    }
+
+    // What: a token goes through a preparation unread, whatever the layout
+    // its first byte names: 5 today.
+    // Why: only a P2Pool node reads its tokens. Pickaxe asked for layout 1,
+    // and so mined nothing on P2Pool's preparation once the layout moved on.
+    // Look here if: `Plan::prepare` or `validate` reads the token again.
+    #[test]
+    fn a_preparation_carries_a_token_of_any_layout() {
+        use super::fake::{plan, serve, Answer};
+        let (url, requests) = serve(vec![Answer::Valid]);
+        let plan = plan(&url, "owner", 0);
+        plan.tokens.lock().unwrap().push_back(vec![5; 93]);
+        let prepared = plan
+            .prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], "", None)
+            .unwrap();
+        assert_eq!(prepared.token, vec![5; 93]);
+        assert_eq!(requests.lock().unwrap()[0].1["token"], hex::encode([5; 93]));
     }
 
     // What: the fake helper's answers prepare exactly, and one that never

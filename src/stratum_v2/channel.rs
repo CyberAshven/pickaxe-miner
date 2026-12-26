@@ -46,6 +46,20 @@ const VARDIFF_HYSTERESIS: f64 = 1.25;
 /// this many times easier than vardiff's target: about 5 shares a second at
 /// vardiff's 20 a minute.
 pub const TOKEN_FLOOR_CAP: u8 = 15;
+/// The pool's share target makes a device's target at most this many times
+/// easier than vardiff's: 32 shares a second at vardiff's 20 a minute, as
+/// many as a BCH P2Pool node asks of one miner.
+pub const POOL_FLOOR_CAP: u8 = 96;
+
+/// The targets that make a device's own easier than vardiff's (see
+/// `Channel::settle`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Floors {
+    /// The easiest target of the tokens the job merge-mines.
+    pub tokens: Option<Hash>,
+    /// The current share target of the pool the job is declared to.
+    pub pool: Option<Hash>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelKind {
@@ -576,9 +590,9 @@ impl Channel {
     /// on the next normal template, back up; before, the device stayed on
     /// the easy target and flooded shares until it reconnected. Returns
     /// whether the target changed. Vardiff counts afresh when its own target
-    /// changes (`tokens`, the easiest token target, can make
-    /// the device's target easier still; see below).
-    pub fn settle(&mut self, block: &Hash, tokens: Option<&Hash>, maximum: &Hash) -> bool {
+    /// changes (`floors` can make the device's target easier still; see
+    /// below).
+    pub fn settle(&mut self, block: &Hash, floors: &Floors, maximum: &Hash) -> bool {
         let mut target = if meets_target(&self.desired, block) {
             *block
         } else {
@@ -607,11 +621,29 @@ impl Channel {
         // Look here if: devices get a SetTarget easier than vardiff's when
         // tokens change, share rates jump towards several a second, or
         // vardiff drifts while tokens are merge-mined.
+        //
+        // The pool's share target under Job Declaration
+        // What: on a declared job the device's target is made easier in the
+        // same way, up to the pool's current share target but never more than
+        // POOL_FLOOR_CAP (96) times easier than vardiff's. The easier of the
+        // two floors counts, each within its own cap.
+        // Why: the pool pays for shares at its own target. At vardiff's, a
+        // harder one, the device holds back every share between the two. A
+        // BCH P2Pool node pays for all of them: a device that hands in one
+        // in 256 is paid for one in 256.
+        // Look here if: a pool pays a Job Declaration client less than its
+        // hash rate, or a device floods this server with shares.
         if target != self.vardiff_target {
             self.vardiff_target = target;
             let _ = self.vardiff.reset_counter();
         }
-        if let Some(floor) = tokens.map(|easiest| token_floor(&target, easiest)) {
+        let easier = [
+            (floors.tokens, TOKEN_FLOOR_CAP),
+            (floors.pool, POOL_FLOOR_CAP),
+        ];
+        for (easiest, cap) in easier {
+            let Some(easiest) = easiest else { continue };
+            let floor = floor_within(&self.vardiff_target, &easiest, cap);
             if !meets_target(&floor, &target) {
                 target = if meets_target(&floor, maximum) {
                     floor
@@ -631,11 +663,10 @@ impl Channel {
     /// aim, the desired target follows the measured hash rate. Returns the
     /// new target when the device must be told.
     pub fn retarget(&mut self, maximum: &Hash) -> Option<Hash> {
-        // The share-target floor for merge-mined tokens (see
-        // `settle`): a vardiff retarget keeps the floor at the current
-        // template's easiest token target.
+        // The floors under the device's target (see `settle`): a vardiff
+        // retarget keeps those of the current job.
         let block = self.job.as_ref()?.template.target;
-        let tokens = self.job_floor();
+        let floors = self.job_floors();
         let shares = self.vardiff.shares_since_last_update;
         let elapsed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -677,8 +708,7 @@ impl Channel {
         }
         self.hashrate = hashrate;
         self.desired = desired;
-        self.settle(&block, tokens.as_ref(), maximum)
-            .then_some(self.target)
+        self.settle(&block, &floors, maximum).then_some(self.target)
     }
 
     /// Test hook: pretend `seconds` passed with `shares` counted.
@@ -935,40 +965,53 @@ impl Channel {
         self.pays_donation
     }
 
-    /// The token floor this channel's device may mine
-    /// at on `template`: its token set's easiest target, for every device
-    /// that mines a root of its own (this server's, or a public pool
-    /// miner's). A Job Declaration client's channel at this pool mines the
-    /// client's jobs, so it gets none.
-    pub fn floor_for(&self, template: &BchTemplate) -> Option<Hash> {
+    /// The floors under this channel's device on `template`: its token set's
+    /// easiest target, for every device that mines a root of its own (this
+    /// server's, or a public pool miner's), and the share target of the pool
+    /// it is declared to. A Job Declaration client's channel at this pool
+    /// mines the client's jobs, so it gets none.
+    pub fn floors_for(&self, template: &BchTemplate) -> Floors {
         if self.custom_only {
-            return None;
+            return Floors::default();
         }
-        template.tokens().map(|set| *set.easiest())
+        Floors {
+            tokens: template.tokens().map(|set| *set.easiest()),
+            pool: template.jd_plan().map(|plan| plan.pool_target.get()),
+        }
     }
 
     /// After the own-root check refused the current
-    /// job's tokens, settle back to the plain target and give the job that
-    /// target too (it was issued at the floor), so a BCH-only job accepts no
-    /// token-floor shares. True when the device must be told (SetTarget).
+    /// job's tokens, settle back to the target without them and give the job
+    /// that target too (it was issued at the floor), so a BCH-only job
+    /// accepts no token-floor shares. True when the device must be told
+    /// (SetTarget).
     pub fn drop_token_floor(&mut self, maximum: &Hash) -> bool {
-        let Some(block) = self.job.as_ref().map(|job| job.template.target) else {
+        let Some(template) = self.job.as_ref().map(|job| job.template.clone()) else {
             return false;
         };
-        let changed = self.settle(&block, None, maximum);
+        let floors = Floors {
+            tokens: None,
+            ..self.floors_for(&template)
+        };
+        let changed = self.settle(&template.target, &floors, maximum);
         if let Some(job) = self.job.as_mut() {
             job.target = self.target;
         }
         changed
     }
 
-    /// The current job's token floor: none when its tokens were refused by
-    /// the own-root check (it carries no commitment and mines BCH alone), so
-    /// a refusal never outlives its job.
-    fn job_floor(&self) -> Option<Hash> {
-        let job = self.job.as_ref()?;
-        job.aux.as_ref()?;
-        self.floor_for(&job.template)
+    /// The floors under the current job. No token floor when its tokens were
+    /// refused by the own-root check (it carries no commitment and mines BCH
+    /// alone), so a refusal never outlives its job.
+    fn job_floors(&self) -> Floors {
+        let Some(job) = &self.job else {
+            return Floors::default();
+        };
+        let floors = self.floors_for(&job.template);
+        Floors {
+            tokens: floors.tokens.filter(|_| job.aux.is_some()),
+            ..floors
+        }
     }
 
     /// Why token merge mining was refused for a job
@@ -996,11 +1039,10 @@ fn own_root(
     check_own_root(&extended, &aux.commitment)
 }
 
-/// The share-target floor for a device whose vardiff target is `vardiff`:
-/// the easiest token target, but at most `TOKEN_FLOOR_CAP` times easier
-/// than `vardiff`.
-fn token_floor(vardiff: &Hash, easiest: &Hash) -> Hash {
-    let cap = times(vardiff, TOKEN_FLOOR_CAP);
+/// The floor under a device whose vardiff target is `vardiff`: `easiest`,
+/// but at most `cap` times easier than `vardiff`.
+fn floor_within(vardiff: &Hash, easiest: &Hash, cap: u8) -> Hash {
+    let cap = times(vardiff, cap);
     if meets_target(easiest, &cap) {
         *easiest
     } else {
@@ -1040,6 +1082,7 @@ pub fn share_work(target: &Hash) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::jd::plan::tests::plan_at;
     use super::super::merge::{
         registry::TEST_TOKEN,
         set::{SetEntry, TokenSet, TokenState},
@@ -1440,6 +1483,22 @@ mod tests {
         channel
     }
 
+    /// The floor of a token set whose easiest target is `easiest`.
+    fn tokens(easiest: Hash) -> Floors {
+        Floors {
+            tokens: Some(easiest),
+            pool: None,
+        }
+    }
+
+    /// The floor of a pool whose share target is `target`.
+    fn pool(target: Hash) -> Floors {
+        Floors {
+            tokens: None,
+            pool: Some(target),
+        }
+    }
+
     /// Runs vardiff for `minutes` against a device of `hashrate`, in ten
     /// second steps, feeding the share count it would produce at each
     /// moment's target.
@@ -1518,13 +1577,17 @@ mod tests {
         let mut channel = device_channel(start);
         // Chipnet's difficulty-1 window: follow the block target down...
         let easy = compact_target(0x1d00ffff).unwrap();
-        assert!(channel.settle(&easy, None, &[255; 32]));
+        assert!(channel.settle(&easy, &Floors::default(), &[255; 32]));
         assert_eq!(channel.target, easy);
         // ...and return to the share difficulty on the next normal template.
-        assert!(channel.settle(&compact_target(0x1a00ffff).unwrap(), None, &[255; 32]));
+        assert!(channel.settle(
+            &compact_target(0x1a00ffff).unwrap(),
+            &Floors::default(),
+            &[255; 32]
+        ));
         assert_eq!(channel.target, start);
         // A device maximum caps how easy the target gets.
-        assert!(!channel.settle(&easy, None, &start));
+        assert!(!channel.settle(&easy, &Floors::default(), &start));
         assert_eq!(channel.target, start);
     }
 
@@ -1542,7 +1605,7 @@ mod tests {
         // Lowered: the next job carries the easier target, and the older job
         // accepts it too, credited at it and counted by vardiff.
         channel.desired = [255; 32];
-        assert!(channel.settle(&block, None, &[255; 32]));
+        assert!(channel.settle(&block, &Floors::default(), &[255; 32]));
         assert_eq!(channel.vardiff.shares_since_last_update, 0);
         channel.install(2, 4, hard_template()).unwrap();
         let mut retry = share(1);
@@ -1555,7 +1618,7 @@ mod tests {
         // Raised: the older job keeps its own easier target, but vardiff does
         // not count that work; the new job needs the new target.
         channel.desired = hard;
-        assert!(channel.settle(&block, None, &[255; 32]));
+        assert!(channel.settle(&block, &Floors::default(), &[255; 32]));
         channel.install(3, 5, hard_template()).unwrap();
         let mut older = share(2);
         older.job_id = 2;
@@ -1876,7 +1939,7 @@ mod tests {
                     Channel::new(1, kind, vardiff_start(), [9; 12], network, &miner).unwrap();
                 channel.set_operator(Some(&operator)).unwrap();
                 assert_eq!(
-                    channel.floor_for(&template),
+                    channel.floors_for(&template).tokens,
                     Some(*token_set(TOKEN_BITS).easiest())
                 );
                 for (id, policy) in (1u32..).zip(plans) {
@@ -2117,7 +2180,11 @@ mod tests {
     // Look here if: `jd::client::for_pool` or the token floor changes.
     #[test]
     fn token_only_hits_stay_local_under_job_declaration() {
-        use super::super::jd::{client::for_pool, plan::JdPlan, token::PoolRates};
+        use super::super::jd::{
+            client::for_pool,
+            plan::{JdPlan, PoolTarget},
+            token::PoolRates,
+        };
         // The pool's target: one share in 2^11; the token's, 8 times easier:
         // one in 2^8.
         let mut pool_target = [0; 32];
@@ -2134,7 +2201,7 @@ mod tests {
                 donation_output: None,
                 fee_output: Some(1),
             },
-            pool_target,
+            pool_target: PoolTarget::new(pool_target),
             p2pool: None,
             payouts: None,
             full_template: true,
@@ -2158,8 +2225,8 @@ mod tests {
         )
         .unwrap();
         channel.set_lane(7, false);
-        let floor = channel.floor_for(&template).unwrap();
-        assert!(channel.settle(&template.target, Some(&floor), &[255; 32]));
+        let floors = channel.floors_for(&template);
+        assert!(channel.settle(&template.target, &floors, &[255; 32]));
         assert_eq!(channel.target, compact_target(TOKEN_BITS).unwrap());
         channel.install(5, 11, template.clone()).unwrap();
         let aux = channel.job().unwrap().aux.clone().unwrap();
@@ -2203,39 +2270,39 @@ mod tests {
         let block = channel.job().unwrap().template.target;
         let open = [255; 32];
         // No token: vardiff's target.
-        assert!(!channel.settle(&block, None, &open));
+        assert!(!channel.settle(&block, &Floors::default(), &open));
         assert_eq!(channel.target, vardiff);
         // A token target harder than vardiff's changes nothing.
         let harder = compact_target(0x1c00ffff).unwrap();
-        assert!(!channel.settle(&block, Some(&harder), &open));
+        assert!(!channel.settle(&block, &tokens(harder), &open));
         assert_eq!(channel.target, vardiff);
         // Up to 15 times easier: the token's own target. Vardiff keeps its
         // count, since its own target did not change.
         channel.vardiff_window(30, 5);
         let four = compact_target(0x1d03fffc).unwrap();
         assert_eq!(four, times(&vardiff, 4));
-        assert!(channel.settle(&block, Some(&four), &open));
+        assert!(channel.settle(&block, &tokens(four), &open));
         assert_eq!(channel.target, four);
         assert_eq!(channel.vardiff.shares_since_last_update, 5);
         // Easier still: 15 times vardiff's target, no more.
         let easy = compact_target(0x1e00ffff).unwrap();
-        assert!(channel.settle(&block, Some(&easy), &open));
+        assert!(channel.settle(&block, &tokens(easy), &open));
         assert_eq!(channel.target, times(&vardiff, TOKEN_FLOOR_CAP));
         let ratio = expected_hashes(&vardiff) / expected_hashes(&channel.target);
         assert!((14.99..=15.01).contains(&ratio), "{ratio}");
         // The device's maximum still caps it.
         let maximum = times(&vardiff, 2);
-        assert!(channel.settle(&block, Some(&easy), &maximum));
+        assert!(channel.settle(&block, &tokens(easy), &maximum));
         assert_eq!(channel.target, maximum);
         // Vardiff's own target never moved, and the device's target comes
         // back to it once the tokens are gone.
         assert_eq!(channel.vardiff_target, vardiff);
         assert_eq!(channel.vardiff.shares_since_last_update, 5);
-        assert!(channel.settle(&block, None, &open));
+        assert!(channel.settle(&block, &Floors::default(), &open));
         assert_eq!(channel.target, vardiff);
         // When vardiff's own target changes, it counts afresh.
         channel.desired = four;
-        assert!(channel.settle(&block, Some(&easy), &open));
+        assert!(channel.settle(&block, &tokens(easy), &open));
         assert_eq!(channel.vardiff_target, four);
         assert_eq!(channel.target, times(&four, TOKEN_FLOOR_CAP));
         assert_eq!(channel.vardiff.shares_since_last_update, 0);
@@ -2248,7 +2315,10 @@ mod tests {
         assert_eq!(times(&small, 15), product);
         assert_eq!(times(&[0x11; 32], 15), [0xff; 32]);
         assert_eq!(times(&[0x12; 32], 15), [0xff; 32]);
-        assert_eq!(token_floor(&[0x12; 32], &[0xfe; 32]), [0xfe; 32]);
+        assert_eq!(
+            floor_within(&[0x12; 32], &[0xfe; 32], TOKEN_FLOOR_CAP),
+            [0xfe; 32]
+        );
         assert_eq!(times(&[0; 32], 15), [0; 32]);
     }
 
@@ -2271,8 +2341,8 @@ mod tests {
             &payout(),
         )
         .unwrap();
-        let tokens = channel.floor_for(&template);
-        assert!(channel.settle(&template.target, tokens.as_ref(), &[255; 32]));
+        let floors = channel.floors_for(&template);
+        assert!(channel.settle(&template.target, &floors, &[255; 32]));
         assert_eq!(channel.target, floor);
         channel.install(1, 3, template).unwrap();
         assert_eq!(channel.job().unwrap().target, floor);
@@ -2315,8 +2385,8 @@ mod tests {
             &payout(),
         )
         .unwrap();
-        let tokens = channel.floor_for(&template);
-        assert!(channel.settle(&template.target, tokens.as_ref(), &[255; 32]));
+        let floors = channel.floors_for(&template);
+        assert!(channel.settle(&template.target, &floors, &[255; 32]));
         assert_eq!(channel.target, times(&hard, 8));
         channel.install(1, 3, template).unwrap();
         channel.vardiff_window(300, 100);
@@ -2334,6 +2404,117 @@ mod tests {
         assert_eq!(channel.target, told);
     }
 
+    // The pool's share target under Job Declaration
+    // What: a device mines at the pool's target where that is easier than
+    // vardiff's, by at most 96 times and never past the device's maximum; a
+    // harder one changes nothing. Vardiff's own target and count stay as
+    // they were, and the device comes back to that target without a pool.
+    // Look here if: `Channel::settle` or POOL_FLOOR_CAP changes.
+    #[test]
+    fn a_device_mines_at_an_easier_pool_target_within_96x() {
+        let vardiff = compact_target(0x1d00ffff).unwrap();
+        let mut channel = device_channel(vardiff);
+        let block = channel.job().unwrap().template.target;
+        let open = [255; 32];
+        channel.vardiff_window(30, 5);
+        let harder = compact_target(0x1c00ffff).unwrap();
+        assert!(!channel.settle(&block, &pool(harder), &open));
+        assert_eq!(channel.target, vardiff);
+        let within = times(&vardiff, 95);
+        assert!(channel.settle(&block, &pool(within), &open));
+        assert_eq!(channel.target, within);
+        let past = times(&vardiff, 97);
+        assert!(channel.settle(&block, &pool(past), &open));
+        assert_eq!(channel.target, times(&vardiff, 96));
+        let maximum = times(&vardiff, 2);
+        assert!(channel.settle(&block, &pool(past), &maximum));
+        assert_eq!(channel.target, maximum);
+        assert_eq!(channel.vardiff_target, vardiff);
+        assert_eq!(channel.vardiff.shares_since_last_update, 5);
+        assert!(channel.settle(&block, &Floors::default(), &open));
+        assert_eq!(channel.target, vardiff);
+    }
+
+    // What: with tokens and a pool the easier of the two targets counts,
+    // each within its own cap.
+    // Look here if: `Channel::settle` changes.
+    #[test]
+    fn the_easier_of_the_tokens_and_the_pools_target_counts() {
+        let vardiff = compact_target(0x1d00ffff).unwrap();
+        let mut channel = device_channel(vardiff);
+        let block = channel.job().unwrap().template.target;
+        for (tokens, pool, told) in [(4, 8, 8), (10, 8, 10), (200, 8, 15), (200, 20, 20)] {
+            let floors = Floors {
+                tokens: Some(times(&vardiff, tokens)),
+                pool: Some(times(&vardiff, pool)),
+            };
+            assert!(channel.settle(&block, &floors, &[255; 32]));
+            assert_eq!(channel.target, times(&vardiff, told), "{tokens} {pool}");
+        }
+    }
+
+    /// A lane at the target its pool and vardiff (difficulty 1) give it, with
+    /// a job on `template`.
+    fn declared_channel(template: BchTemplate) -> Channel {
+        let template = Arc::new(template);
+        let mut channel = Channel::new(
+            1,
+            ChannelKind::Extended,
+            compact_target(0x1d00ffff).unwrap(),
+            [9; 12],
+            MiningNetwork::Chipnet,
+            &payout(),
+        )
+        .unwrap();
+        channel.set_lane(7, false);
+        let floors = channel.floors_for(&template);
+        channel.settle(&template.target, &floors, &[255; 32]);
+        channel.install(1, 3, template).unwrap();
+        channel
+    }
+
+    // What: vardiff follows the hash rate while the device stays at the
+    // pool's target; a retarget takes the pool's current one, also when it
+    // moved since the job.
+    // Why: vardiff's own target would keep the shares between the two from
+    // the pool.
+    // Look here if: `Channel::retarget` or `Channel::job_floors` changes.
+    #[test]
+    fn a_retarget_keeps_a_device_at_the_pools_current_target() {
+        let vardiff = compact_target(0x1d00ffff).unwrap();
+        let plan = plan_at(times(&vardiff, 8));
+        let mut template = hard_template().as_ref().clone();
+        template.declare(plan.clone());
+        let mut channel = declared_channel(template);
+        assert_eq!(channel.target, times(&vardiff, 8));
+        assert_eq!(channel.job().unwrap().target, times(&vardiff, 8));
+        // Twice the hash rate: vardiff's target halves, the device's stays.
+        channel.vardiff_window(300, 200);
+        assert_eq!(channel.retarget(&[255; 32]), None);
+        assert!(meets_target(&channel.vardiff_target, &vardiff));
+        assert_ne!(channel.vardiff_target, vardiff);
+        assert_eq!(channel.target, times(&vardiff, 8));
+        // Twice again, and the pool moved in between.
+        plan.pool_target.set(times(&vardiff, 4));
+        channel.vardiff_window(300, 200);
+        assert_eq!(channel.retarget(&[255; 32]), Some(times(&vardiff, 4)));
+    }
+
+    // What: a job whose tokens were refused goes back to the pool's target,
+    // not to vardiff's.
+    // Look here if: `Channel::drop_token_floor` changes.
+    #[test]
+    fn a_job_without_its_tokens_keeps_the_pools_target() {
+        let vardiff = compact_target(0x1d00ffff).unwrap();
+        let mut template = token_template(token_set(0x1d07_fff8)).as_ref().clone();
+        template.declare(plan_at(times(&vardiff, 4)));
+        let mut channel = declared_channel(template);
+        assert_eq!(channel.target, times(&vardiff, 8));
+        assert!(channel.drop_token_floor(&[255; 32]));
+        assert_eq!(channel.target, times(&vardiff, 4));
+        assert_eq!(channel.job().unwrap().target, times(&vardiff, 4));
+    }
+
     // What: under a Job Declaration plan, a local channel's coinbase script
     // is the head, the pool's prefix, the job id, the pad, the lane and the
     // device's bytes; a share's forwarded bytes are exactly the rolled ones
@@ -2341,7 +2522,10 @@ mod tests {
     // Look here if: the nested layout or ForwardShare changes.
     #[test]
     fn nested_layout_puts_the_pool_prefix_before_the_lane() {
-        use super::super::jd::{plan::JdPlan, token::PoolRates};
+        use super::super::jd::{
+            plan::{JdPlan, PoolTarget},
+            token::PoolRates,
+        };
         let mut template =
             BchTemplate::from_rpc(&super::super::template_tests::rpc_template()).unwrap();
         let plan = JdPlan {
@@ -2356,7 +2540,7 @@ mod tests {
                 donation_output: None,
                 fee_output: Some(1),
             },
-            pool_target: [0xff; 32],
+            pool_target: PoolTarget::new([0xff; 32]),
             p2pool: None,
             payouts: None,
             full_template: true,
@@ -2429,7 +2613,10 @@ mod tests {
     // Look here if: the compact layout or ForwardShare changes.
     #[test]
     fn compact_layout_fits_a_pools_8_rolled_bytes() {
-        use super::super::jd::{plan::JdPlan, token::PoolRates};
+        use super::super::jd::{
+            plan::{JdPlan, PoolTarget},
+            token::PoolRates,
+        };
         let mut template =
             BchTemplate::from_rpc(&super::super::template_tests::rpc_template()).unwrap();
         let plan = JdPlan {
@@ -2444,7 +2631,7 @@ mod tests {
                 donation_output: None,
                 fee_output: Some(1),
             },
-            pool_target: [0xff; 32],
+            pool_target: PoolTarget::new([0xff; 32]),
             p2pool: None,
             payouts: None,
             full_template: true,

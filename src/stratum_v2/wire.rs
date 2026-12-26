@@ -3,7 +3,7 @@
 
 use super::{
     channel::{
-        share_work, Channel, ChannelKind, Job, Share, TokenWin, ValidatedShare,
+        share_work, Channel, ChannelKind, Floors, Job, Share, TokenWin, ValidatedShare,
         DEVICE_EXTRANONCE_SIZE, VERSION_ROLLING_MASK,
     },
     chunks::{self, Sequences},
@@ -445,7 +445,7 @@ impl MiningSession {
                 if !immediate {
                     channel.revoke();
                 }
-                if channel.settle(&template.target, None, maximum) {
+                if channel.settle(&template.target, &Floors::default(), maximum) {
                     frames.push(mining(Mining::SetTarget(SetTarget {
                         channel_id: channel.id,
                         target: (&channel.target).into(),
@@ -456,11 +456,12 @@ impl MiningSession {
             // Follow an easier block target down and, on the next normal
             // template, back up to the share difficulty. SetTarget precedes
             // the job so the job carries the new target.
-            // And floor it at the easiest merge-mined token
-            // target, within 15 times vardiff's (see `Channel::settle`), on
-            // this server's own devices only (`Channel::floor_for`).
-            let tokens = channel.floor_for(&template);
-            if channel.settle(&template.target, tokens.as_ref(), maximum) {
+            // And floor it at the easiest merge-mined token target and the
+            // target of the pool the job is declared to (see
+            // `Channel::settle`), on this server's own devices only
+            // (`Channel::floors_for`).
+            let floors = channel.floors_for(&template);
+            if channel.settle(&template.target, &floors, maximum) {
                 frames.push(mining(Mining::SetTarget(SetTarget {
                     channel_id: channel.id,
                     target: (&channel.target).into(),
@@ -472,7 +473,7 @@ impl MiningSession {
                 // The job mines BCH alone: drop the token floor (the job's
                 // own target too) before it goes out, so firmware sends no
                 // shares that cannot win.
-                if tokens.is_some() && channel.drop_token_floor(maximum) {
+                if floors.tokens.is_some() && channel.drop_token_floor(maximum) {
                     frames.push(mining(Mining::SetTarget(SetTarget {
                         channel_id: channel.id,
                         target: (&channel.target).into(),
@@ -1375,7 +1376,7 @@ impl MiningSession {
         if custom_only {
             channel.set_custom_only(rollable);
             let (_, _, template) = self.current.as_ref().unwrap();
-            channel.settle(&template.target, None, &maximum);
+            channel.settle(&template.target, &Floors::default(), &maximum);
             let frame = mining(Mining::OpenExtendedMiningChannelSuccess(
                 OpenExtendedMiningChannelSuccess {
                     request_id: request,
@@ -1391,10 +1392,9 @@ impl MiningSession {
             return Ok(vec![frame]);
         }
         let (id, generation, template) = self.current.as_ref().unwrap();
-        // A new channel starts with the token floor too (see
-        // `Channel::settle`).
-        let tokens = channel.floor_for(template);
-        channel.settle(&template.target, tokens.as_ref(), &maximum);
+        // A new channel starts with its floors too (see `Channel::settle`).
+        let floors = channel.floors_for(template);
+        channel.settle(&template.target, &floors, &maximum);
         channel.install_with_payout(*id, *generation, template.clone(), self.payout_policy)?;
         if let Some(reason) = channel.take_token_refusal() {
             self.token_refusal = Some(reason);
@@ -1783,6 +1783,7 @@ pub fn encoded<T: Serialize + GetSize>(
 #[cfg(test)]
 mod tests {
     use super::super::{
+        jd::plan::tests::plan_at,
         template::{compact_target, double_sha256},
         template_tests::{payout, rpc_template},
     };
@@ -2336,6 +2337,67 @@ mod tests {
         assert_eq!(set.target.as_ref(), floor);
         let channel = server.channels.values().next().unwrap();
         assert_eq!(channel.job().unwrap().target, floor);
+    }
+
+    // What: under Job Declaration a device's channel opens at the pool's
+    // share target where that is easier than vardiff's, and the job after a
+    // move of the pool's target brings the new one, told before the job.
+    // Why: firmware sends only hashes that meet its own target, so a harder
+    // one keeps back shares that the pool would credit. A P2Pool node pays a
+    // miner at its minimum in full only when every weak share reaches it.
+    // Look here if: a P2Pool node gets fewer weak shares of a miner's own
+    // jobs than their hash rate finds.
+    #[test]
+    fn a_declared_job_brings_the_devices_to_the_pools_target() {
+        // Vardiff's target: one share in 4,096 (2^244); the pool's, 32 times
+        // easier (2^249), then 16 times (2^248).
+        let mut share_target = [0; 32];
+        share_target[30] = 0x10;
+        let mut first = [0; 32];
+        first[31] = 0x02;
+        let mut second = [0; 32];
+        second[31] = 0x01;
+        let plan = plan_at(first);
+        let mut template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        template.target = compact_target(0x1a00ffff).unwrap();
+        template.declare(plan.clone());
+        let template = Arc::new(template);
+        let mut server = MiningSession::new(
+            MiningNetwork::Chipnet,
+            payout(),
+            rand::random(),
+            share_target,
+        )
+        .unwrap();
+        server.set_lanes(Some(Arc::default()));
+        server.set_job(9, 3, template.clone()).unwrap();
+        server.receive(setup(0), NOW).unwrap();
+        let mut frames = server
+            .receive(
+                mining(Mining::OpenExtendedMiningChannel(
+                    OpenExtendedMiningChannel {
+                        request_id: 1,
+                        user_identity: "device".try_into().unwrap(),
+                        nominal_hash_rate: 1e12,
+                        max_target: (&[255; 32]).into(),
+                        min_extranonce_size: DEVICE_EXTRANONCE_SIZE as u16,
+                    },
+                ))
+                .unwrap(),
+                NOW,
+            )
+            .unwrap()
+            .frames;
+        let opened: OpenExtendedMiningChannelSuccess =
+            binary_sv2::from_bytes(frames[0].payload()).unwrap();
+        assert_eq!(opened.target.as_ref(), first);
+        plan.pool_target.set(second);
+        let mut frames = server.set_job(10, 4, template).unwrap();
+        assert_eq!(frames.len(), 2, "SetTarget, then the job");
+        let set: SetTarget = binary_sv2::from_bytes(frames[0].payload()).unwrap();
+        assert_eq!(set.target.as_ref(), second);
+        let channel = server.channels.values().next().unwrap();
+        assert_eq!(channel.job().unwrap().target, second);
     }
 
     /// A public pool's session that accepts Job Declaration,

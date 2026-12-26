@@ -410,7 +410,11 @@ pub(in crate::stratum_v2) mod tests {
     // change.
     #[test]
     fn the_declared_path_equals_the_template_parts_path() {
-        use crate::stratum_v2::{jd::plan::JdPlan, jd::token::PoolRates, template::meets_target};
+        use crate::stratum_v2::{
+            jd::plan::{JdPlan, PoolTarget},
+            jd::token::PoolRates,
+            template::meets_target,
+        };
         for count in 0..=17 {
             let mut template = context(count);
             template.declare(Arc::new(JdPlan {
@@ -425,7 +429,7 @@ pub(in crate::stratum_v2) mod tests {
                     donation_output: Some(1),
                     fee_output: None,
                 },
-                pool_target: [0xff; 32],
+                pool_target: PoolTarget::new([0xff; 32]),
                 p2pool: None,
                 payouts: None,
                 full_template: true,
