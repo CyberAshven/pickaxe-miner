@@ -553,7 +553,9 @@ bullet above (`operator_name`, `node_subversion`) in place of a whole prefix.
 P2Pool writes its coinbase tag after the head and answers the scriptSig
 before the extranonce (`script_prefix`); Pickaxe takes it only if it starts
 with the head sent and is the returned coinbase's, and the declaration and
-the custom job carry it. An answer of version 1 is refused.
+the custom job carry it. An answer of version 1 is refused. The job token goes
+along unread, whatever its first byte: its layout is P2Pool's own and moves with
+the share chain. The answer has to name the token's hash (`token_hash`).
 
 Preparation runs off the thread that submits found blocks. Each helper request
 has one 2-second deadline for the name lookup, connection, TLS and every read.

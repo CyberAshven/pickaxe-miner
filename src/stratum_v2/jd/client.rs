@@ -2170,11 +2170,9 @@ fn token_for(
     };
     // A Pickaxe pool's token carries its rates; another pool's is opaque,
     // and its fee and donation cannot be known, so its custom jobs could
-    // not pay them, unless the pool names the outputs (0x5052).
+    // not pay them, unless the pool names the outputs (0x5052) or P2Pool
+    // prepares the coinbase.
     let (rates, local_rates) = if p2pool {
-        if bytes.first() != Some(&1) || !(65..=255).contains(&bytes.len()) {
-            return Err("unsupported BCH P2Pool token format".into());
-        }
         (none, false)
     } else {
         match PxToken::decode(&bytes) {
@@ -3597,16 +3595,17 @@ mod tests {
     }
 
     // What: a session whose coinbase P2Pool prepares asks for 0x4C54 alone
-    // before its first token, in either mode, and gets its plan.
+    // before its first token, in either mode, and gets its plan with a token
+    // of P2Pool's present layout, 5.
     // Why: a P2Pool node ends a Job Declaration connection that takes a token
     // without it, and the outputs come from the preparation, so 0x5052 is not
-    // asked for.
-    // Look here if: `JdTarget::extensions` or the negotiation in `uplink`
-    // changes.
+    // asked for. The token is the node's to read, not Pickaxe's.
+    // Look here if: `JdTarget::extensions`, `token_for` or the negotiation in
+    // `uplink` changes.
     #[test]
     fn a_session_with_p2pools_preparation_asks_for_large_templates_alone() {
         for mode in [JdMode::CoinbaseOnly, JdMode::FullTemplate] {
-            let (mut target, seen) = scripted_pool(mode, vec![1; 65], [0xff; 32], [0xff; 32]);
+            let (mut target, seen) = scripted_pool(mode, vec![5; 93], [0xff; 32], [0xff; 32]);
             target.identity.push_str(",p2p=owner");
             target.p2pool_prepare_api = Some("http://127.0.0.1:1/jd_prepare".into());
             let stop = Arc::new(AtomicBool::new(false));
