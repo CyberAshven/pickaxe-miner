@@ -771,7 +771,11 @@ fn provided_templates_are_checked_like_a_nodes() {
 // Look here if: declared_aux, declared_parts or declared_outputs change.
 #[test]
 fn job_declaration_jobs_carry_the_commitment_and_the_pool_rule_accepts_them() {
-    use super::jd::{plan::JdPlan, policy::PayoutRule, token::PoolRates};
+    use super::jd::{
+        plan::{JdPlan, PoolTarget},
+        policy::PayoutRule,
+        token::PoolRates,
+    };
     use super::merge::{
         commitment::AuxCommitment,
         set::{tests::test_set, AuxJob, LeafTerms},
@@ -792,7 +796,7 @@ fn job_declaration_jobs_carry_the_commitment_and_the_pool_rule_accepts_them() {
             donation_output: Some(2),
             fee_output: Some(1),
         },
-        pool_target: [0xff; 32],
+        pool_target: PoolTarget::new([0xff; 32]),
         p2pool: None,
         payouts: None,
         full_template: true,

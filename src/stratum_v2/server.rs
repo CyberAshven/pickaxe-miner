@@ -3324,7 +3324,7 @@ mod retry_tests {
     fn failed_p2pool_prepare_keeps_the_original_lease_but_revokes_changed_or_expired_work() {
         use super::super::jd::{
             client::{JdClientSummary, JdStatus},
-            plan::JdPlan,
+            plan::{JdPlan, PoolTarget},
             token::PoolRates,
         };
         let dir = super::super::journal::TestDirectory::new();
@@ -3340,7 +3340,7 @@ mod retry_tests {
                 donation_output: None,
                 fee_output: None,
             },
-            pool_target: [255; 32],
+            pool_target: PoolTarget::new([0xff; 32]),
             p2pool: Some(Arc::new(crate::p2pool::jd::Plan {
                 api: "http://127.0.0.1:1/jd_prepare".into(),
                 payout: String::new(),
@@ -3450,7 +3450,7 @@ mod retry_tests {
     fn full_personal_or_donation_queues_do_not_drop_fresh_accepted_work() {
         use super::super::jd::{
             client::{JdClientSummary, JdStatus},
-            plan::JdPlan,
+            plan::{JdPlan, PoolTarget},
             token::PoolRates,
         };
         for donation_full in [false, true] {
@@ -3467,7 +3467,7 @@ mod retry_tests {
                     donation_output: None,
                     fee_output: None,
                 },
-                pool_target: [255; 32],
+                pool_target: PoolTarget::new([0xff; 32]),
                 p2pool: None,
                 payouts: None,
                 full_template: true,
@@ -3607,7 +3607,7 @@ mod p2pool_tests {
         channel::{Channel, ChannelKind, Job},
         jd::{
             client::{JdStatus, UplinkEvent},
-            plan::JdPlan,
+            plan::{JdPlan, PoolTarget},
             token::PoolRates,
         },
         journal::TestDirectory,
@@ -3633,7 +3633,7 @@ mod p2pool_tests {
                 donation_output: None,
                 fee_output: None,
             },
-            pool_target: [255; 32],
+            pool_target: PoolTarget::new([0xff; 32]),
             p2pool: Some(Arc::new(crate::p2pool::jd::fake::plan(url, owner, tokens))),
             payouts: None,
             full_template: true,
