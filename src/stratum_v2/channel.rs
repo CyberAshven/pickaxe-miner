@@ -2945,4 +2945,60 @@ mod tests {
         template.parent_time = Some(parent);
         assert!(!template.wrong_bits(start));
     }
+
+    #[test]
+    fn break_test_217_hostile_targets_channel() {
+        let open = [0xff; 32];
+        let diff_1 = compact_target(0x1d00ffff).unwrap();
+        let hard_asic = compact_target(0x1a00ffff).unwrap();
+
+        // 1. Pool target [0; 32] must not harden device or panic.
+        let mut ch = device_channel(diff_1);
+        let block = ch.job().unwrap().template.target;
+        assert!(!ch.settle(&block, &pool([0; 32]), &open));
+        assert_eq!(ch.target, diff_1);
+        assert_eq!(share_work(&[0; 32]), u64::MAX);
+        assert!(expected_hashes(&[0; 32]).is_finite());
+
+        // 2. Pool target [0xff; 32] during chipnet diff-1 window: block replaces
+        // vardiff_target first, then 96x applies on top of diff-1 (6.3M x easier
+        // than desired, and share_work drops to 0).
+        let mut ch = device_channel(hard_asic);
+        ch.desired = hard_asic;
+        assert!(ch.settle(&diff_1, &pool([0xff; 32]), &open));
+        assert_eq!(ch.vardiff_target, diff_1);
+        assert_eq!(ch.target, times(&diff_1, POOL_FLOOR_CAP));
+        assert_eq!(share_work(&ch.target), 0);
+        println!(
+            "chipnet_diff1_pool_max: vardiff_ratio={:.1} share_work={}",
+            expected_hashes(&hard_asic) / expected_hashes(&ch.target),
+            share_work(&ch.target)
+        );
+
+        // 3. Pool target [0xff; 32] with normal hard block and diff-1 desired.
+        let mut ch = device_channel(diff_1);
+        assert!(ch.settle(&hard_asic, &pool([0xff; 32]), &open));
+        assert_eq!(ch.target, times(&diff_1, POOL_FLOOR_CAP));
+        assert_eq!(share_work(&ch.target), 0);
+
+        // 4. Retarget and drop_token_floor with [0; 32] and [0xff; 32] do not panic.
+        let mut tmpl = hard_template().as_ref().clone();
+        let plan = plan_at([0; 32]);
+        tmpl.declare(plan.clone());
+        let mut ch = declared_channel(tmpl);
+        ch.vardiff_window(300, 200);
+        let _ = ch.retarget(&open);
+        plan.pool_target.set([0xff; 32]);
+        ch.vardiff_window(300, 200);
+        let _ = ch.retarget(&open);
+        assert_eq!(share_work(&ch.target), 0);
+        let _ = ch.drop_token_floor(&open);
+        assert_eq!(share_work(&ch.target), 0);
+        assert!(expected_hashes(&[0xff; 32]).is_finite());
+
+        // 5. Pool target 200x easier than vardiff caps at 96x.
+        let mut ch = device_channel(diff_1);
+        assert!(ch.settle(&hard_asic, &pool(times(&diff_1, 200)), &open));
+        assert_eq!(ch.target, times(&diff_1, POOL_FLOOR_CAP));
+    }
 }

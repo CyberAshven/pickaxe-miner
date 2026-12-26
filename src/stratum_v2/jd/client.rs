@@ -4092,4 +4092,537 @@ mod tests {
             vec![0]
         );
     }
+
+    fn test_px_token() -> Vec<u8> {
+        PxToken {
+            rates: super::super::token::PoolRates {
+                donation_bps: 0,
+                fee_bps: 0,
+                donation_output: None,
+                fee_output: None,
+            },
+            declared: false,
+            full_template: false,
+            serial: 1,
+            secret: [0; 8],
+        }
+        .encode()
+        .to_vec()
+    }
+
+    fn test_share(serial: u64, nonce: u32, byte: u8) -> ForwardShare {
+        ForwardShare {
+            donation: false,
+            serial,
+            version: 2,
+            ntime: 1,
+            nonce,
+            extranonce: vec![0; 8],
+            hash: [byte; 32],
+            block: false,
+        }
+    }
+
+    fn run_custom_pool<F>(
+        mode: JdMode,
+        p2pool_api: Option<&str>,
+        max_conns: usize,
+        handler: F,
+    ) -> (JdTarget, thread::JoinHandle<()>)
+    where
+        F: Fn(TcpStream, usize) + Send + Sync + 'static,
+    {
+        let secret = [7; 32];
+        let public = crate::stratum_v2::server::authority_public(&secret).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let handler = Arc::new(handler);
+        let server = thread::spawn(move || {
+            for (idx, stream) in listener.incoming().take(max_conns).enumerate() {
+                let handler = handler.clone();
+                let stream = stream.unwrap();
+                thread::spawn(move || handler(stream, idx));
+            }
+        });
+        let mut identity = payout();
+        if p2pool_api.is_some() {
+            identity.push_str(",p2p=owner");
+        }
+        let target = JdTarget {
+            address,
+            authority: public,
+            identity,
+            retry: Duration::from_secs(30),
+            mode,
+            p2pool_prepare_api: p2pool_api.map(str::to_owned),
+            required: true,
+            pickaxe_donation: None,
+            operator_name: String::new(),
+            verify: None,
+        };
+        (target, server)
+    }
+
+    fn accept_session(stream: TcpStream) -> (Sender, Receiver) {
+        let secret = [7; 32];
+        let public = crate::stratum_v2::server::authority_public(&secret).unwrap();
+        Session::accept_with(stream, &public, &secret, Limits::JD)
+            .unwrap()
+            .split()
+    }
+
+    fn setup_ok_frame() -> SerializedFrame {
+        use stratum_core::common_messages_sv2::SetupConnectionSuccess;
+        encoded(
+            SetupConnectionSuccess {
+                used_version: 2,
+                flags: 0,
+            },
+            common::MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
+            false,
+        )
+        .unwrap()
+    }
+
+    fn token_ok_frame(request_id: u32, token: &[u8]) -> SerializedFrame {
+        encoded(
+            AllocateMiningJobTokenSuccess {
+                request_id,
+                mining_job_token: token.try_into().unwrap(),
+                coinbase_outputs: serialize_outputs(&[(0, vec![0x51])])
+                    .as_slice()
+                    .try_into()
+                    .unwrap(),
+            },
+            MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN_SUCCESS,
+            false,
+        )
+        .unwrap()
+    }
+
+    fn open_ok_frame(opened: &Hash) -> SerializedFrame {
+        mining(Mining::OpenExtendedMiningChannelSuccess(
+            OpenExtendedMiningChannelSuccess {
+                request_id: 1,
+                channel_id: 5,
+                target: opened.into(),
+                extranonce_size: JD_COMPACT_ROLLABLE as u16,
+                extranonce_prefix: [9u8; 4].as_slice().try_into().unwrap(),
+                group_channel_id: 0,
+            },
+        ))
+        .unwrap()
+    }
+
+    fn set_target_frame(target: &Hash) -> SerializedFrame {
+        mining(Mining::SetTarget(SetTarget {
+            channel_id: 5,
+            target: target.into(),
+        }))
+        .unwrap()
+    }
+
+    fn confirm_frame(request_id: u32, job_id: u32) -> SerializedFrame {
+        mining(Mining::SetCustomMiningJobSuccess(
+            SetCustomMiningJobSuccess {
+                channel_id: 5,
+                request_id,
+                job_id,
+            },
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn break_test_217_zero_target_uplink() {
+        for open_zero in [true, false] {
+            let opened = if open_zero { [0; 32] } else { [0x44; 32] };
+            let (tx, rx) = mpsc::channel::<u32>();
+            let (target, _server) = run_custom_pool(JdMode::CoinbaseOnly, None, 2, move |stream, _| {
+                let (mut send, mut recv) = accept_session(stream);
+                let mut jobs = 0;
+                while let Ok(frame) = recv.receive(Duration::from_millis(50)) {
+                    let Some(mut frame) = frame else { continue };
+                    if frame.header().ext_type_without_channel_msg() == NEGOTIATION {
+                        let req = RequestExtensions::decode(frame.payload()).unwrap();
+                        send.send(
+                            RequestExtensionsSuccess {
+                                request_id: req.request_id,
+                                supported: vec![LARGE_TEMPLATES],
+                            }
+                            .frame()
+                            .unwrap(),
+                        )
+                        .unwrap();
+                        continue;
+                    }
+                    match frame.header().msg_type() {
+                        common::MESSAGE_TYPE_SETUP_CONNECTION => {
+                            let _ = send.send(setup_ok_frame());
+                        }
+                        MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN => {
+                            let req: AllocateMiningJobToken =
+                                binary_sv2::from_bytes(frame.payload()).unwrap();
+                            let _ = send.send(token_ok_frame(req.request_id, &test_px_token()));
+                        }
+                        MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL => {
+                            let _ = send.send(open_ok_frame(&opened));
+                        }
+                        MESSAGE_TYPE_SET_CUSTOM_MINING_JOB => {
+                            let req: SetCustomMiningJob =
+                                binary_sv2::from_bytes(frame.payload()).unwrap();
+                            jobs += 1;
+                            let _ = send.send(confirm_frame(req.request_id, jobs));
+                            if !open_zero {
+                                let _ = send.send(set_target_frame(&[0; 32]));
+                            }
+                        }
+                        MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED => {
+                            let sh: SubmitSharesExtended =
+                                binary_sv2::from_bytes(frame.payload()).unwrap();
+                            let _ = tx.send(sh.nonce);
+                        }
+                        _ => (),
+                    }
+                }
+            });
+            let stop = Arc::new(AtomicBool::new(false));
+            let (handle, worker) = spawn(vec![target], stop.clone());
+            let plan = until(&handle, || handle.status.plan.read().unwrap().clone());
+            let mut tmpl = template();
+            tmpl.declare(plan.clone());
+            handle.publish(1, Arc::new(tmpl)).unwrap();
+            until(&handle, || (handle.acknowledged() >= 1).then_some(()));
+            if !open_zero {
+                let d = Instant::now() + Duration::from_secs(2);
+                while plan.pool_target.get() != [0; 32] && Instant::now() < d {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert_eq!(plan.pool_target.get(), [0; 32]);
+            handle.forward(test_share(1, 77, 0x01));
+            let got = rx.recv_timeout(Duration::from_millis(300));
+            let summary = handle.status.summary.lock().unwrap().clone();
+            println!(
+                "zero_target open_zero={open_zero}: state={} last_error={:?} share_forwarded={got:?}",
+                summary.state, summary.last_error
+            );
+            assert_eq!(summary.state, "active");
+            assert_eq!(got, Err(RecvTimeoutError::Timeout));
+            stop.store(true, Ordering::Relaxed);
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn break_test_217_rapid_set_target_starves_events() {
+        let (target, _server) = run_custom_pool(JdMode::CoinbaseOnly, None, 2, move |stream, _| {
+            let (mut send, mut recv) = accept_session(stream);
+            let mut jobs = 0;
+            let mut flood = false;
+            let mut flood_end = Instant::now();
+            let mut toggle = false;
+            while let Ok(frame) = recv.receive(Duration::from_millis(1)) {
+                if flood && Instant::now() < flood_end {
+                    let t = if toggle { [0x22; 32] } else { [0x44; 32] };
+                    toggle = !toggle;
+                    if send.send(set_target_frame(&t)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let Some(mut frame) = frame else { continue };
+                if frame.header().ext_type_without_channel_msg() == NEGOTIATION {
+                    let req = RequestExtensions::decode(frame.payload()).unwrap();
+                    let _ = send.send(
+                        RequestExtensionsSuccess {
+                            request_id: req.request_id,
+                            supported: vec![LARGE_TEMPLATES],
+                        }
+                        .frame()
+                        .unwrap(),
+                    );
+                    continue;
+                }
+                match frame.header().msg_type() {
+                    common::MESSAGE_TYPE_SETUP_CONNECTION => {
+                        let _ = send.send(setup_ok_frame());
+                    }
+                    MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN => {
+                        let req: AllocateMiningJobToken =
+                            binary_sv2::from_bytes(frame.payload()).unwrap();
+                        let _ = send.send(token_ok_frame(req.request_id, &test_px_token()));
+                    }
+                    MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL => {
+                        let _ = send.send(open_ok_frame(&[0x44; 32]));
+                    }
+                    MESSAGE_TYPE_SET_CUSTOM_MINING_JOB => {
+                        let req: SetCustomMiningJob =
+                            binary_sv2::from_bytes(frame.payload()).unwrap();
+                        jobs += 1;
+                        let _ = send.send(confirm_frame(req.request_id, jobs));
+                        if jobs == 1 {
+                            flood = true;
+                            flood_end = Instant::now() + Duration::from_millis(700);
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (handle, worker) = spawn(vec![target], stop.clone());
+        let plan = until(&handle, || handle.status.plan.read().unwrap().clone());
+        let mut tmpl = template();
+        tmpl.declare(plan);
+        let tmpl = Arc::new(tmpl);
+        handle.publish(1, tmpl.clone()).unwrap();
+        until(&handle, || (handle.acknowledged() >= 1).then_some(()));
+        // Publish job 2 right as the 700ms SetTarget flood runs.
+        thread::sleep(Duration::from_millis(50));
+        let t0 = Instant::now();
+        handle.publish(2, tmpl).unwrap();
+        until(&handle, || (handle.acknowledged() >= 2).then_some(()));
+        let ack_ms = t0.elapsed().as_millis();
+        println!("rapid_set_target: job2_ack_ms={ack_ms}");
+        assert!(ack_ms >= 500, "expected starvation during 700ms burst, got {ack_ms}ms");
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn break_test_217_target_transitions_and_before_confirm() {
+        let (hard, easy) = ([0x22; 32], [0x44; 32]);
+        let (tx, rx) = mpsc::channel::<(u32, u32)>();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<Hash>();
+        let ctrl_rx = std::sync::Mutex::new(ctrl_rx);
+        let (held_tx, held_rx) = mpsc::channel::<()>();
+        let (target, _server) = run_custom_pool(JdMode::CoinbaseOnly, None, 2, move |stream, _| {
+            let (mut send, mut recv) = accept_session(stream);
+            let mut jobs = 0;
+            let mut held = None;
+            while let Ok(frame) = recv.receive(Duration::from_millis(10)) {
+                while let Ok(t) = ctrl_rx.lock().unwrap().try_recv() {
+                    let _ = send.send(set_target_frame(&t));
+                    if t == easy {
+                        if let Some(req_id) = held.take() {
+                            let _ = send.send(confirm_frame(req_id, jobs));
+                        }
+                    }
+                }
+                let Some(mut frame) = frame else { continue };
+                if frame.header().ext_type_without_channel_msg() == NEGOTIATION {
+                    let req = RequestExtensions::decode(frame.payload()).unwrap();
+                    let _ = send.send(
+                        RequestExtensionsSuccess {
+                            request_id: req.request_id,
+                            supported: vec![LARGE_TEMPLATES],
+                        }
+                        .frame()
+                        .unwrap(),
+                    );
+                    continue;
+                }
+                match frame.header().msg_type() {
+                    common::MESSAGE_TYPE_SETUP_CONNECTION => {
+                        let _ = send.send(setup_ok_frame());
+                    }
+                    MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN => {
+                        let req: AllocateMiningJobToken =
+                            binary_sv2::from_bytes(frame.payload()).unwrap();
+                        let _ = send.send(token_ok_frame(req.request_id, &test_px_token()));
+                    }
+                    MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL => {
+                        let _ = send.send(open_ok_frame(&easy));
+                    }
+                    MESSAGE_TYPE_SET_CUSTOM_MINING_JOB => {
+                        let req: SetCustomMiningJob =
+                            binary_sv2::from_bytes(frame.payload()).unwrap();
+                        jobs += 1;
+                        if jobs == 1 {
+                            let _ = send.send(confirm_frame(req.request_id, jobs));
+                        } else {
+                            held = Some(req.request_id);
+                            let _ = held_tx.send(());
+                        }
+                    }
+                    MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED => {
+                        let sh: SubmitSharesExtended =
+                            binary_sv2::from_bytes(frame.payload()).unwrap();
+                        let _ = tx.send((sh.job_id, sh.nonce));
+                    }
+                    _ => (),
+                }
+            }
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (handle, worker) = spawn(vec![target], stop.clone());
+        let plan = until(&handle, || handle.status.plan.read().unwrap().clone());
+        let mut tmpl = template();
+        tmpl.declare(plan.clone());
+        let tmpl = Arc::new(tmpl);
+        // Job 1 confirmed at easy (0x44).
+        handle.publish(1, tmpl.clone()).unwrap();
+        until(&handle, || (handle.acknowledged() >= 1).then_some(()));
+        // Move pool to hard (0x22).
+        ctrl_tx.send(hard).unwrap();
+        let d = Instant::now() + Duration::from_secs(2);
+        while plan.pool_target.get() != hard && Instant::now() < d {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(plan.pool_target.get(), hard);
+        // Share 101 (0x33) on job 1 meets job 1's confirmed target (0x44), but is dropped!
+        handle.forward(test_share(1, 101, 0x33));
+        // Publish job 2 (held until SetTarget(easy)), wait until server holds it,
+        // send share 102 (0x33) before confirm.
+        handle.publish(2, tmpl).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.forward(test_share(2, 102, 0x33));
+        thread::sleep(Duration::from_millis(100));
+        // Now send SetTarget(easy) + confirm job 2.
+        ctrl_tx.send(easy).unwrap();
+        until(&handle, || (handle.acknowledged() >= 2).then_some(()));
+        // Share 103 (0x33) on job 1 now goes through again.
+        handle.forward(test_share(1, 103, 0x33));
+        // Sentinel on job 2.
+        handle.forward(test_share(2, 104, 0x11));
+        let mut seen = Vec::new();
+        while seen.last() != Some(&(2, 104)) {
+            seen.push(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        println!("transitions_and_before_confirm: seen={seen:?}");
+        // Neither 101 (dropped during hard on easy-confirmed job 1) nor 102 (dropped before confirm) reached the pool.
+        assert_eq!(seen, vec![(1, 103), (2, 104)]);
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn break_test_217_p2pool_extensions_hostile() {
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            RefuseEmpty,
+            RefuseUnknownReq,
+            Silent,
+            DoubleSuccess,
+            CloseOnReq,
+            UnexpectedMsg,
+            GrantWrongExt,
+        }
+        for mode in [JdMode::CoinbaseOnly, JdMode::FullTemplate] {
+            for case in [
+                Case::RefuseEmpty,
+                Case::RefuseUnknownReq,
+                Case::Silent,
+                Case::DoubleSuccess,
+                Case::CloseOnReq,
+                Case::UnexpectedMsg,
+                Case::GrantWrongExt,
+            ] {
+                let (conn_tx, conn_rx) = mpsc::channel::<(usize, bool)>();
+                let (target, _server) = run_custom_pool(
+                    mode,
+                    Some("http://127.0.0.1:1/jd_prepare"),
+                    3,
+                    move |stream, idx| {
+                        let (mut send, mut recv) = accept_session(stream);
+                        let mut saw_ext = false;
+                        while let Ok(frame) = recv.receive(Duration::from_millis(50)) {
+                            let Some(mut frame) = frame else { continue };
+                            if frame.header().ext_type_without_channel_msg() == NEGOTIATION {
+                                saw_ext = true;
+                                let req = RequestExtensions::decode(frame.payload()).unwrap();
+                                match case {
+                                    Case::RefuseEmpty => {
+                                        let _ = send.send(
+                                            RequestExtensionsError {
+                                                request_id: req.request_id,
+                                                unsupported: vec![LARGE_TEMPLATES],
+                                                required: vec![],
+                                            }
+                                            .frame()
+                                            .unwrap(),
+                                        );
+                                    }
+                                    Case::RefuseUnknownReq => {
+                                        let _ = send.send(
+                                            RequestExtensionsError {
+                                                request_id: req.request_id,
+                                                unsupported: vec![],
+                                                required: vec![0x9999],
+                                            }
+                                            .frame()
+                                            .unwrap(),
+                                        );
+                                    }
+                                    Case::Silent => {
+                                        thread::sleep(Duration::from_millis(600));
+                                    }
+                                    Case::DoubleSuccess => {
+                                        let ok = RequestExtensionsSuccess {
+                                            request_id: req.request_id,
+                                            supported: vec![LARGE_TEMPLATES],
+                                        };
+                                        let _ = send.send(ok.frame().unwrap());
+                                        let _ = send.send(ok.frame().unwrap());
+                                    }
+                                    Case::CloseOnReq => return,
+                                    Case::UnexpectedMsg => {
+                                        let _ = send.send(setup_ok_frame());
+                                    }
+                                    Case::GrantWrongExt => {
+                                        let _ = send.send(
+                                            RequestExtensionsSuccess {
+                                                request_id: req.request_id,
+                                                supported: vec![PAYOUT_OUTPUTS],
+                                            }
+                                            .frame()
+                                            .unwrap(),
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                            match frame.header().msg_type() {
+                                common::MESSAGE_TYPE_SETUP_CONNECTION => {
+                                    let _ = send.send(setup_ok_frame());
+                                }
+                                MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN => {
+                                    let _ = conn_tx.send((idx, saw_ext));
+                                    let req: AllocateMiningJobToken =
+                                        binary_sv2::from_bytes(frame.payload()).unwrap();
+                                    let _ = send.send(token_ok_frame(req.request_id, &[1; 65]));
+                                }
+                                MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL => {
+                                    let _ = send.send(open_ok_frame(&[0xff; 32]));
+                                }
+                                _ => (),
+                            }
+                        }
+                    },
+                );
+                let stop = Arc::new(AtomicBool::new(false));
+                let (handle, worker) = spawn(vec![target], stop.clone());
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut outcome = "timeout".to_string();
+                while Instant::now() < deadline {
+                    if let Some(plan) = handle.status.plan.read().unwrap().clone() {
+                        outcome = format!("active(p2pool={},payouts={})", plan.p2pool.is_some(), plan.payouts.is_some());
+                        break;
+                    }
+                    let summary = handle.status.summary.lock().unwrap().clone();
+                    if let Some(err) = summary.last_error {
+                        outcome = format!("err({err})");
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let tok = conn_rx.try_recv().ok();
+                println!("p2pool_ext mode={} case={case:?} outcome={outcome} tok={tok:?}", mode.as_str());
+                assert_ne!(outcome, "timeout", "hung on {} {case:?}", mode.as_str());
+                stop.store(true, Ordering::Relaxed);
+                worker.join().unwrap();
+            }
+        }
+    }
 }
