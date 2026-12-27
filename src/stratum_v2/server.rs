@@ -1503,10 +1503,11 @@ struct Offered {
     /// never reports (a failed spawn or a panic) fails like any other.
     in_flight: Option<(BchTemplate, u64, Instant)>,
     waiting: Option<Preparation>,
-    /// Failed P2Pool preparations in a row, when the next try
-    /// is due, and until when devices wait for one to succeed (the first
-    /// failed offer's lease).
+    /// Failed P2Pool preparations in a row, the parent and bits they failed
+    /// on, when the next try is due, and until when devices wait for one to
+    /// succeed (the first failed offer's lease).
     failures: u32,
+    failed_on: Option<(Hash, u32)>,
     retry: Option<Instant>,
     hold: Option<Instant>,
 }
@@ -1578,6 +1579,7 @@ fn offer(
     let Some(plan) = plan else {
         offered.waiting = None;
         offered.failures = 0;
+        offered.failed_on = None;
         offered.retry = None;
         offered.hold = None;
         set_hold(shared, None);
@@ -1609,6 +1611,10 @@ fn offer(
     // are prepared off this thread (see
     // `start_preparation`); the offer ends when they are.
     if template.needs_preparation() {
+        if offered.failed_on != Some((template.previous_hash, template.bits)) {
+            offered.failures = 0;
+            offered.failed_on = None;
+        }
         offered.retry = None;
         offered.waiting = Some(Preparation {
             generation,
@@ -1651,7 +1657,7 @@ const JOB_LEASE: Duration = Duration::from_secs(30);
 // publication) in `finish_preparations`. One preparation runs at a time; a
 // newer offer waits for it, replacing an older waiting one, and a result
 // on another parent than the one waiting is dropped. A personal preparation
-// that fails is offered again after 0.5, 1, 2, then every 5 s, and devices
+// that fails is offered again after 0.25, 0.5, 0.5, 1, 2, then every 5 s, and devices
 // wait for it connected for the first failed offer's lease; a donation
 // preparation that fails publishes the miner's own job alone.
 // Why: blocks found by devices waited behind the helper's HTTP calls on
@@ -1679,7 +1685,9 @@ struct Prepared {
 }
 
 /// The waits before offering again after failed preparations in a row.
-const PREPARE_RETRY: [Duration; 4] = [
+const PREPARE_RETRY: [Duration; 6] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
     Duration::from_millis(500),
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -1687,7 +1695,7 @@ const PREPARE_RETRY: [Duration; 4] = [
 ];
 
 fn prepare_retry(failures: u32) -> Duration {
-    PREPARE_RETRY[(failures.max(1) - 1).min(3) as usize]
+    PREPARE_RETRY[(failures.max(1) - 1).min(PREPARE_RETRY.len() as u32 - 1) as usize]
 }
 
 /// Asks the helper for both coinbases at once.
@@ -1861,6 +1869,7 @@ fn finish_offer(shared: &Shared, uplink: &UplinkHandle, offered: &mut Offered, p
     };
     offered.issued = issued;
     offered.failures = 0;
+    offered.failed_on = None;
     offered.retry = None;
     offered.hold = None;
     set_hold(shared, None);
@@ -1886,6 +1895,7 @@ fn failed_preparation(
 ) {
     failed_offer(shared, offered, incoming, plan);
     offered.failures = offered.failures.saturating_add(1);
+    offered.failed_on = Some((incoming.previous_hash, incoming.bits));
     offered.retry = Some(Instant::now() + prepare_retry(offered.failures));
     let hold = *offered.hold.get_or_insert(valid_until);
     set_hold(shared, Some(hold));
@@ -3810,7 +3820,7 @@ mod p2pool_tests {
 
     // What: a preparation the helper refuses is offered again within a
     // second, as the node thread does, and that one is published and
-    // queued for the pool; the waits are 0.5, 1, 2, then 5 s.
+    // queued for the pool; the waits are 0.25, 0.5, 0.5, 1, 2, then 5 s.
     // Look here if: finish_preparations or PREPARE_RETRY changes.
     #[test]
     fn a_failed_preparation_is_offered_again_within_a_second() {
@@ -3849,7 +3859,7 @@ mod p2pool_tests {
         assert_eq!(requests.len(), 2);
         let gap = requests[1].0 - requests[0].0;
         assert!(
-            gap >= Duration::from_millis(400) && gap < Duration::from_secs(1),
+            gap >= Duration::from_millis(200) && gap < Duration::from_secs(1),
             "{gap:?}"
         );
         let job = shared.job.read().unwrap().clone().unwrap();
@@ -3862,10 +3872,10 @@ mod p2pool_tests {
             UplinkEvent::Published { serial, .. } => assert_eq!(serial, 1),
             UplinkEvent::Share(_) => panic!("expected the declaration"),
         }
-        let waits: Vec<Duration> = (1..=6).map(prepare_retry).collect();
+        let waits: Vec<Duration> = (1..=7).map(prepare_retry).collect();
         assert_eq!(
             waits,
-            [500, 1000, 2000, 5000, 5000, 5000].map(Duration::from_millis)
+            [250, 500, 500, 1000, 2000, 5000, 5000].map(Duration::from_millis)
         );
     }
 
@@ -4145,6 +4155,54 @@ mod p2pool_tests {
         assert_eq!(
             device.mining.token_refusal,
             Some("P2Pool's coinbase does not carry the token commitment yet")
+        );
+    }
+
+    // What: after a parent backs off to repeated preparation failures, a
+    // template on a new parent resets the failure count so it retries at the
+    // initial delay instead of waiting 5 seconds.
+    // Look here if: Offered::failed_on or offer changes.
+    #[test]
+    fn a_new_parent_resets_preparation_failure_backoff() {
+        let dir = TestDirectory::new();
+        let (url, _requests) = serve(vec![Answer::Refuse]);
+        let (uplink, _events) = handle(Some(p2pool_plan(1, &url, "owner", 8)));
+        let (shared, _woken) = shared(&dir);
+        let mut offered = Offered::default();
+        let mut template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+
+        for _ in 0..4 {
+            offer(
+                &shared,
+                Some(&uplink),
+                &mut offered,
+                1,
+                0,
+                template.clone(),
+                false,
+            );
+            settle(&shared, &uplink, &mut offered);
+        }
+        assert!(offered.failures >= 4, "failures={}", offered.failures);
+
+        template.previous_hash[0] = template.previous_hash[0].wrapping_add(1);
+        offer(&shared, Some(&uplink), &mut offered, 2, 0, template, false);
+        assert_eq!(
+            offered.failures, 0,
+            "a new parent must reset preparation failure backoff"
+        );
+        settle(&shared, &uplink, &mut offered);
+        assert_eq!(
+            offered.failures, 1,
+            "the first failure on the new parent must start at failure 1"
+        );
+        let remaining = offered
+            .retry
+            .unwrap()
+            .saturating_duration_since(Instant::now());
+        assert!(
+            remaining <= Duration::from_millis(300),
+            "expected first retry on new parent within 250 ms, got {remaining:?}"
         );
     }
 }
