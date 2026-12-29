@@ -11,11 +11,13 @@ use crate::fee::decimal_bch_to_sats;
 use crate::electrum::{ElectrumSession, LiveJob, LiveStateSnapshot};
 use crate::protocol::{derive_photon_state, PhotonDeployment};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod bchd;
 #[cfg(feature = "node-capnp")]
@@ -2140,7 +2142,7 @@ pub fn submit_block(
     ))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum NodeRpcScheme {
     Http,
     Https,
@@ -2391,7 +2393,18 @@ pub(crate) fn rpc_source_identity(url: &str) -> Result<[u8; 32], String> {
 impl<T: Read + Write> NodeRpcStream for T {}
 
 const RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+// Per-attempt TCP connect cap inside `RPC_CONNECT_TIMEOUT`.
+// What: each TCP dial attempt waits at most 2 seconds; a timeout retries once
+// within the caller's remaining connect budget.
+// Why: transient hangs on a single new SYN to the node stalled requests for 5
+// to 12 seconds on chipnet while a second dial succeeded immediately.
+// Look here if: slow remote links fail to connect in 2 seconds before retry.
+const RPC_CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+const RPC_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const RPC_POOL_MAX_IDLE_PER_TARGET: usize = 4;
+const RPC_POOL_MAX_TARGETS: usize = 16;
 const RPC_READ_TIMEOUT: Duration = Duration::from_secs(12);
+const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 const SCAN_TXOUTSET_READ_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// A pool's node checks a miner's whole declared block
@@ -2581,7 +2594,7 @@ fn json_rpc_http_request(
         host.to_string()
     };
     let mut req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_header}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {host_header}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
         body.len()
     );
     if let Some(a) = auth {
@@ -2593,40 +2606,497 @@ fn json_rpc_http_request(
     req
 }
 
+enum ExchangeError {
+    /// Writing failed or the socket closed before any response byte arrived
+    /// (typical of a pooled keep-alive connection closed by the node).
+    BeforeResponse(String),
+    /// The node answered or timed out after the request went out.
+    AfterRequest(String),
+}
+
+struct ExchangeReply {
+    result: Result<Value, String>,
+    reusable: bool,
+}
+
+impl ExchangeError {
+    fn into_message(self) -> String {
+        match self {
+            Self::BeforeResponse(message) | Self::AfterRequest(message) => message,
+        }
+    }
+}
+
+fn is_stale_socket_error(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
+struct ParsedHttpHeaders {
+    status: Option<String>,
+    connection_close: bool,
+    chunked: bool,
+    content_length: Option<usize>,
+}
+
+fn parse_http_headers(raw_headers: &[u8]) -> ParsedHttpHeaders {
+    let text = String::from_utf8_lossy(raw_headers);
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or_default();
+    let mut status_parts = status_line.split_whitespace();
+    let is_http_1_0 = status_parts.next() == Some("HTTP/1.0");
+    let status = status_parts.next().map(str::to_owned);
+    let mut saw_close = false;
+    let mut saw_keep_alive = false;
+    let mut chunked = false;
+    let mut content_length = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',').map(str::trim) {
+                if token.eq_ignore_ascii_case("close") {
+                    saw_close = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    saw_keep_alive = true;
+                }
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if value.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.parse::<usize>().ok();
+        }
+    }
+    let connection_close = saw_close || (is_http_1_0 && !saw_keep_alive);
+    ParsedHttpHeaders {
+        status,
+        connection_close,
+        chunked,
+        content_length,
+    }
+}
+
+fn read_more_for_chunked(
+    stream: &mut dyn NodeRpcStream,
+    buf: &mut Vec<u8>,
+    wire_bytes: &mut usize,
+    limit: usize,
+) -> Result<usize, ExchangeError> {
+    if *wire_bytes > limit {
+        return Err(ExchangeError::AfterRequest(format!(
+            "the node's reply is over {limit} bytes"
+        )));
+    }
+    let max_add = limit.saturating_sub(*wire_bytes).saturating_add(1);
+    let mut temp = [0u8; 8192];
+    let want = temp.len().min(max_add);
+    loop {
+        match stream.read(&mut temp[..want]) {
+            Ok(read) => {
+                *wire_bytes = wire_bytes.saturating_add(read);
+                if *wire_bytes > limit {
+                    return Err(ExchangeError::AfterRequest(format!(
+                        "the node's reply is over {limit} bytes"
+                    )));
+                }
+                buf.extend_from_slice(&temp[..read]);
+                return Ok(read);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(ExchangeError::AfterRequest(format!("read: {error}"))),
+        }
+    }
+}
+
+fn read_crlf_line(
+    stream: &mut dyn NodeRpcStream,
+    buf: &mut Vec<u8>,
+    wire_bytes: &mut usize,
+    limit: usize,
+) -> Result<Vec<u8>, ExchangeError> {
+    loop {
+        if let Some(pos) = buf.windows(2).position(|window| window == b"\r\n") {
+            let line = buf[..pos].to_vec();
+            buf.drain(..pos + 2);
+            return Ok(line);
+        }
+        if read_more_for_chunked(stream, buf, wire_bytes, limit)? == 0 {
+            return Err(ExchangeError::AfterRequest(
+                "read: unexpected end of chunked HTTP body".into(),
+            ));
+        }
+    }
+}
+
+fn read_chunked_body(
+    stream: &mut dyn NodeRpcStream,
+    initial: &[u8],
+    header_bytes: usize,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), ExchangeError> {
+    let mut buf = initial.to_vec();
+    let mut wire_bytes = header_bytes.saturating_add(initial.len());
+    if wire_bytes > limit {
+        return Err(ExchangeError::AfterRequest(format!(
+            "the node's reply is over {limit} bytes"
+        )));
+    }
+    let mut body = Vec::new();
+    loop {
+        let size_line = read_crlf_line(stream, &mut buf, &mut wire_bytes, limit)?;
+        let size_text = String::from_utf8_lossy(&size_line);
+        let hex_size = size_text.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(hex_size, 16)
+            .map_err(|_| ExchangeError::AfterRequest("malformed HTTP chunk size".into()))?;
+        if chunk_size == 0 {
+            // Drain any optional trailer headers until the terminating empty line.
+            loop {
+                let trailer = read_crlf_line(stream, &mut buf, &mut wire_bytes, limit)?;
+                if trailer.is_empty() {
+                    return Ok((body, buf.is_empty()));
+                }
+            }
+        }
+        let needed = chunk_size.checked_add(2).ok_or_else(|| {
+            ExchangeError::AfterRequest(format!("the node's reply is over {limit} bytes"))
+        })?;
+        while buf.len() < needed {
+            if read_more_for_chunked(stream, &mut buf, &mut wire_bytes, limit)? == 0 {
+                return Err(ExchangeError::AfterRequest(
+                    "read: unexpected end of chunked HTTP body".into(),
+                ));
+            }
+        }
+        if &buf[chunk_size..needed] != b"\r\n" {
+            return Err(ExchangeError::AfterRequest(
+                "malformed HTTP chunk terminator".into(),
+            ));
+        }
+        body.extend_from_slice(&buf[..chunk_size]);
+        buf.drain(..needed);
+    }
+}
+
+/// Sends `req` and reads its framed HTTP/1.x reply, headers included, up to
+/// `limit` bytes, reporting whether the socket can be reused for keep-alive.
+fn json_rpc_exchange_framed(
+    stream: &mut dyn NodeRpcStream,
+    req: &str,
+    limit: usize,
+) -> Result<ExchangeReply, ExchangeError> {
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| ExchangeError::BeforeResponse(format!("write: {e}")))?;
+    stream
+        .flush()
+        .map_err(|e| ExchangeError::BeforeResponse(format!("write: {e}")))?;
+
+    let mut resp = Vec::new();
+    let mut temp = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = resp.windows(4).position(|window| window == b"\r\n\r\n") {
+            break Some(pos);
+        }
+        let max_add = limit.saturating_sub(resp.len()).saturating_add(1);
+        let want = temp.len().min(max_add);
+        match stream.read(&mut temp[..want]) {
+            Ok(0) => {
+                if resp.is_empty() {
+                    return Err(ExchangeError::BeforeResponse(
+                        "read: connection closed before response".into(),
+                    ));
+                }
+                break None;
+            }
+            Ok(read) => {
+                resp.extend_from_slice(&temp[..read]);
+                if resp.len() > limit {
+                    return Err(ExchangeError::AfterRequest(format!(
+                        "the node's reply is over {limit} bytes"
+                    )));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if resp.is_empty() && is_stale_socket_error(error.kind()) => {
+                return Err(ExchangeError::BeforeResponse(format!("read: {error}")));
+            }
+            Err(error) => return Err(ExchangeError::AfterRequest(format!("read: {error}"))),
+        }
+    };
+    let Some(header_end) = header_end else {
+        return Err(ExchangeError::AfterRequest(
+            "malformed HTTP response".into(),
+        ));
+    };
+    let body_start = header_end + 4;
+    let headers = parse_http_headers(&resp[..header_end]);
+    // BCHN answers a wrong or missing login with HTTP 401 and no body.
+    if headers.status.as_deref() == Some("401") {
+        return Ok(ExchangeReply {
+            result: Err(NODE_RPC_LOGIN_REFUSED.into()),
+            reusable: false,
+        });
+    }
+
+    let (body_bytes, reusable) = if headers.chunked {
+        let (body, clean_end) = read_chunked_body(stream, &resp[body_start..], body_start, limit)?;
+        (body, !headers.connection_close && clean_end)
+    } else if let Some(content_length) = headers.content_length {
+        let total_expected = body_start.checked_add(content_length).ok_or_else(|| {
+            ExchangeError::AfterRequest(format!("the node's reply is over {limit} bytes"))
+        })?;
+        if total_expected > limit {
+            return Err(ExchangeError::AfterRequest(format!(
+                "the node's reply is over {limit} bytes"
+            )));
+        }
+        while resp.len() < total_expected {
+            let want = temp.len().min(total_expected - resp.len());
+            match stream.read(&mut temp[..want]) {
+                Ok(0) => {
+                    return Err(ExchangeError::AfterRequest(
+                        "read: unexpected end of HTTP body".into(),
+                    ));
+                }
+                Ok(read) => resp.extend_from_slice(&temp[..read]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(ExchangeError::AfterRequest(format!("read: {error}"))),
+            }
+        }
+        let clean_end = resp.len() == total_expected;
+        (
+            resp[body_start..total_expected].to_vec(),
+            !headers.connection_close && clean_end,
+        )
+    } else {
+        let remaining_cap = limit.saturating_sub(resp.len()).saturating_add(1) as u64;
+        stream
+            .take(remaining_cap)
+            .read_to_end(&mut resp)
+            .map_err(|e| ExchangeError::AfterRequest(format!("read: {e}")))?;
+        if resp.len() > limit {
+            return Err(ExchangeError::AfterRequest(format!(
+                "the node's reply is over {limit} bytes"
+            )));
+        }
+        (resp[body_start..].to_vec(), false)
+    };
+
+    let body = String::from_utf8_lossy(&body_bytes);
+    let v: Value = serde_json::from_str(body.trim())
+        .map_err(|e| ExchangeError::AfterRequest(format!("json: {e}")))?;
+    if let Some(err) = v.get("error") {
+        if !err.is_null() {
+            return Ok(ExchangeReply {
+                result: Err(format!("rpc error: {err}")),
+                reusable,
+            });
+        }
+    }
+    Ok(ExchangeReply {
+        result: Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+        reusable,
+    })
+}
+
 /// Sends `req` and reads its reply, headers included, up to `limit` bytes.
 fn json_rpc_exchange(
     stream: &mut dyn NodeRpcStream,
     req: &str,
     limit: usize,
 ) -> Result<Value, String> {
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("write: {e}"))?;
+    match json_rpc_exchange_framed(stream, req, limit) {
+        Ok(reply) => reply.result,
+        Err(error) => Err(error.into_message()),
+    }
+}
 
-    let mut resp = Vec::new();
-    stream
-        .take(limit as u64 + 1)
-        .read_to_end(&mut resp)
-        .map_err(|e| format!("read: {e}"))?;
-    if resp.len() > limit {
-        return Err(format!("the node's reply is over {limit} bytes"));
+enum PooledStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl PooledStream {
+    fn set_timeouts(&mut self, read: Duration, write: Duration) -> io::Result<()> {
+        let socket = match self {
+            Self::Plain(stream) => stream,
+            Self::Tls(tls) => &mut tls.sock,
+        };
+        socket.set_read_timeout(Some(read))?;
+        socket.set_write_timeout(Some(write))
     }
-    let text = String::from_utf8_lossy(&resp);
-    let Some(idx) = text.find("\r\n\r\n") else {
-        return Err("malformed HTTP response".into());
-    };
-    // BCHN answers a wrong or missing login with HTTP 401 and no body.
-    if text.split_whitespace().nth(1) == Some("401") {
-        return Err(NODE_RPC_LOGIN_REFUSED.into());
-    }
-    let body = text[idx + 4..].trim();
-    let v: Value = serde_json::from_str(body).map_err(|e| format!("json: {e}"))?;
-    if let Some(err) = v.get("error") {
-        if !err.is_null() {
-            return Err(format!("rpc error: {err}"));
+}
+
+impl Read for PooledStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Tls(tls) => tls.read(buf),
         }
     }
-    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+}
+
+impl Write for PooledStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+// Keep-alive pool key for node JSON-RPC connections.
+// What: includes scheme, host, port, path, Basic auth credentials, and TLS
+// pin policy so distinct callers never share an authenticated socket or a
+// differently pinned TLS session.
+// Why: reusing connections avoids repeated TCP handshakes (which stalled for
+// 5 to 12 seconds on chipnet) while keeping credentials and TLS policy
+// strictly isolated.
+// Look here if: pooled calls reuse a socket across targets or logins.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RpcPoolKey {
+    scheme: NodeRpcScheme,
+    host: String,
+    port: u16,
+    path: String,
+    auth: Option<String>,
+    pins: Vec<[u8; 32]>,
+    only_pins: bool,
+}
+
+struct PooledConnection {
+    stream: PooledStream,
+    last_used: Instant,
+}
+
+type RpcPoolMap = HashMap<RpcPoolKey, Vec<PooledConnection>>;
+
+fn rpc_pool() -> &'static Mutex<RpcPoolMap> {
+    static RPC_POOL: OnceLock<Mutex<RpcPoolMap>> = OnceLock::new();
+    RPC_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_idle_entries(map: &mut RpcPoolMap, now: Instant) {
+    map.retain(|_, entries| {
+        entries
+            .retain(|entry| now.saturating_duration_since(entry.last_used) < RPC_POOL_IDLE_TIMEOUT);
+        !entries.is_empty()
+    });
+}
+
+fn take_pooled(key: &RpcPoolKey) -> Option<PooledStream> {
+    let mut map = rpc_pool().lock().ok()?;
+    let now = Instant::now();
+    let stream = map.get_mut(key).and_then(|entries| {
+        entries
+            .retain(|entry| now.saturating_duration_since(entry.last_used) < RPC_POOL_IDLE_TIMEOUT);
+        entries.pop().map(|entry| entry.stream)
+    });
+    if map.get(key).is_some_and(Vec::is_empty) {
+        map.remove(key);
+    }
+    stream
+}
+
+fn return_pooled(key: RpcPoolKey, stream: PooledStream) {
+    let Ok(mut map) = rpc_pool().lock() else {
+        return;
+    };
+    let now = Instant::now();
+    prune_idle_entries(&mut map, now);
+    if !map.contains_key(&key) && map.len() >= RPC_POOL_MAX_TARGETS {
+        if let Some(oldest_key) = map
+            .iter()
+            .filter_map(|(candidate, entries)| {
+                entries
+                    .iter()
+                    .map(|entry| entry.last_used)
+                    .min()
+                    .map(|used| (used, candidate.clone()))
+            })
+            .min_by_key(|(used, _)| *used)
+            .map(|(_, candidate)| candidate)
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    let entries = map.entry(key).or_default();
+    if entries.len() < RPC_POOL_MAX_IDLE_PER_TARGET {
+        entries.push(PooledConnection {
+            stream,
+            last_used: now,
+        });
+    }
+}
+
+fn connect_with_retry<F, S>(budget: Duration, attempt_limit: Duration, mut dial: F) -> io::Result<S>
+where
+    F: FnMut(Duration) -> io::Result<S>,
+{
+    let started = Instant::now();
+    let first_timeout = budget.min(attempt_limit);
+    match dial(first_timeout) {
+        Ok(stream) => Ok(stream),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(error);
+            }
+            dial(remaining.min(attempt_limit))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn connect_tcp(addr: SocketAddr, budget: Duration) -> Result<TcpStream, String> {
+    connect_with_retry(budget, RPC_CONNECT_ATTEMPT_TIMEOUT, |timeout| {
+        TcpStream::connect_timeout(&addr, timeout)
+    })
+    .map_err(|e| format!("connect: {e}"))
+}
+
+fn dial_rpc_stream(
+    target: &NodeRpcTarget,
+    addr: SocketAddr,
+    connect: Duration,
+    read: Duration,
+    pins: &[[u8; 32]],
+    only_pins: bool,
+) -> Result<PooledStream, String> {
+    let tcp_stream = connect_tcp(addr, connect)?;
+    let _ = tcp_stream.set_read_timeout(Some(read));
+    let _ = tcp_stream.set_write_timeout(Some(RPC_WRITE_TIMEOUT));
+    if target.scheme.tls() {
+        // Through rustls (see `tls`): the system's check, or the node's
+        // own certificate when the URL pins it or it is a local bchd's.
+        // Credentials loaded automatically from bchd.conf strictly require
+        // the local rpc.cert pin without system-CA fallback.
+        let tls = if pins.is_empty() {
+            crate::tls::connect(target.host.as_str(), tcp_stream)?
+        } else {
+            let config = crate::tls::node_client_config(pins.to_vec(), only_pins, false)?;
+            crate::tls::connect_node(target.host.as_str(), tcp_stream, config)?
+        };
+        Ok(PooledStream::Tls(Box::new(tls)))
+    } else {
+        Ok(PooledStream::Plain(tcp_stream))
+    }
 }
 
 fn json_rpc_call(
@@ -2639,34 +3109,56 @@ fn json_rpc_call(
 ) -> Result<Value, String> {
     let (auth, required_bchd_pin) = node_rpc_basic_auth_with_pin(target, credentials)?;
     let req = json_rpc_http_request(target, method, &params, auth.as_deref());
-    let host = &target.host;
-    let port = target.port;
+    let (pins, only_pins) = if target.scheme.tls() {
+        target.tls_pins_with_required(required_bchd_pin)
+    } else {
+        (Vec::new(), false)
+    };
+    let pool_key = RpcPoolKey {
+        scheme: target.scheme,
+        host: target.host.clone(),
+        port: target.port,
+        path: target.path.clone(),
+        auth,
+        pins: pins.clone(),
+        only_pins,
+    };
+    let limit = rpc_reply_limit(method);
 
-    let addr = (host.as_str(), port)
+    if let Some(mut pooled) = take_pooled(&pool_key) {
+        if pooled.set_timeouts(read, RPC_WRITE_TIMEOUT).is_ok() {
+            match json_rpc_exchange_framed(&mut pooled, &req, limit) {
+                Ok(reply) => {
+                    if reply.reusable {
+                        return_pooled(pool_key, pooled);
+                    }
+                    return reply.result;
+                }
+                Err(ExchangeError::BeforeResponse(_)) => {
+                    // Socket went stale while idle; drop it and dial fresh once.
+                }
+                Err(ExchangeError::AfterRequest(message)) => {
+                    return Err(message);
+                }
+            }
+        }
+    }
+
+    let addr = (target.host.as_str(), target.port)
         .to_socket_addrs()
         .map_err(|e| format!("resolve: {e}"))?
         .next()
         .ok_or_else(|| "resolve: no addrs".to_string())?;
-    let tcp_stream =
-        TcpStream::connect_timeout(&addr, connect).map_err(|e| format!("connect: {e}"))?;
-    let _ = tcp_stream.set_read_timeout(Some(read));
-    let _ = tcp_stream.set_write_timeout(Some(Duration::from_secs(8)));
-    let mut stream: Box<dyn NodeRpcStream> = if target.scheme.tls() {
-        // Through rustls (see `tls`): the system's check, or the node's
-        // own certificate when the URL pins it or it is a local bchd's.
-        // Credentials loaded automatically from bchd.conf strictly require
-        // the local rpc.cert pin without system-CA fallback.
-        let (pins, only_pins) = target.tls_pins_with_required(required_bchd_pin);
-        if pins.is_empty() {
-            Box::new(crate::tls::connect(host.as_str(), tcp_stream)?)
-        } else {
-            let config = crate::tls::node_client_config(pins, only_pins, false)?;
-            Box::new(crate::tls::connect_node(host.as_str(), tcp_stream, config)?)
+    let mut fresh = dial_rpc_stream(target, addr, connect, read, &pins, only_pins)?;
+    match json_rpc_exchange_framed(&mut fresh, &req, limit) {
+        Ok(reply) => {
+            if reply.reusable {
+                return_pooled(pool_key, fresh);
+            }
+            reply.result
         }
-    } else {
-        Box::new(tcp_stream)
-    };
-    json_rpc_exchange(stream.as_mut(), &req, rpc_reply_limit(method))
+        Err(error) => Err(error.into_message()),
+    }
 }
 
 /// Base64-encodes credentials for the RPC authorization header.
@@ -4856,5 +5348,266 @@ mod gbt_tests {
             )
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> Option<(String, Value)> {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => return None,
+                Ok(read) => request.extend_from_slice(&buffer[..read]),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return None;
+                }
+                Err(_) => return None,
+            }
+            if let Some(headers_end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                let body_start = headers_end + 4;
+                let headers = String::from_utf8_lossy(&request[..headers_end]).into_owned();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if request.len() >= body_start + content_length {
+                    let body: Value =
+                        serde_json::from_slice(&request[body_start..body_start + content_length])
+                            .unwrap();
+                    return Some((headers, body));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn json_rpc_reuses_a_keep_alive_connection_across_calls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_server = accepted.clone();
+        let server = thread::spawn(move || {
+            let mut served = 0usize;
+            while served < 2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                accepted_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                while served < 2 {
+                    let Some((_headers, _req)) = read_http_request(&mut stream) else {
+                        break;
+                    };
+                    served += 1;
+                    let body =
+                        json!({"result": served, "error": null, "id": "pickaxe"}).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if stream.write_all(response.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let first = rpc_call(&url, "getblockcount", json!([])).unwrap();
+        let second = rpc_call(&url, "getblockcount", json!([])).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(first, json!(1));
+        assert_eq!(second, json!(2));
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "two calls to the same node must reuse one keep-alive connection"
+        );
+    }
+
+    #[test]
+    fn json_rpc_retries_once_when_a_pooled_connection_was_closed_by_the_node() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_server = accepted.clone();
+        let server = thread::spawn(move || {
+            // Connection 1 replies with keep-alive framing and closes right after.
+            let (mut first_stream, _) = listener.accept().unwrap();
+            accepted_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = first_stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = read_http_request(&mut first_stream).unwrap();
+            let body = json!({"result": 10, "error": null, "id": "pickaxe"}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            first_stream.write_all(response.as_bytes()).unwrap();
+            drop(first_stream);
+
+            // Connection 2 answers the second call after the stale pooled socket fails.
+            let (mut second_stream, _) = listener.accept().unwrap();
+            accepted_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = second_stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = read_http_request(&mut second_stream).unwrap();
+            let body = json!({"result": 11, "error": null, "id": "pickaxe"}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            second_stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let first = rpc_call(&url, "getblockcount", json!([])).unwrap();
+        let second = rpc_call(&url, "getblockcount", json!([])).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(first, json!(10));
+        assert_eq!(second, json!(11));
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn json_rpc_keeps_pool_isolated_by_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_server = accepted.clone();
+        let server = thread::spawn(move || {
+            let mut served = 0usize;
+            while served < 2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                accepted_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                while served < 2 {
+                    let Some((headers, _req)) = read_http_request(&mut stream) else {
+                        break;
+                    };
+                    served += 1;
+                    let auth = headers
+                        .lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                        .unwrap_or("")
+                        .to_owned();
+                    let body = json!({"result": auth, "error": null, "id": "pickaxe"}).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if stream.write_all(response.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let first_url = format!("http://alice:one@{addr}");
+        let second_url = format!("http://bob:two@{addr}");
+        let first = rpc_call(&first_url, "getblockcount", json!([])).unwrap();
+        let second = rpc_call(&second_url, "getblockcount", json!([])).unwrap();
+        server.join().unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "distinct credentials must not share a pooled connection"
+        );
+    }
+
+    #[test]
+    fn json_rpc_handles_chunked_keep_alive_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_server = accepted.clone();
+        let server = thread::spawn(move || {
+            let mut served = 0usize;
+            while served < 2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                accepted_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                while served < 2 {
+                    let Some((_headers, _req)) = read_http_request(&mut stream) else {
+                        break;
+                    };
+                    served += 1;
+                    let part1 = format!("{{\"result\":{served},");
+                    let part2 = "\"error\":null,\"id\":\"pickaxe\"}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{part1}\r\n{:x}\r\n{part2}\r\n0\r\n\r\n",
+                        part1.len(),
+                        part2.len()
+                    );
+                    if stream.write_all(response.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let first = rpc_call(&url, "getblockcount", json!([])).unwrap();
+        let second = rpc_call(&url, "getblockcount", json!([])).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(first, json!(1));
+        assert_eq!(second, json!(2));
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "chunked keep-alive responses must reuse one connection"
+        );
+    }
+
+    #[test]
+    fn json_rpc_retries_connect_once_within_budget_on_timeout() {
+        let mut timeout_attempts = Vec::new();
+        let connected = connect_with_retry(
+            Duration::from_secs(8),
+            RPC_CONNECT_ATTEMPT_TIMEOUT,
+            |timeout| {
+                timeout_attempts.push(timeout);
+                if timeout_attempts.len() == 1 {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"))
+                } else {
+                    Ok("connected")
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(connected, "connected");
+        assert_eq!(timeout_attempts.len(), 2);
+        assert_eq!(timeout_attempts[0], RPC_CONNECT_ATTEMPT_TIMEOUT);
+        assert!(timeout_attempts[1] <= RPC_CONNECT_ATTEMPT_TIMEOUT);
+
+        let mut refused_attempts = 0usize;
+        let refused = connect_with_retry::<_, ()>(
+            Duration::from_secs(8),
+            RPC_CONNECT_ATTEMPT_TIMEOUT,
+            |_| {
+                refused_attempts += 1;
+                Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(refused_attempts, 1, "connection refused must not retry");
+
+        let mut short_attempts = Vec::new();
+        let short_budget = Duration::from_millis(100);
+        let short_err =
+            connect_with_retry::<_, ()>(short_budget, RPC_CONNECT_ATTEMPT_TIMEOUT, |timeout| {
+                short_attempts.push(timeout);
+                thread::sleep(short_budget + Duration::from_millis(10));
+                Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"))
+            })
+            .unwrap_err();
+        assert_eq!(short_err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(short_attempts, vec![short_budget]);
     }
 }

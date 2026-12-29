@@ -559,7 +559,8 @@ the share chain. The answer has to name the token's hash (`token_hash`).
 
 Preparation runs off the thread that submits found blocks. Each helper request
 has one 2-second deadline for the name lookup, connection, TLS and every read.
-A failed preparation is offered again after 0.5, 1, 2, then every 5 seconds.
+A failed preparation is offered again after 0.25, 0.5, 0.5, 1, 2, then every 5 seconds.
+A new parent resets the wait to 0.25 seconds.
 While a new job waits for preparation or for the pool's acknowledgement,
 devices stay connected (keeping accepted same-parent work, or idle) until it is
 accepted or its lease ends; they never receive pool-selected transactions.
