@@ -2093,7 +2093,11 @@ fn sv1_transient_node_failure_revokes_work_and_recovers_without_reconnect() {
         (stats.connection_errors, stats.sv1_connection_errors),
         (0, 0)
     );
-    assert_eq!(stats.last_template_error, Some("node RPC unavailable"));
+    assert!(stats.template_failures > 0);
+    assert_eq!(
+        stats.last_template_error, None,
+        "a recovered node must not leave its old error on the dashboard"
+    );
 }
 
 #[test]

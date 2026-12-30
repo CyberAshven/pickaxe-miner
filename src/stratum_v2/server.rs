@@ -989,6 +989,11 @@ pub fn run_with(
                 let slot = sources[0].0;
                 match sources[0].1.refresh() {
                     Ok((generation, template)) => {
+                        // The node answers again: its old error no longer
+                        // explains why devices wait. The count stays.
+                        if let Ok(mut stats) = node_shared.stats.lock() {
+                            stats.last_template_error = None;
+                        }
                         let generation = generations.of(slot, generation);
                         let (template, serial) =
                             with_tokens(template.clone(), &tag, node_tokens.as_deref());
