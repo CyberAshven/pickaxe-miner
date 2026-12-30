@@ -625,10 +625,12 @@ impl Channel {
         // The pool's share target under Job Declaration
         // What: on a declared job the device's target is made easier in the
         // same way, up to the pool's current share target but never more than
-        // POOL_FLOOR_CAP (96) times easier than vardiff's. The easier of the
-        // two floors counts, each within its own cap.
+        // POOL_FLOOR_CAP (96) times easier than `self.desired`. The easier of
+        // the two floors counts, each within its own cap.
         // Why: the pool pays for shares at its own target. At vardiff's, a
-        // harder one, the device holds back every share between the two. A
+        // harder one, the device holds back every share between the two.
+        // Measuring the 96x cap from `self.desired` avoids compounding it on
+        // top of a difficulty-1 block window on Chipnet. A
         // BCH P2Pool node pays for all of them: a device that hands in one
         // in 256 is paid for one in 256.
         // Look here if: a pool pays a Job Declaration client less than its
@@ -638,12 +640,12 @@ impl Channel {
             let _ = self.vardiff.reset_counter();
         }
         let easier = [
-            (floors.tokens, TOKEN_FLOOR_CAP),
-            (floors.pool, POOL_FLOOR_CAP),
+            (&self.vardiff_target, floors.tokens, TOKEN_FLOOR_CAP),
+            (&self.desired, floors.pool, POOL_FLOOR_CAP),
         ];
-        for (easiest, cap) in easier {
+        for (base, easiest, cap) in easier {
             let Some(easiest) = easiest else { continue };
-            let floor = floor_within(&self.vardiff_target, &easiest, cap);
+            let floor = floor_within(base, &easiest, cap);
             if !meets_target(&floor, &target) {
                 target = if meets_target(&floor, maximum) {
                     floor
@@ -2944,5 +2946,37 @@ mod tests {
         template.bits = 0x207f_ffff;
         template.parent_time = Some(parent);
         assert!(!template.wrong_bits(start));
+    }
+
+    // What: during a Chipnet difficulty-1 window, the 96x pool-floor cap is
+    // taken from `self.desired`, not the easier block target.
+    // Why: capping from the easier block target pushes `share_work` to 0
+    // against an open pool target `[0xff; 32]`.
+    // Look here if: `Channel::settle` or `POOL_FLOOR_CAP` changes.
+    #[test]
+    fn pool_floor_cap_uses_desired_target_during_chipnet_min_difficulty_window() {
+        let block = compact_target(0x1d00ffff).unwrap();
+        let hard_desired = compact_target(0x1b00ffff).unwrap();
+        let mut channel = device_channel(hard_desired);
+        assert!(channel.settle(&block, &pool([0xff; 32]), &[0xff; 32]));
+        assert_eq!(
+            channel.target, block,
+            "pool floor must not expand a difficulty-1 block target by 96x"
+        );
+        assert!(share_work(&channel.target) > 0);
+
+        // Boundary: when 96x `desired` is easier than `block`, the device
+        // eases to 96x `desired` and still obeys `maximum`.
+        let mid_desired = compact_target(0x1d000555).unwrap();
+        let mut mid = device_channel(mid_desired);
+        let expected = times(&mid_desired, POOL_FLOOR_CAP);
+        assert!(!meets_target(&expected, &block));
+        assert!(mid.settle(&block, &pool([0xff; 32]), &[0xff; 32]));
+        assert_eq!(mid.target, expected);
+
+        let maximum = times(&mid_desired, 10);
+        let mut capped = device_channel(mid_desired);
+        assert!(capped.settle(&block, &pool([0xff; 32]), &maximum));
+        assert_eq!(capped.target, maximum);
     }
 }

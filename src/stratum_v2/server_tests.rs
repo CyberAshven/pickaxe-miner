@@ -440,6 +440,20 @@ impl Running {
         )
     }
 
+    /// A Job Declaration client of the pool at `target`.
+    pub(super) fn jd_client_to(target: super::jd::client::JdTarget) -> Self {
+        Self::start_config(
+            vec![pool_node()],
+            Arc::new(TestDirectory::new()),
+            None,
+            None,
+            None,
+            None,
+            Some(target),
+            Vec::new(),
+        )
+    }
+
     /// A Job Declaration client merge-mining `hub`'s tokens,
     /// with its proofs in `state_directory`.
     pub(super) fn jd_client_merged(
@@ -2093,7 +2107,11 @@ fn sv1_transient_node_failure_revokes_work_and_recovers_without_reconnect() {
         (stats.connection_errors, stats.sv1_connection_errors),
         (0, 0)
     );
-    assert_eq!(stats.last_template_error, Some("node RPC unavailable"));
+    assert!(stats.template_failures > 0);
+    assert_eq!(
+        stats.last_template_error, None,
+        "a recovered node must not leave its old error on the dashboard"
+    );
 }
 
 #[test]

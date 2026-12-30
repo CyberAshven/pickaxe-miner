@@ -77,6 +77,9 @@ const CACHED_SHARES: usize = 256;
 /// Confirmed custom jobs whose shares are still forwarded, and published
 /// templates kept for PushSolution.
 const KEPT_JOBS: usize = 16;
+/// Maximum frames read from each pool connection per event-loop pass, so
+/// every pass ends and handles a local event, also while a pool floods.
+const MAX_REPLIES_PER_POLL: usize = 64;
 /// How long the pool has to answer a setup, a channel, a token or a job.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// A Full-Template pool that did not grant 0x4C54.
@@ -150,6 +153,14 @@ pub struct JdTarget {
 /// named `,pickaxe-donation=`.
 const PICKAXE_DONATION_REFUSED: &str =
     "the pool refused the login's donation option; using the pool's own donation setting";
+
+fn parse_pool_target(bytes: &[u8]) -> Result<Hash, &'static str> {
+    let target = <Hash>::try_from(bytes).map_err(|_| "malformed target")?;
+    if target == [0; 32] {
+        return Err("malformed target");
+    }
+    Ok(target)
+}
 
 /// Whether a channel refusal is about the login itself, not a passing
 /// state of the pool such as `no-template-available`.
@@ -227,6 +238,10 @@ pub struct JdStatus {
     /// The newest local template generation whose custom job the pool
     /// accepted in this session (0 for none yet).
     pub acknowledged: AtomicU64,
+    /// Set when the pool answers a declaration or custom job with
+    /// `stale-chain-tip`, waking `node_loop` to re-declare promptly.
+    pub(crate) stale_tip: AtomicBool,
+    pub(crate) wake: Mutex<Option<SyncSender<()>>>,
 }
 
 impl JdStatus {
@@ -239,6 +254,15 @@ impl JdStatus {
     fn set_plan(&self, plan: Option<Arc<JdPlan>>) {
         if let Ok(mut current) = self.plan.write() {
             *current = plan;
+        }
+    }
+
+    fn mark_stale_tip(&self) {
+        self.stale_tip.store(true, Ordering::Release);
+        if let Ok(wake) = self.wake.lock() {
+            if let Some(sender) = wake.as_ref() {
+                let _ = sender.try_send(());
+            }
         }
     }
 }
@@ -348,6 +372,28 @@ impl UplinkHandle {
         };
         let _ = route.events.try_send(UplinkEvent::Share(share));
     }
+
+    pub fn set_wake(&self, wake: SyncSender<()>) {
+        if let Ok(mut slot) = self.status.wake.lock() {
+            *slot = Some(wake.clone());
+        }
+        if let Some(donation) = self.donation.as_ref() {
+            if let Ok(mut slot) = donation.status.wake.lock() {
+                *slot = Some(wake);
+            }
+        }
+    }
+
+    /// Whether the personal and the donation session's pool answered
+    /// `stale-chain-tip` since the last call.
+    pub fn take_stale_tip(&self) -> (bool, bool) {
+        let personal = self.status.stale_tip.swap(false, Ordering::AcqRel);
+        let donation = self
+            .donation
+            .as_ref()
+            .is_some_and(|d| d.status.stale_tip.swap(false, Ordering::AcqRel));
+        (personal, donation)
+    }
 }
 
 /// Whether a session should run now (see `spawn_p2pool`).
@@ -417,6 +463,8 @@ fn spawn_with(
             ..JdClientSummary::default()
         }),
         acknowledged: AtomicU64::new(0),
+        stale_tip: AtomicBool::new(false),
+        wake: Mutex::new(None),
     });
     let shared = status.clone();
     let worker = thread::spawn(move || {
@@ -698,7 +746,7 @@ fn uplink(
             (
                 opened.channel_id,
                 opened.group_channel_id,
-                <Hash>::try_from(opened.target.as_ref()).map_err(|_| "malformed target")?,
+                parse_pool_target(opened.target.as_ref())?,
                 opened.extranonce_prefix.as_ref().to_vec(),
                 usize::from(opened.extranonce_size),
             )
@@ -870,7 +918,10 @@ fn uplink(
                 }
             }
         }
-        while let Some(mut frame) = jd_replies.receive(Duration::from_millis(5))? {
+        for _ in 0..MAX_REPLIES_PER_POLL {
+            let Some(mut frame) = jd_replies.receive(Duration::from_millis(5))? else {
+                break;
+            };
             // What: Knuth's extensions' frames on the JD connection: the
             // pool's payout answers, their PayoutOutputs.Chunk frames (only
             // where 0x4C54 is granted too) and notices (0x5052) once granted,
@@ -1068,6 +1119,7 @@ fn uplink(
                     // parent, without a fallback.
                     if code == "stale-chain-tip" {
                         status.update(|summary| summary.dropped += 1);
+                        status.mark_stale_tip();
                         continue;
                     }
                     status.update(|summary| summary.refused += 1);
@@ -1080,7 +1132,10 @@ fn uplink(
                 _ => (),
             }
         }
-        while let Some(mut frame) = replies.receive(Duration::from_millis(5))? {
+        for _ in 0..MAX_REPLIES_PER_POLL {
+            let Some(mut frame) = replies.receive(Duration::from_millis(5))? else {
+                break;
+            };
             let header = frame.header();
             if header.ext_type_without_channel_msg() != 0 {
                 if mining_extension(
@@ -1155,7 +1210,9 @@ fn uplink(
                     let code = String::from_utf8_lossy(error.error_code.as_ref()).into_owned();
                     // A tip race: the next template is declared on the new
                     // parent, without a fallback.
-                    if code != "stale-chain-tip" {
+                    if code == "stale-chain-tip" {
+                        status.mark_stale_tip();
+                    } else {
                         return Err(format!("the pool refused a custom job: {code}"));
                     }
                 }
@@ -1178,9 +1235,8 @@ fn uplink(
                     }
                 }
                 Mining::SetTarget(set) if addressed_to(set.channel_id, channel, group) => {
-                    plan.pool_target.set(
-                        <Hash>::try_from(set.target.as_ref()).map_err(|_| "malformed target")?,
-                    );
+                    plan.pool_target
+                        .set(parse_pool_target(set.target.as_ref())?);
                 }
                 Mining::SetGroupChannel(set) => {
                     if set.channel_ids.iter().any(|id| *id == channel) {
@@ -2595,6 +2651,8 @@ mod tests {
                     plan: RwLock::new(None),
                     summary: Mutex::default(),
                     acknowledged: AtomicU64::new(0),
+                    stale_tip: AtomicBool::new(false),
+                    wake: Mutex::new(None),
                 })
             };
             let (personal_events, personal_receive) = mpsc::sync_channel(1);
@@ -2708,6 +2766,8 @@ mod tests {
                 plan: RwLock::new(None),
                 summary: Mutex::new(JdClientSummary::default()),
                 acknowledged: AtomicU64::new(0),
+                stale_tip: AtomicBool::new(false),
+                wake: Mutex::new(None),
             })
         };
         let (personal_events, personal) = mpsc::sync_channel(2);
@@ -2851,6 +2911,8 @@ mod tests {
                 plan: RwLock::new(None),
                 summary: Mutex::default(),
                 acknowledged: AtomicU64::new(0),
+                stale_tip: AtomicBool::new(false),
+                wake: Mutex::new(None),
             })
         };
         let (personal_events, personal) = mpsc::sync_channel(1);
@@ -4089,6 +4151,310 @@ mod tests {
                 .unwrap()
                 .positions,
             vec![0]
+        );
+    }
+
+    /// A minimal local pool for zero-target, reply-flood, and stale-tip tests.
+    fn custom_behavior_pool(
+        mode: JdMode,
+        opened: Hash,
+        send_zero_set_target: bool,
+        flood_set_target: bool,
+        stale_on_custom: bool,
+        stale_on_declare: bool,
+    ) -> (JdTarget, mpsc::Receiver<String>, Arc<AtomicBool>) {
+        use stratum_core::common_messages_sv2::SetupConnectionSuccess;
+        let secret = [8; 32];
+        let public = crate::stratum_v2::server::authority_public(&secret).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (report, seen) = mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = done.clone();
+        let token = PxToken {
+            rates: super::super::token::PoolRates {
+                donation_bps: 0,
+                fee_bps: 0,
+                donation_output: None,
+                fee_output: None,
+            },
+            declared: false,
+            full_template: mode == JdMode::FullTemplate,
+            serial: 1,
+            secret: [0; 8],
+        }
+        .encode()
+        .to_vec();
+        thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(stream) = stream else {
+                    break;
+                };
+                let report = report.clone();
+                let token = token.clone();
+                let done_srv = done_srv.clone();
+                thread::spawn(move || {
+                    let (send, mut receive) =
+                        Session::accept_with(stream, &public, &secret, Limits::JD)
+                            .unwrap()
+                            .split();
+                    let send = Arc::new(Mutex::new(send));
+                    let mut flooding = false;
+                    while !done_srv.load(Ordering::Relaxed) {
+                        let Ok(frame) = receive.receive(Duration::from_millis(20)) else {
+                            break;
+                        };
+                        let Some(mut frame) = frame else { continue };
+                        if frame.header().ext_type_without_channel_msg() == NEGOTIATION {
+                            let request = RequestExtensions::decode(frame.payload()).unwrap();
+                            let success = RequestExtensionsSuccess {
+                                request_id: request.request_id,
+                                supported: vec![LARGE_TEMPLATES],
+                            };
+                            let _ = send.lock().unwrap().send(success.frame().unwrap());
+                            continue;
+                        }
+                        match frame.header().msg_type() {
+                            common::MESSAGE_TYPE_SETUP_CONNECTION => {
+                                let reply = encoded(
+                                    SetupConnectionSuccess {
+                                        used_version: 2,
+                                        flags: 0,
+                                    },
+                                    common::MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
+                                    false,
+                                )
+                                .unwrap();
+                                let _ = send.lock().unwrap().send(reply);
+                            }
+                            MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN => {
+                                let request: AllocateMiningJobToken =
+                                    binary_sv2::from_bytes(frame.payload()).unwrap();
+                                let reply = encoded(
+                                    AllocateMiningJobTokenSuccess {
+                                        request_id: request.request_id,
+                                        mining_job_token: token.as_slice().try_into().unwrap(),
+                                        coinbase_outputs: serialize_outputs(&[(0, vec![0x51])])
+                                            .as_slice()
+                                            .try_into()
+                                            .unwrap(),
+                                    },
+                                    MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN_SUCCESS,
+                                    false,
+                                )
+                                .unwrap();
+                                let _ = send.lock().unwrap().send(reply);
+                            }
+                            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL => {
+                                let reply = mining(Mining::OpenExtendedMiningChannelSuccess(
+                                    OpenExtendedMiningChannelSuccess {
+                                        request_id: 1,
+                                        channel_id: 5,
+                                        target: (&opened).into(),
+                                        extranonce_size: JD_COMPACT_ROLLABLE as u16,
+                                        extranonce_prefix: [9u8; 4].as_slice().try_into().unwrap(),
+                                        group_channel_id: 0,
+                                    },
+                                ))
+                                .unwrap();
+                                let _ = send.lock().unwrap().send(reply);
+                                if send_zero_set_target {
+                                    let bad = mining(Mining::SetTarget(SetTarget {
+                                        channel_id: 5,
+                                        target: (&[0u8; 32]).into(),
+                                    }))
+                                    .unwrap();
+                                    let _ = send.lock().unwrap().send(bad);
+                                }
+                                if flood_set_target && !flooding {
+                                    flooding = true;
+                                    let send_flood = send.clone();
+                                    let done_flood = done_srv.clone();
+                                    thread::spawn(move || {
+                                        while !done_flood.load(Ordering::Relaxed) {
+                                            let frame = mining(Mining::SetTarget(SetTarget {
+                                                channel_id: 5,
+                                                target: (&[0xee; 32]).into(),
+                                            }))
+                                            .unwrap();
+                                            if send_flood.lock().unwrap().send(frame).is_err() {
+                                                break;
+                                            }
+                                            thread::sleep(Duration::from_micros(100));
+                                        }
+                                    });
+                                }
+                            }
+                            MESSAGE_TYPE_SET_CUSTOM_MINING_JOB => {
+                                let request: SetCustomMiningJob =
+                                    binary_sv2::from_bytes(frame.payload()).unwrap();
+                                let _ = report.send("custom".into());
+                                if stale_on_custom {
+                                    let err = mining(Mining::SetCustomMiningJobError(
+                                        SetCustomMiningJobError {
+                                            channel_id: 5,
+                                            request_id: request.request_id,
+                                            error_code: "stale-chain-tip".try_into().unwrap(),
+                                        },
+                                    ))
+                                    .unwrap();
+                                    let _ = send.lock().unwrap().send(err);
+                                }
+                            }
+                            MESSAGE_TYPE_DECLARE_MINING_JOB => {
+                                let request: DeclareMiningJob =
+                                    binary_sv2::from_bytes(frame.payload()).unwrap();
+                                let _ = report.send("declare".into());
+                                if stale_on_declare {
+                                    let err = encoded(
+                                        DeclareMiningJobError {
+                                            request_id: request.request_id,
+                                            error_code: "stale-chain-tip".try_into().unwrap(),
+                                            error_details: b"stale".as_slice().try_into().unwrap(),
+                                        },
+                                        MESSAGE_TYPE_DECLARE_MINING_JOB_ERROR,
+                                        false,
+                                    )
+                                    .unwrap();
+                                    let _ = send.lock().unwrap().send(err);
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                });
+            }
+        });
+        let target = JdTarget {
+            address,
+            authority: public,
+            identity: payout(),
+            retry: Duration::from_secs(30),
+            mode,
+            p2pool_prepare_api: None,
+            required: true,
+            pickaxe_donation: None,
+            operator_name: String::new(),
+            verify: None,
+        };
+        (target, seen, done)
+    }
+
+    #[test]
+    fn zero_target_is_refused_at_channel_open_and_set_target() {
+        let (target_open, _seen, done_open) =
+            custom_behavior_pool(JdMode::CoinbaseOnly, [0; 32], false, false, false, false);
+        let stop_open = Arc::new(AtomicBool::new(false));
+        let (handle_open, worker_open) = spawn(vec![target_open], stop_open.clone());
+        until(&handle_open, || {
+            let summary = handle_open.status.summary.lock().unwrap();
+            (summary.last_error.as_deref() == Some("malformed target")).then_some(())
+        });
+        done_open.store(true, Ordering::Relaxed);
+        stop_open.store(true, Ordering::Relaxed);
+        worker_open.join().unwrap();
+
+        let (target_set, _seen, done_set) =
+            custom_behavior_pool(JdMode::CoinbaseOnly, [0xff; 32], true, false, false, false);
+        let stop_set = Arc::new(AtomicBool::new(false));
+        let (handle_set, worker_set) = spawn(vec![target_set], stop_set.clone());
+        until(&handle_set, || {
+            let summary = handle_set.status.summary.lock().unwrap();
+            (summary.last_error.as_deref() == Some("malformed target")).then_some(())
+        });
+        done_set.store(true, Ordering::Relaxed);
+        stop_set.store(true, Ordering::Relaxed);
+        worker_set.join().unwrap();
+
+        let mut smallest = [0u8; 32];
+        smallest[0] = 1;
+        let (target_min, _seen, done_min) =
+            custom_behavior_pool(JdMode::CoinbaseOnly, smallest, false, false, false, false);
+        let stop_min = Arc::new(AtomicBool::new(false));
+        let (handle_min, worker_min) = spawn(vec![target_min], stop_min.clone());
+        let plan = until(&handle_min, || {
+            handle_min.status.plan.read().unwrap().clone()
+        });
+        assert_eq!(plan.pool_target.get(), smallest);
+        done_min.store(true, Ordering::Relaxed);
+        stop_min.store(true, Ordering::Relaxed);
+        worker_min.join().unwrap();
+    }
+
+    #[test]
+    fn flooding_set_target_does_not_starve_custom_job_declaration() {
+        let (target, seen, done) =
+            custom_behavior_pool(JdMode::CoinbaseOnly, [0xee; 32], false, true, false, false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (handle, worker) = spawn(vec![target], stop.clone());
+        let plan = until(&handle, || handle.status.plan.read().unwrap().clone());
+        let mut tpl = template();
+        tpl.declare(plan);
+        handle.publish(1, Arc::new(tpl)).unwrap();
+        let got = seen.recv_timeout(Duration::from_secs(2));
+        done.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        assert_eq!(
+            got,
+            Ok("custom".to_string()),
+            "SetTarget flood must not starve custom job declarations"
+        );
+    }
+
+    #[test]
+    fn stale_chain_tip_marks_flag_and_wakes_node_loop() {
+        for (mode, on_custom, on_declare) in [
+            (JdMode::CoinbaseOnly, true, false),
+            (JdMode::FullTemplate, false, true),
+        ] {
+            let (target, seen, done) =
+                custom_behavior_pool(mode, [0xff; 32], false, false, on_custom, on_declare);
+            let stop = Arc::new(AtomicBool::new(false));
+            let (handle, worker) = spawn(vec![target], stop.clone());
+            let (wake, woken) = mpsc::sync_channel(1);
+            handle.set_wake(wake);
+            let plan = until(&handle, || handle.status.plan.read().unwrap().clone());
+            let mut tpl = template();
+            tpl.declare(plan);
+            handle.publish(1, Arc::new(tpl)).unwrap();
+            let _ = seen.recv_timeout(Duration::from_secs(2)).unwrap();
+            let woke = woken.recv_timeout(Duration::from_secs(2));
+            let first = handle.take_stale_tip();
+            let second = handle.take_stale_tip();
+            done.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Relaxed);
+            worker.join().unwrap();
+            assert_eq!(woke, Ok(()), "mode={} must wake node_loop", mode.as_str());
+            assert_eq!(first, (true, false), "mode={}", mode.as_str());
+            assert_eq!(second, (false, false), "mode={}", mode.as_str());
+        }
+    }
+
+    // What: through the real server loop, a stale answer to a custom job
+    // brings the next one long before the 15-second refresh.
+    // Look here if: the node loop, `stale_tips` or `offer` changes.
+    #[test]
+    fn a_stale_answer_brings_a_new_custom_job_through_the_server_loop() {
+        let (target, seen, done) =
+            custom_behavior_pool(JdMode::CoinbaseOnly, [0xff; 32], false, false, true, false);
+        let server = super::super::super::server_tests::Running::jd_client_to(target);
+        seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        let first = Instant::now();
+        for _ in 0..3 {
+            seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        let elapsed = first.elapsed();
+        done.store(true, Ordering::Relaxed);
+        drop(server);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "three retries took {elapsed:?}"
+        );
+        // The waits add up to 1.25 s; this thread may wake late for the first.
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "the retries did not wait: {elapsed:?}"
         );
     }
 }

@@ -560,7 +560,11 @@ the share chain. The answer has to name the token's hash (`token_hash`).
 Preparation runs off the thread that submits found blocks. Each helper request
 has one 2-second deadline for the name lookup, connection, TLS and every read.
 A failed preparation is offered again after 0.25, 0.5, 0.5, 1, 2, then every 5 seconds.
-A new parent resets the wait to 0.25 seconds.
+A new parent resets the wait to 0.25 seconds. When the pool answers a declaration
+or custom job with `stale-chain-tip`, the uplink wakes the node thread to check
+the local tip at once, and the job is offered again on the same schedule. The
+personal and the donation session each keep their own wait: only an acceptance
+in that session, a new session, a new parent or new `bits` start it over.
 While a new job waits for preparation or for the pool's acknowledgement,
 devices stay connected (keeping accepted same-parent work, or idle) until it is
 accepted or its lease ends; they never receive pool-selected transactions.
