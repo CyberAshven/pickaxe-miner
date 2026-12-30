@@ -583,6 +583,10 @@ The dependency's 1,872 workspace tests passed; the Pickaxe regression and live
 checks are recorded in the PR. The helper is introduced in
 [the companion P2Pool change](https://github.com/CyberAshven/BitcoinCash-p2poolv2/pull/7);
 public nodes need that implementation installed before this option can connect.
+The five hostile-pool tests (one channel unit test and four loopback tests) run
+against PR #217 are preserved on `wip/20261226-217-hostile-pool-tests`
+(`b870587e`) and documented in
+[jd-hostile-pool-tests.md](jd-hostile-pool-tests.md).
 
 PHOTON/ELECTRIC GPU hash splitting is separate from BCH auxiliary proof-of-work.
 No production BCH merge-mined CashToken is registered here. The P2Pool adapter
