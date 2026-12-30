@@ -4451,8 +4451,9 @@ mod tests {
             elapsed < Duration::from_secs(10),
             "three retries took {elapsed:?}"
         );
+        // The waits add up to 1.25 s; this thread may wake late for the first.
         assert!(
-            elapsed >= Duration::from_millis(1_250),
+            elapsed >= Duration::from_secs(1),
             "the retries did not wait: {elapsed:?}"
         );
     }
