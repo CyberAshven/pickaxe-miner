@@ -615,6 +615,7 @@ fn serve(
         if upstream.remote {
             stats.connections = stats.connections.saturating_add(1);
             stats.sessions_started = stats.sessions_started.saturating_add(1);
+            stats.upstream_sessions = stats.upstream_sessions.saturating_add(1);
         }
         id
     };
@@ -623,6 +624,7 @@ fn serve(
     if let Ok(mut stats) = stats.lock() {
         if upstream.remote {
             stats.connections = stats.connections.saturating_sub(1);
+            stats.upstream_sessions = stats.upstream_sessions.saturating_sub(1);
         }
         let error = result
             .as_ref()

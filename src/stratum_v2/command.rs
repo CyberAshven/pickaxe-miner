@@ -3137,7 +3137,7 @@ fn status_json(
         "upstream": upstream,
         "node": node,
         "updated": unix_now(),
-        "ready": snapshot.template_ready,
+        "ready": snapshot.template_ready || snapshot.upstream_sessions > 0,
         "height": snapshot.height,
         "donation": donation.to_string(),
         "donation_summary": donation_summary(donation),
@@ -4448,6 +4448,39 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    // What: status JSON is ready in pool mode while a remote upstream
+    // session is connected, and still follows local template readiness.
+    // Look here if: status_json's ready field or the upstream session count
+    // changes.
+    #[test]
+    fn status_json_is_ready_with_a_remote_upstream_session() {
+        let mut stats = ServerStats::default();
+        let pool = "pool.example:3336";
+        let status = status_json(
+            "chipnet",
+            Some(pool),
+            None,
+            &stats,
+            BchDonation::default(),
+            &[],
+        );
+        assert_eq!(status["ready"], false);
+        stats.upstream_sessions = 1;
+        let status = status_json(
+            "chipnet",
+            Some(pool),
+            None,
+            &stats,
+            BchDonation::default(),
+            &[],
+        );
+        assert_eq!(status["ready"], true);
+        stats.upstream_sessions = 0;
+        stats.template_ready = true;
+        let status = status_json("chipnet", None, None, &stats, BchDonation::default(), &[]);
+        assert_eq!(status["ready"], true);
     }
 
     // What: merge-mined token wins show on the dashboard's records line and

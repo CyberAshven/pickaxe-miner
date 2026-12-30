@@ -185,6 +185,11 @@ fn serve(
         return Err(failure);
     };
     down_send.send(reply)?;
+    if upstream.remote {
+        if let Ok(mut stats) = stats.lock() {
+            stats.upstream_sessions = stats.upstream_sessions.saturating_add(1);
+        }
+    }
     let _away = upstream.prefer.as_ref().map(|prefer| prefer.away());
     // What: the identity channels open under where this upstream names no
     // per-miner logins (a remote pool): the `--upstream-user` or payout
@@ -258,6 +263,11 @@ fn serve(
     }
     up_send.close();
     down_send.close();
+    if upstream.remote {
+        if let Ok(mut stats) = stats.lock() {
+            stats.upstream_sessions = stats.upstream_sessions.saturating_sub(1);
+        }
+    }
     result
 }
 
@@ -759,6 +769,7 @@ mod tests {
         address: SocketAddr,
         stop: Arc<AtomicBool>,
         thread: Option<thread::JoinHandle<Result<(), String>>>,
+        stats: Arc<Mutex<ServerStats>>,
     }
 
     impl Listening {
@@ -780,15 +791,17 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
+            let stats = Arc::new(Mutex::new(ServerStats::default()));
             let thread = {
                 let stop = stop.clone();
-                let stats = Arc::new(Mutex::new(ServerStats::default()));
+                let stats = stats.clone();
                 thread::spawn(move || serve(listener, stop, stats))
             };
             Self {
                 address,
                 stop,
                 thread: Some(thread),
+                stats,
             }
         }
     }
@@ -962,6 +975,13 @@ mod tests {
             send.send(open_standard(&chipnet(0, 2)).unwrap()).unwrap();
             // P2Pool's channel 1 is the device's own, 2 the donation's.
             let deadline = Instant::now() + Duration::from_secs(10);
+            while door.stats.lock().unwrap().upstream_sessions == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "{flags}: upstream session not counted"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
             let mut roots = BTreeMap::new();
             let mut donation_job = None;
             while donation_job.is_none() {
@@ -1041,6 +1061,14 @@ mod tests {
                 ],
                 "{flags}"
             );
+            let released = Instant::now() + Duration::from_secs(10);
+            while door.stats.lock().unwrap().upstream_sessions != 0 {
+                assert!(
+                    Instant::now() < released,
+                    "{flags}: upstream session not released"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
             drop(door);
         }
     }
