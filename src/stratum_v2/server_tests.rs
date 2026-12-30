@@ -2297,6 +2297,7 @@ fn sv1_firmware_mines_at_a_remote_sv2_pool_and_the_adapter_counts_its_verdicts()
     }
     let counted = stats.lock().unwrap().clone();
     assert_eq!((counted.connections, counted.sessions_started), (1, 1));
+    assert_eq!(counted.upstream_sessions, 1);
     assert_eq!(counted.shares_rejected, 0);
     let rows = counted.device_stats.snapshots(Instant::now());
     assert_eq!(rows.len(), 1);
@@ -2310,6 +2311,11 @@ fn sv1_firmware_mines_at_a_remote_sv2_pool_and_the_adapter_counts_its_verdicts()
     assert_eq!(counted.pool_work.shares(), Some((0.0, 0.0)));
     assert_eq!(counted.work, super::server::WorkSplit::default());
     device.write.shutdown(std::net::Shutdown::Both).unwrap();
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    while stats.lock().unwrap().upstream_sessions != 0 {
+        assert!(Instant::now() < deadline, "upstream session not released");
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 // What: the Chipnet ASIC test token on the real server, with no node: a
