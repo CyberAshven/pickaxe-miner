@@ -1,6 +1,6 @@
 # Job Declaration hostile-pool tests (PR #217)
 
-Record of the five loopback hostile-pool tests run while reviewing
+Record of the five hostile-pool tests (one channel unit test and four loopback tests) run while reviewing
 [PR #217](https://github.com/CyberAshven/pickaxe-miner/pull/217) on 26 December
 2026. The tests are preserved on the branch
 `wip/20261226-217-hostile-pool-tests` at commit
@@ -20,8 +20,8 @@ lines, `src/stratum_v2/jd/client.rs` +533 lines).
 - Line numbers below refer to `dev` at
   `3a6404987f26c9ad310498e8341dc1597f3560ae`. Neither `a1ac9b76` nor PR #219
   changed `src/stratum_v2/channel.rs` or any line cited below before
-  `token_for`. Commit `a1ac9b76` removed three lines and adjusted a comment
-  inside `token_for` (`src/stratum_v2/jd/client.rs:2171-2177`), shifting
+  `token_for`. Commit `a1ac9b76` adjusted the comment (`src/stratum_v2/jd/client.rs:2171-2174`)
+  and removed the token-format guard inside `token_for` (`2175-2177`), shifting
   `for_pool` up by two lines to `2482`. The 65-byte `[1; 65]` token used by
   `break_test_217_p2pool_extensions_hostile` passes both before and after
   `a1ac9b76`.
