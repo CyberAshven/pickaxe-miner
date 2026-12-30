@@ -380,7 +380,9 @@ server's workers table, read-only: it never connects to the server or changes
 anything, and `q` leaves the server running. The status file holds no payout
 addresses or credentials; reading a service's state directory may need
 `sudo`. The header shows "Server not updating" when the saved status is older
-than five seconds.
+than five seconds. Its `ready` field is true when local templates are
+published, or in pool mode while at least one device is connected through a
+remote pool.
 
 The dashboard also shows the public authority key that devices must pin. Its
 private key is created beside the config as `chipnet.sv2-key`, protected with

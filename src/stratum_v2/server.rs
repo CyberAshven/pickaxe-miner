@@ -166,6 +166,8 @@ pub struct ServerStats {
     pub sv1_local_rejected: u64,
     pub sessions_started: u64,
     pub device_stats: Devices,
+    /// Remote upstream sessions connected now, in pool mode.
+    pub upstream_sessions: usize,
     pub template_ready: bool,
     pub template_failures: u64,
     pub last_template_error: Option<&'static str>,
