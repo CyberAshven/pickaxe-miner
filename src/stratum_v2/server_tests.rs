@@ -440,6 +440,20 @@ impl Running {
         )
     }
 
+    /// A Job Declaration client of the pool at `target`.
+    pub(super) fn jd_client_to(target: super::jd::client::JdTarget) -> Self {
+        Self::start_config(
+            vec![pool_node()],
+            Arc::new(TestDirectory::new()),
+            None,
+            None,
+            None,
+            None,
+            Some(target),
+            Vec::new(),
+        )
+    }
+
     /// A Job Declaration client merge-mining `hub`'s tokens,
     /// with its proofs in `state_directory`.
     pub(super) fn jd_client_merged(

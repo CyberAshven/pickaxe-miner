@@ -179,18 +179,23 @@ proven by a passing test. Points 1 to 3 are fixed in this follow-up while points
 1. **Zero share target is now refused as malformed**
    (`parse_pool_target` in `src/stratum_v2/jd/client.rs`): `[0; 32]` is rejected
    with `"malformed target"` at channel open and on `SetTarget` instead of
-   leaving the uplink `"active"` with no error while dropping every share.
+   leaving the uplink `"active"` with no error while dropping every share. Only
+   exact zero is refused: a target of 1 is as hopeless and still shows
+   `"active"`.
 2. **`POOL_FLOOR_CAP` now uses `self.desired`**
    (`Channel::settle` in `src/stratum_v2/channel.rs`): the 96x pool-floor cap
    is taken from `self.desired` rather than the easier block target during a
    Chipnet difficulty-1 window, avoiding pushing `share_work` to `0` against a
-   `[0xff; 32]` pool target.
+   `[0xff; 32]` pool target. In such a window the device holds back shares
+   between the block target and an easier pool target, unless 96x
+   `self.desired` is easier than the block target.
 3. **Reply loops are now bounded per poll**
    (`MAX_REPLIES_PER_POLL = 64` in `src/stratum_v2/jd/client.rs`):
    `jd_replies.receive(5 ms)` and `replies.receive(5 ms)` drain at most 64
-   frames per event-loop pass so a flooding pool cannot starve
-   `events.recv_timeout(20 ms)`. The two 5 ms idle receive waits per outer loop
-   iteration remain unchanged.
+   frames per event-loop pass, so every pass ends and handles one local event.
+   This guarantees progress, not speed: a pool that sends a frame just under
+   every 5 ms on both connections can still stretch a pass to about 640 ms. The
+   two 5 ms idle receive waits per outer loop iteration remain unchanged.
 4. **Mining connection does not retry without `RequestExtensions` when closed**
    (`src/stratum_v2/jd/client.rs:1434` vs `1407-1411`; code read): `negotiate`
    on the JD connection maps a receive error to `Ok(None)` so `CoinbaseOnly`

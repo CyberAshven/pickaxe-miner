@@ -928,11 +928,8 @@ pub fn run_with(
             // A finished P2Pool preparation is published, and a
             // failed one offered again when due (see `finish_preparations`).
             if let Some(uplink) = node_uplink.as_ref() {
-                observe_uplink_ack(&mut offered, uplink);
-                if uplink.take_stale_tip() {
-                    if let Some((_, template)) = sources[0].1.current() {
-                        handle_stale_tip(&mut offered, template, Instant::now());
-                    }
+                let template = sources[0].1.current().map(|(_, template)| template);
+                if stale_tips(&mut offered, uplink, template, Instant::now()) {
                     tip_asked = Instant::now() - Duration::from_secs(60);
                 }
             }
@@ -1529,33 +1526,84 @@ struct Offered {
     failed_on: Option<(Hash, u32)>,
     retry: Option<Instant>,
     hold: Option<Instant>,
-    /// Last acknowledged declaration serial and bounded retry state for
-    /// `stale-chain-tip` answers on the current `(previous_hash, bits)`.
-    last_acknowledged: u64,
-    stale_tip_failures: u32,
-    stale_tip_on: Option<(Hash, u32)>,
+    /// Each session's `stale-chain-tip` answers (see `stale_tips`).
+    personal_stale: StaleTip,
+    donation_stale: StaleTip,
 }
 
-fn handle_stale_tip(offered: &mut Offered, template: &BchTemplate, now: Instant) {
-    offered.last = None;
-    let key = (template.previous_hash, template.bits);
-    if offered.stale_tip_on != Some(key) {
-        offered.stale_tip_failures = 0;
-        offered.stale_tip_on = Some(key);
+/// One session's `stale-chain-tip` answers in a row on the current parent
+/// and bits, and when its job is declared again.
+#[derive(Default)]
+struct StaleTip {
+    /// The newest declaration this session's pool accepted.
+    acknowledged: u64,
+    failures: u32,
+    on: Option<(Hash, u32)>,
+    retry: Option<Instant>,
+}
+
+impl StaleTip {
+    fn since(acknowledged: u64) -> Self {
+        Self {
+            acknowledged,
+            ..Self::default()
+        }
     }
-    offered.stale_tip_failures = offered.stale_tip_failures.saturating_add(1);
-    if offered.preparing.is_none() && offered.waiting.is_none() {
-        offered.retry = Some(now + prepare_retry(offered.stale_tip_failures));
+
+    /// An acceptance ends this session's wait.
+    fn observe(&mut self, acknowledged: u64) {
+        if acknowledged > self.acknowledged {
+            *self = Self::since(acknowledged);
+        }
+    }
+
+    fn answered(&mut self, key: (Hash, u32), retry_from: Option<Instant>) {
+        if self.on != Some(key) {
+            self.failures = 0;
+            self.on = Some(key);
+        }
+        self.failures = self.failures.saturating_add(1);
+        self.retry = retry_from.map(|now| now + prepare_retry(self.failures));
     }
 }
 
-fn observe_uplink_ack(offered: &mut Offered, uplink: &UplinkHandle) {
-    let acked = uplink.acknowledged();
-    if acked > offered.last_acknowledged {
-        offered.last_acknowledged = acked;
-        offered.stale_tip_failures = 0;
-        offered.stale_tip_on = None;
+// Each session waits for its own stale answers
+// What: a session whose pool answered `stale-chain-tip` has the job declared
+// again after 0.25, 0.5, 0.5, 1, 2, then every 5 s. Only that session's own
+// acceptance, a new session, a new parent or new bits start its wait over.
+// Any newer offer replaces the retry. True when a pool gave that answer: the
+// node is then asked for its tip at once.
+// Why: both sessions declare every job. When the personal pool's acceptance
+// reset the donation pool's wait, a lagging donation pool caused a new
+// declaration every 0.25 s.
+// Look here if: jobs are declared several times a second on one parent, or
+// a stale answer waits for the 15-second refresh.
+fn stale_tips(
+    offered: &mut Offered,
+    uplink: &UplinkHandle,
+    template: Option<&BchTemplate>,
+    now: Instant,
+) -> bool {
+    // The answers are taken before the acceptances are read, so that an
+    // older acceptance cannot cancel the retry of a newer stale answer.
+    let (personal, donation) = uplink.take_stale_tip();
+    offered.personal_stale.observe(uplink.acknowledged());
+    if let Some((_, acknowledged)) = uplink.donation_acknowledged() {
+        offered.donation_stale.observe(acknowledged);
     }
+    if let Some(template) = template {
+        let key = (template.previous_hash, template.bits);
+        // A job still being prepared is declared when it is ready.
+        let idle = offered.preparing.is_none() && offered.waiting.is_none();
+        let retry_from = idle.then_some(now);
+        if personal {
+            offered.personal_stale.answered(key, retry_from);
+        }
+        if donation {
+            offered.donation_stale.answered(key, retry_from);
+        }
+    }
+    personal || donation
 }
 
 impl Offered {
@@ -1611,9 +1659,7 @@ fn offer(
     // next declaration goes at once.
     if offered.plan != personal_serial {
         offered.last = None;
-        offered.last_acknowledged = uplink.acknowledged();
-        offered.stale_tip_failures = 0;
-        offered.stale_tip_on = None;
+        offered.personal_stale = StaleTip::since(uplink.acknowledged());
         let Some(cohort) = offered.cohort.checked_add(1) else {
             publish(shared, None);
             return;
@@ -1624,6 +1670,11 @@ fn offer(
     if offered.donation_plan != donation_serial {
         offered.last = None;
         offered.donation_plan = donation_serial;
+        offered.donation_stale = StaleTip::since(
+            uplink
+                .donation_acknowledged()
+                .map_or(0, |(_, newest)| newest),
+        );
     }
     let Some(plan) = plan else {
         offered.waiting = None;
@@ -1631,9 +1682,8 @@ fn offer(
         offered.failed_on = None;
         offered.retry = None;
         offered.hold = None;
-        offered.last_acknowledged = uplink.acknowledged();
-        offered.stale_tip_failures = 0;
-        offered.stale_tip_on = None;
+        offered.personal_stale = StaleTip::since(uplink.acknowledged());
+        offered.donation_stale = StaleTip::default();
         set_hold(shared, None);
         publish(shared, None);
         return;
@@ -1653,6 +1703,8 @@ fn offer(
     if offered.coalesce(&template, plan_serial, Instant::now()) {
         return;
     }
+    offered.personal_stale.retry = None;
+    offered.donation_stale.retry = None;
     let donation_template = donation.map(|plan| {
         let mut own = template.clone();
         own.declare(plan);
@@ -1849,9 +1901,17 @@ fn finish_preparations(
     start_preparation(shared, uplink, offered);
     let due = offered.preparing.is_none()
         && offered.waiting.is_none()
-        && offered.retry.is_some_and(|at| now >= at);
+        && [
+            offered.retry,
+            offered.personal_stale.retry,
+            offered.donation_stale.retry,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|at| now >= at);
     if due {
         offered.retry = None;
+        offered.last = None; // A retry must not be coalesced.
     }
     due
 }
@@ -4264,75 +4324,133 @@ mod p2pool_tests {
         );
     }
 
-    // What: `stale-chain-tip` clears coalescing, backs off using
-    // `PREPARE_RETRY` without resetting on `/jd_prepare` success, caps at 5 s
-    // on the same `(previous_hash, bits)`, and resets when `acknowledged()`
-    // advances or `(previous_hash, bits)` changes.
-    // Look here if: `handle_stale_tip` or `observe_uplink_ack` changes.
+    /// Sessions with a plan each; personal first.
+    fn stale_sessions(url: &str) -> (UplinkHandle, Vec<mpsc::Receiver<UplinkEvent>>) {
+        let (mut uplink, personal) = handle(Some(p2pool_plan(1, url, "owner", 8)));
+        let (own, donation) = handle(Some(p2pool_plan(2, url, "donor", 8)));
+        uplink.donation = Some(Arc::new(own));
+        (uplink, vec![personal, donation])
+    }
+
+    const STALE_WAITS: [u64; 7] = [250, 500, 500, 1_000, 2_000, 5_000, 5_000];
+
+    // What: each stale answer waits longer, up to 5 s; the session's own
+    // acceptance, new bits or a new parent start over.
+    // Look here if: `stale_tips` or `StaleTip` changes.
     #[test]
-    fn stale_tip_redeclares_with_bounded_backoff_and_resets_on_ack_or_new_tip() {
+    fn stale_tip_wait_grows_to_five_seconds_and_starts_over_on_ack_or_new_bits() {
+        let (uplink, _events) = handle(Some(p2pool_plan(1, "http://127.0.0.1:1", "owner", 8)));
+        let mut offered = Offered::default();
+        let mut template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        let now = Instant::now();
+        let stale = |offered: &mut Offered, template: &BchTemplate| {
+            uplink.status.stale_tip.store(true, Ordering::Release);
+            assert!(stale_tips(offered, &uplink, Some(template), now));
+            offered.personal_stale.retry
+        };
+        for wait in STALE_WAITS {
+            assert_eq!(
+                stale(&mut offered, &template),
+                Some(now + Duration::from_millis(wait))
+            );
+        }
+        assert!(!stale_tips(&mut offered, &uplink, Some(&template), now));
+
+        let first = Some(now + Duration::from_millis(250));
+        uplink.status.acknowledged.store(2, Ordering::Relaxed);
+        assert!(!stale_tips(&mut offered, &uplink, Some(&template), now));
+        assert_eq!(offered.personal_stale.retry, None, "accepted since");
+        assert_eq!(stale(&mut offered, &template), first);
+
+        stale(&mut offered, &template);
+        template.bits = template.bits.wrapping_add(1);
+        assert_eq!(stale(&mut offered, &template), first);
+
+        stale(&mut offered, &template);
+        template.previous_hash[0] ^= 1;
+        assert_eq!(stale(&mut offered, &template), first);
+    }
+
+    // What: a donation pool that stays stale waits longer each time although
+    // the personal pool accepts every job, and the other way round.
+    // Why: one shared wait was reset by the healthy session, which gave a new
+    // declaration on both sessions every 0.25 s.
+    // Look here if: `stale_tips` changes.
+    #[test]
+    fn one_sessions_acceptance_never_resets_the_other_sessions_stale_wait() {
+        let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        for donation_lags in [true, false] {
+            let (uplink, _events) = stale_sessions("http://127.0.0.1:1");
+            let donor = uplink.donation.clone().unwrap();
+            let (healthy, lagging) = if donation_lags {
+                (&uplink.status, &donor.status)
+            } else {
+                (&donor.status, &uplink.status)
+            };
+            let mut offered = Offered::default();
+            let now = Instant::now();
+            for (round, wait) in STALE_WAITS.into_iter().enumerate() {
+                healthy
+                    .acknowledged
+                    .store(round as u64 + 1, Ordering::Relaxed);
+                lagging.stale_tip.store(true, Ordering::Release);
+                assert!(stale_tips(&mut offered, &uplink, Some(&template), now));
+                let (waits, none) = if donation_lags {
+                    (&offered.donation_stale, &offered.personal_stale)
+                } else {
+                    (&offered.personal_stale, &offered.donation_stale)
+                };
+                assert_eq!(waits.retry, Some(now + Duration::from_millis(wait)));
+                assert_eq!(none.retry, None);
+            }
+        }
+    }
+
+    // What: a due retry is offered although the last offer was under 5 s
+    // ago, any newer offer replaces it, and a successful preparation alone
+    // does not start the wait over.
+    // Look here if: `offer` or `finish_preparations` changes.
+    #[test]
+    fn a_due_stale_tip_retry_passes_coalescing_and_a_newer_offer_replaces_it() {
         let dir = TestDirectory::new();
-        let (url, _requests) = serve(vec![Answer::Valid]);
+        let (url, _requests) = serve(vec![Answer::Valid, Answer::Valid]);
         let (uplink, _events) = handle(Some(p2pool_plan(1, &url, "owner", 8)));
         let (shared, _woken) = shared(&dir);
         let mut offered = Offered::default();
-        let mut template = BchTemplate::from_rpc(&rpc_template()).unwrap();
-        let base = Instant::now();
-
-        offer(
-            &shared,
-            Some(&uplink),
-            &mut offered,
-            1,
-            0,
-            template.clone(),
-            false,
-        );
+        let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        let send = |offered: &mut Offered| {
+            offer(
+                &shared,
+                Some(&uplink),
+                offered,
+                1,
+                0,
+                template.clone(),
+                false,
+            );
+        };
+        send(&mut offered);
         settle(&shared, &uplink, &mut offered);
-        assert!(offered.last.is_some());
+        assert_eq!(offered.issued, 1);
 
-        handle_stale_tip(&mut offered, &template, base);
+        let now = Instant::now();
+        uplink.status.stale_tip.store(true, Ordering::Release);
+        assert!(stale_tips(&mut offered, &uplink, Some(&template), now));
+        send(&mut offered);
         assert!(
-            offered.last.is_none(),
-            "stale-chain-tip must clear coalesce"
+            offered.preparing.is_none(),
+            "coalesced until the retry is due"
         );
-        assert_eq!(offered.stale_tip_failures, 1);
-        assert_eq!(offered.retry, Some(base + Duration::from_millis(250)));
-
-        // A successful preparation alone must not reset stale-tip backoff.
-        offered.retry = None;
-        offer(
-            &shared,
-            Some(&uplink),
-            &mut offered,
-            1,
-            1,
-            template.clone(),
-            false,
-        );
+        let due = now + Duration::from_millis(250);
+        let early = due - Duration::from_millis(1);
+        assert!(!finish_preparations(&shared, &uplink, &mut offered, early));
+        assert!(finish_preparations(&shared, &uplink, &mut offered, due));
+        send(&mut offered);
+        assert_eq!(offered.personal_stale.retry, None);
         settle(&shared, &uplink, &mut offered);
-        assert_eq!(offered.stale_tip_failures, 1);
-
-        let expected = [500, 500, 1_000, 2_000, 5_000, 5_000];
-        for (i, ms) in expected.iter().enumerate() {
-            handle_stale_tip(&mut offered, &template, base);
-            assert_eq!(offered.stale_tip_failures, (i + 2) as u32);
-            assert_eq!(offered.retry, Some(base + Duration::from_millis(*ms)));
-        }
-
-        // Advancing acknowledged resets stale-tip backoff.
-        uplink.status.acknowledged.store(2, Ordering::Relaxed);
-        observe_uplink_ack(&mut offered, &uplink);
-        assert_eq!(offered.stale_tip_failures, 0);
-        assert_eq!(offered.stale_tip_on, None);
-
-        // Changing (previous_hash, bits) resets stale-tip backoff too.
-        handle_stale_tip(&mut offered, &template, base);
-        handle_stale_tip(&mut offered, &template, base);
-        assert_eq!(offered.stale_tip_failures, 2);
-        template.bits = template.bits.wrapping_add(1);
-        handle_stale_tip(&mut offered, &template, base);
-        assert_eq!(offered.stale_tip_failures, 1);
-        assert_eq!(offered.retry, Some(base + Duration::from_millis(250)));
+        assert_eq!(offered.issued, 2);
+        assert_eq!(offered.personal_stale.failures, 1);
+        let late = due + Duration::from_secs(60);
+        assert!(!finish_preparations(&shared, &uplink, &mut offered, late));
     }
 }

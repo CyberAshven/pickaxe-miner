@@ -77,8 +77,8 @@ const CACHED_SHARES: usize = 256;
 /// Confirmed custom jobs whose shares are still forwarded, and published
 /// templates kept for PushSolution.
 const KEPT_JOBS: usize = 16;
-/// Maximum frames drained from each pool connection per event-loop pass,
-/// so a flooding pool cannot starve local jobs, shares, timeouts, or stop.
+/// Maximum frames read from each pool connection per event-loop pass, so
+/// every pass ends and handles a local event, also while a pool floods.
 const MAX_REPLIES_PER_POLL: usize = 64;
 /// How long the pool has to answer a setup, a channel, a token or a job.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -384,13 +384,15 @@ impl UplinkHandle {
         }
     }
 
-    pub fn take_stale_tip(&self) -> bool {
+    /// Whether the personal and the donation session's pool answered
+    /// `stale-chain-tip` since the last call.
+    pub fn take_stale_tip(&self) -> (bool, bool) {
         let personal = self.status.stale_tip.swap(false, Ordering::AcqRel);
         let donation = self
             .donation
             .as_ref()
             .is_some_and(|d| d.status.stale_tip.swap(false, Ordering::AcqRel));
-        personal | donation
+        (personal, donation)
     }
 }
 
@@ -4278,7 +4280,7 @@ mod tests {
                                             if send_flood.lock().unwrap().send(frame).is_err() {
                                                 break;
                                             }
-                                            thread::sleep(Duration::from_millis(1));
+                                            thread::sleep(Duration::from_micros(100));
                                         }
                                     });
                                 }
@@ -4424,12 +4426,34 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
             worker.join().unwrap();
             assert_eq!(woke, Ok(()), "mode={} must wake node_loop", mode.as_str());
-            assert!(first, "mode={} must mark stale_tip", mode.as_str());
-            assert!(
-                !second,
-                "mode={} must clear stale_tip on take",
-                mode.as_str()
-            );
+            assert_eq!(first, (true, false), "mode={}", mode.as_str());
+            assert_eq!(second, (false, false), "mode={}", mode.as_str());
         }
+    }
+
+    // What: through the real server loop, a stale answer to a custom job
+    // brings the next one long before the 15-second refresh.
+    // Look here if: the node loop, `stale_tips` or `offer` changes.
+    #[test]
+    fn a_stale_answer_brings_a_new_custom_job_through_the_server_loop() {
+        let (target, seen, done) =
+            custom_behavior_pool(JdMode::CoinbaseOnly, [0xff; 32], false, false, true, false);
+        let server = super::super::super::server_tests::Running::jd_client_to(target);
+        seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        let first = Instant::now();
+        for _ in 0..3 {
+            seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        let elapsed = first.elapsed();
+        done.store(true, Ordering::Relaxed);
+        drop(server);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "three retries took {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1_250),
+            "the retries did not wait: {elapsed:?}"
+        );
     }
 }
