@@ -39,5 +39,6 @@
 ## Records
 
 - [PHOTON fee hotfix](photon-fee-hotfix.md)
+- [Job Declaration hostile-pool tests (PR #217)](jd-hostile-pool-tests.md): the five loopback tests on wip/20261226-217-hostile-pool-tests (b870587e) and the open points they recorded
 - [Implementation status](implementation-status.md): what each change does and its evidence
 - [Experiments](experiments/README.md): engine evaluations and their raw results
