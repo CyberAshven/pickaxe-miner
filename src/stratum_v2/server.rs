@@ -771,6 +771,9 @@ pub fn run_with(
     let tag = config.pool_tag.clone();
     let node_tokens = config.tokens.clone();
     let node_uplink = config.uplink.clone();
+    if let Some(uplink) = node_uplink.as_ref() {
+        uplink.set_wake(node_shared.wake.clone());
+    }
     let node_notices = notices.clone();
     let node_donation = config.donation.clone();
     let node = thread::spawn(move || -> Result<(), String> {
@@ -922,6 +925,15 @@ pub fn run_with(
             });
             // A finished P2Pool preparation is published, and a
             // failed one offered again when due (see `finish_preparations`).
+            if let Some(uplink) = node_uplink.as_ref() {
+                observe_uplink_ack(&mut offered, uplink);
+                if uplink.take_stale_tip() {
+                    if let Some((_, template)) = sources[0].1.current() {
+                        handle_stale_tip(&mut offered, template, Instant::now());
+                    }
+                    tip_asked = Instant::now() - Duration::from_secs(60);
+                }
+            }
             let retry = node_uplink.as_ref().is_some_and(|uplink| {
                 finish_preparations(&node_shared, uplink, &mut offered, Instant::now())
             });
@@ -1510,6 +1522,33 @@ struct Offered {
     failed_on: Option<(Hash, u32)>,
     retry: Option<Instant>,
     hold: Option<Instant>,
+    /// Last acknowledged declaration serial and bounded retry state for
+    /// `stale-chain-tip` answers on the current `(previous_hash, bits)`.
+    last_acknowledged: u64,
+    stale_tip_failures: u32,
+    stale_tip_on: Option<(Hash, u32)>,
+}
+
+fn handle_stale_tip(offered: &mut Offered, template: &BchTemplate, now: Instant) {
+    offered.last = None;
+    let key = (template.previous_hash, template.bits);
+    if offered.stale_tip_on != Some(key) {
+        offered.stale_tip_failures = 0;
+        offered.stale_tip_on = Some(key);
+    }
+    offered.stale_tip_failures = offered.stale_tip_failures.saturating_add(1);
+    if offered.preparing.is_none() && offered.waiting.is_none() {
+        offered.retry = Some(now + prepare_retry(offered.stale_tip_failures));
+    }
+}
+
+fn observe_uplink_ack(offered: &mut Offered, uplink: &UplinkHandle) {
+    let acked = uplink.acknowledged();
+    if acked > offered.last_acknowledged {
+        offered.last_acknowledged = acked;
+        offered.stale_tip_failures = 0;
+        offered.stale_tip_on = None;
+    }
 }
 
 impl Offered {
@@ -1565,6 +1604,9 @@ fn offer(
     // next declaration goes at once.
     if offered.plan != personal_serial {
         offered.last = None;
+        offered.last_acknowledged = uplink.acknowledged();
+        offered.stale_tip_failures = 0;
+        offered.stale_tip_on = None;
         let Some(cohort) = offered.cohort.checked_add(1) else {
             publish(shared, None);
             return;
@@ -1582,6 +1624,9 @@ fn offer(
         offered.failed_on = None;
         offered.retry = None;
         offered.hold = None;
+        offered.last_acknowledged = uplink.acknowledged();
+        offered.stale_tip_failures = 0;
+        offered.stale_tip_on = None;
         set_hold(shared, None);
         publish(shared, None);
         return;
@@ -3367,6 +3412,8 @@ mod retry_tests {
             plan: RwLock::new(Some(plan.clone())),
             summary: Mutex::new(JdClientSummary::default()),
             acknowledged: std::sync::atomic::AtomicU64::new(1),
+            stale_tip: AtomicBool::new(false),
+            wake: Mutex::new(None),
         });
         let uplink = UplinkHandle {
             events,
@@ -3491,6 +3538,8 @@ mod retry_tests {
                     plan: RwLock::new(Some(plan.clone())),
                     summary: Mutex::new(JdClientSummary::default()),
                     acknowledged: std::sync::atomic::AtomicU64::new(1),
+                    stale_tip: AtomicBool::new(false),
+                    wake: Mutex::new(None),
                 })
             };
             let (events, _receive) = mpsc::sync_channel(1);
@@ -3659,6 +3708,8 @@ mod p2pool_tests {
                 plan: RwLock::new(plan),
                 summary: Mutex::default(),
                 acknowledged: AtomicU64::new(0),
+                stale_tip: AtomicBool::new(false),
+                wake: Mutex::new(None),
             }),
             donation: None,
         };
@@ -4204,5 +4255,77 @@ mod p2pool_tests {
             remaining <= Duration::from_millis(300),
             "expected first retry on new parent within 250 ms, got {remaining:?}"
         );
+    }
+
+    // What: `stale-chain-tip` clears coalescing, backs off using
+    // `PREPARE_RETRY` without resetting on `/jd_prepare` success, caps at 5 s
+    // on the same `(previous_hash, bits)`, and resets when `acknowledged()`
+    // advances or `(previous_hash, bits)` changes.
+    // Look here if: `handle_stale_tip` or `observe_uplink_ack` changes.
+    #[test]
+    fn stale_tip_redeclares_with_bounded_backoff_and_resets_on_ack_or_new_tip() {
+        let dir = TestDirectory::new();
+        let (url, _requests) = serve(vec![Answer::Valid]);
+        let (uplink, _events) = handle(Some(p2pool_plan(1, &url, "owner", 8)));
+        let (shared, _woken) = shared(&dir);
+        let mut offered = Offered::default();
+        let mut template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        let base = Instant::now();
+
+        offer(
+            &shared,
+            Some(&uplink),
+            &mut offered,
+            1,
+            0,
+            template.clone(),
+            false,
+        );
+        settle(&shared, &uplink, &mut offered);
+        assert!(offered.last.is_some());
+
+        handle_stale_tip(&mut offered, &template, base);
+        assert!(
+            offered.last.is_none(),
+            "stale-chain-tip must clear coalesce"
+        );
+        assert_eq!(offered.stale_tip_failures, 1);
+        assert_eq!(offered.retry, Some(base + Duration::from_millis(250)));
+
+        // A successful preparation alone must not reset stale-tip backoff.
+        offered.retry = None;
+        offer(
+            &shared,
+            Some(&uplink),
+            &mut offered,
+            1,
+            1,
+            template.clone(),
+            false,
+        );
+        settle(&shared, &uplink, &mut offered);
+        assert_eq!(offered.stale_tip_failures, 1);
+
+        let expected = [500, 500, 1_000, 2_000, 5_000, 5_000];
+        for (i, ms) in expected.iter().enumerate() {
+            handle_stale_tip(&mut offered, &template, base);
+            assert_eq!(offered.stale_tip_failures, (i + 2) as u32);
+            assert_eq!(offered.retry, Some(base + Duration::from_millis(*ms)));
+        }
+
+        // Advancing acknowledged resets stale-tip backoff.
+        uplink.status.acknowledged.store(2, Ordering::Relaxed);
+        observe_uplink_ack(&mut offered, &uplink);
+        assert_eq!(offered.stale_tip_failures, 0);
+        assert_eq!(offered.stale_tip_on, None);
+
+        // Changing (previous_hash, bits) resets stale-tip backoff too.
+        handle_stale_tip(&mut offered, &template, base);
+        handle_stale_tip(&mut offered, &template, base);
+        assert_eq!(offered.stale_tip_failures, 2);
+        template.bits = template.bits.wrapping_add(1);
+        handle_stale_tip(&mut offered, &template, base);
+        assert_eq!(offered.stale_tip_failures, 1);
+        assert_eq!(offered.retry, Some(base + Duration::from_millis(250)));
     }
 }
