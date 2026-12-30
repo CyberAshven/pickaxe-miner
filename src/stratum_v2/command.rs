@@ -3137,7 +3137,8 @@ fn status_json(
         "upstream": upstream,
         "node": node,
         "updated": unix_now(),
-        "ready": snapshot.template_ready || snapshot.upstream_sessions > 0,
+        "ready": snapshot.template_ready
+            || (upstream.is_some() && snapshot.upstream_sessions > 0),
         "height": snapshot.height,
         "donation": donation.to_string(),
         "donation_summary": donation_summary(donation),
@@ -4477,6 +4478,9 @@ mod tests {
             &[],
         );
         assert_eq!(status["ready"], true);
+        // A solo server's fallback session is not pool mode.
+        let status = status_json("chipnet", None, None, &stats, BchDonation::default(), &[]);
+        assert_eq!(status["ready"], false);
         stats.upstream_sessions = 0;
         stats.template_ready = true;
         let status = status_json("chipnet", None, None, &stats, BchDonation::default(), &[]);
