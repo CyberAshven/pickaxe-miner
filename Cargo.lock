@@ -186,18 +186,15 @@ dependencies = [
  "asic-rs-firmwares-avalonminer",
  "asic-rs-firmwares-bitaxe",
  "asic-rs-firmwares-braiins",
- "asic-rs-firmwares-elphapex",
  "asic-rs-firmwares-epic",
  "asic-rs-firmwares-forgeaxe",
  "asic-rs-firmwares-futurebit",
- "asic-rs-firmwares-goldshell",
  "asic-rs-firmwares-luxminer",
  "asic-rs-firmwares-marathon",
  "asic-rs-firmwares-nerdaxe",
  "asic-rs-firmwares-proto",
  "asic-rs-firmwares-sealminer",
  "asic-rs-firmwares-vnish",
- "asic-rs-firmwares-volcminer",
  "asic-rs-firmwares-whatsminer",
  "asic-rs-makes-antminer",
  "asic-rs-makes-auradine",
@@ -356,26 +353,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "asic-rs-firmwares-elphapex"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45c782ff1ea4dba6ae2df4f76058ecfbf46e11d2a5cb3981c6b7a5cd8bfdbfb8"
-dependencies = [
- "anyhow",
- "asic-rs-core",
- "asic-rs-makes-elphapex",
- "async-trait",
- "diqwest",
- "macaddr",
- "measurements",
- "once_cell",
- "reqwest",
- "semver",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "asic-rs-firmwares-epic"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -431,24 +408,6 @@ dependencies = [
  "macaddr",
  "measurements",
  "once_cell",
- "reqwest",
- "semver",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "asic-rs-firmwares-goldshell"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bef10c8d9fb4814710a520436f9e151e57dd922b6aceb07d57881d13e9f9c4ce"
-dependencies = [
- "anyhow",
- "asic-rs-core",
- "asic-rs-makes-goldshell",
- "async-trait",
- "macaddr",
- "measurements",
  "reqwest",
  "semver",
  "serde_json",
@@ -570,27 +529,6 @@ dependencies = [
  "semver",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "asic-rs-firmwares-volcminer"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d20814a737ba08f9222655b7159b43ebc19104260bec70e44369f2725ecca67"
-dependencies = [
- "anyhow",
- "asic-rs-core",
- "asic-rs-makes-volcminer",
- "async-trait",
- "diqwest",
- "macaddr",
- "measurements",
- "once_cell",
- "reqwest",
- "semver",
- "serde_json",
- "tokio",
- "url",
 ]
 
 [[package]]

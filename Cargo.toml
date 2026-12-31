@@ -107,7 +107,12 @@ sigstore-verify = { version = "0.18.0", default-features = false, features = ["a
 # Device reports and controls for the ASIC server's workers.
 # asic-rs (256 Foundation, Apache-2.0) knows most SHA-256 makes and firmwares;
 # Pickaxe's own CGMiner and Bitaxe code extends it (src/stratum_v2/fleet.rs).
-asic-rs = { version = "0.9.0", optional = true }
+# All its makes but Elphapex, Goldshell and Volcminer, whose machines mine
+# Scrypt or Blake2b and no Bitcoin Cash.
+asic-rs = { version = "0.9.0", optional = true, default-features = false, features = [
+    "core", "antminer", "auradine", "avalonminer", "bitaxe", "braiins", "epic", "forgeaxe", "futurebit",
+    "luxminer", "marathon", "nerdaxe", "proto", "sealminer", "vnish", "whatsminer",
+] }
 tokio = { version = "1.50", optional = true, features = ["net", "rt", "rt-multi-thread", "sync", "time"] }
 # A node's gRPC: tonic's client only (no server, no TLS of its own; TLS is
 # Pickaxe's rustls with the node's pinned certificate, src/tls.rs). Messages
