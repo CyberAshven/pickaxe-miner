@@ -2996,19 +2996,98 @@ pub(crate) mod tests {
     }
 
     /// TSAFA's first claim on Chipnet
-    /// BCH P2Pool's live deployment (genesis 8c5ecd6d…c471, category
-    /// 1e642d4e…00fe, the fixture's covenant) and its first claim,
-    /// e30dc911…a47f, confirmed at height 330,017: thread 3's vault before
+    /// BCH P2Pool's deployment of 2026-12-31 (genesis 134a4d7f…b7b9,
+    /// category 6945227c…a783, the fixture's covenant) and its first claim,
+    /// a85e6e7a…e5a8, confirmed at height 398,211: thread 0's vault before
     /// the claim and the claim's bytes as BCHN serves them.
-    const CONFIRMED_CLAIM: &str = include_str!("test_data/tsafa-chipnet-confirmed-claim.json");
+    const FIRST_CLAIM: &str = include_str!("test_data/tsafa-chipnet-first-claim.json");
+
+    // A claim that is on the chain
+    // What: from the vault, and the proof, recipients and split of the
+    // claim that P2Pool's claimer sent and Knuth and BCHN accepted, Pickaxe
+    // builds the same transaction, byte for byte. The target eases with
+    // every block and the winning leaf still held that of height 398,153
+    // (1d00f9af), so it is harder than the claim target of the win's own
+    // height, 398,155 (1d00faa5).
+    // Look here if: build_claim or check_claim disagrees with the chain.
+    #[test]
+    fn the_first_claim_on_chipnet_is_rebuilt_byte_for_byte() {
+        let confirmed: serde_json::Value = serde_json::from_str(FIRST_CLAIM).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(P2POOL_FIXTURE).unwrap();
+        let mut json = fixture["params"].clone();
+        json["version"] = 1.into();
+        json["category"] = confirmed["deployment"]["category"].clone();
+        let deployment = Deployment::from_json(&json.to_string()).unwrap();
+        let hex_field = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
+        let mut txid: Hash = hex_field(&confirmed["vault"]["txid"]).try_into().unwrap();
+        txid.reverse();
+        let vault = Vault {
+            outpoint: OutPoint {
+                txid,
+                vout: confirmed["vault"]["vout"].as_u64().unwrap() as u32,
+            },
+            value: confirmed["vault"]["value"].as_u64().unwrap(),
+            tokens: confirmed["vault"]["tokens"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+            commitment: hex_field(&confirmed["vault"]["commitment"])
+                .try_into()
+                .unwrap(),
+            confirmed: true,
+        };
+        let raw = hex_field(&confirmed["claim"]["hex"]);
+        check_claim(&deployment, &vault, &raw).unwrap();
+
+        let tx = parse_tx(&raw).unwrap();
+        let pushes = parse_pushes(&tx.inputs[0].1).unwrap();
+        let [preimage, _, leaf_bits, proof, _] = pushes.as_slice() else {
+            panic!("a claim's unlocking bytecode holds five pushes");
+        };
+        assert_eq!(leaf_bits.as_slice(), 0x1d00_f9af_u32.to_le_bytes());
+        let split = Split::parse(preimage).unwrap();
+        assert_eq!(
+            (split.donation_slot().bps(), split.fee_slot().bps()),
+            (100, 100)
+        );
+        let terms = ClaimTerms {
+            payout: tx.outputs[1].locking.clone(),
+            split,
+            donation: Some(tx.outputs[2].locking.clone()),
+            fee: Some(tx.outputs[3].locking.clone()),
+        };
+        let claim = build_claim_with_leaf_target(
+            &deployment,
+            &vault,
+            proof,
+            &terms,
+            Some(0x1d00_f9af),
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(claim.plan.height, 398_155);
+        assert_eq!(claim.plan.next_target_bits, 0x1d00_faa5);
+        assert_eq!(claim.plan.locktime, 339_021);
+        assert_eq!(claim.plan.fee, 2_448);
+        assert_eq!(claim.plan.vault_value, 1_995_152);
+        assert_eq!(claim.txid, confirmed["claim"]["txid"].as_str().unwrap());
+        assert_eq!(claim.raw, raw);
+    }
+
+    /// The retired 2026-10-29 deployment and its first claim,
+    /// e30dc911…a47f, confirmed at height 330,017.
+    const RETIRED_CLAIM: &str = include_str!("test_data/tsafa-chipnet-confirmed-claim.json");
 
     // The retired 2026-10-29 Chipnet deployment
     // What: the 2026-10-29 market deployment file carries `virtual_sats`,
-    // which the v3/SplitCap-ASERT loader refuses cleanly. The historical
-    // confirmed claim stays pinned in `test_data/tsafa-chipnet-confirmed-claim.json`.
+    // which the v3/SplitCap-ASERT loader refuses cleanly. Its first
+    // confirmed claim stays in `test_data/tsafa-chipnet-confirmed-claim.json`
+    // as a record.
     #[test]
-    fn the_first_confirmed_chipnet_claim_is_rebuilt_byte_for_byte() {
-        let confirmed: serde_json::Value = serde_json::from_str(CONFIRMED_CLAIM).unwrap();
+    fn the_retired_market_deployment_is_refused() {
+        let confirmed: serde_json::Value = serde_json::from_str(RETIRED_CLAIM).unwrap();
         let mut json = confirmed["deployment"].clone();
         json["version"] = 1.into();
         json["redeem_script"] = "00".into();
