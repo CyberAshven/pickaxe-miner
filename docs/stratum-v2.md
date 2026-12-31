@@ -500,6 +500,45 @@ themselves, or to this server's door (`--listen`), where each of their
 channels and the donation's own channel are opened at the pool as the SV1
 devices' are.
 
+#### Older ASICs and long coinbases
+
+P2Pool pays its miners in the coinbase, so the coinbase of every job grows
+with the pool. A device that cannot read it takes no new job and mines on for
+nothing, without an error. The adapter therefore tells a BCH P2Pool node how
+long a coinbase each SV1 device reads: `,max-coinbase=<bytes>` in the login of
+the device's channel, and of the donation's.
+
+| Device | Bytes | Known by |
+|---|---|---|
+| Avalon Nano 3 and 3s | 6144 | the model it reports on its own interface; measured on a Nano 3 |
+| Antminer S21, Braiins OS | 2250 | its name in `mining.subscribe` |
+| Whatsminer, Bitaxe | 6500 | its name |
+| ePIC, VNish | 16000 | its name |
+| NiceHash | 500 | its name |
+| any other | 750 | |
+
+All but the first are what OCEAN's gateway sends each device; they were not
+measured here. A Nano 3 calls itself `cgminer`, as old stock firmware does, so
+it gets 750 on its first connection and 6144 on the next ones, once Pickaxe
+has read its model. After a restart of Pickaxe that begins again. Where several
+devices share one address, as behind a VPN gateway, the model can be another
+device's, so it stays at 750.
+
+To set the length yourself, put `,max-coinbase=<bytes>` (500 or more) after
+the device's username, or after `--upstream-user` for every device. The
+device's own comes first.
+
+The option works at P2Pool from share version 3 on; an older node ignores it.
+A node that refuses it keeps the device on a channel without it. Where every
+device mines under one identity, the adapter opens the device's channel when
+it connects and once more when it has said what it is, and closes the first.
+The adapter knows a P2Pool node by the share address in the login (`,p2p=`).
+At a node with a share address of its own the login names none, so give
+`,max-coinbase=` in `--upstream-user` there. Nothing is added for SV2 devices:
+on a standard channel they never see the coinbase, and one on an extended
+channel can name a length in its login. The local server's own jobs under Job
+Declaration do not follow the table yet.
+
 #### `--own-p2pool` (with `--sv1-listen`, instead of `--upstream`)
 mines at your own BCH P2Pool node: the server installs, updates and starts
 P2Pool with the configuration's node, ZMQ block notices and payout, mines at

@@ -1688,6 +1688,8 @@ pub(super) fn refusal_code(reason: &str) -> &'static str {
         "p2pkh-payout-required"
     } else if reason.starts_with("p2p=") {
         "invalid-share-address"
+    } else if reason == super::super::coinbase_limit::OPTION_ERROR {
+        "invalid-max-coinbase"
     } else {
         "unknown-user"
     }
@@ -2580,6 +2582,20 @@ mod tests {
         assert!(down.is_empty());
         assert_eq!(closes(up), vec![9, 13, 14]);
         assert!(relay.pool_frame(job(14, 5, &[1; 8]), T).unwrap().is_empty());
+    }
+
+    // A length P2Pool cannot use is refused with P2Pool's own code.
+    #[test]
+    fn a_login_with_an_unusable_coinbase_length_is_refused_as_p2pool_does() {
+        let logins = MinerLogins {
+            network: NETWORK,
+            p2pool: true,
+        };
+        let refused = |login: String| miner_login(logins, &login).unwrap_err();
+        let length = refused(format!("{},max-coinbase=499", miner(1)));
+        assert_eq!(refusal_code(&length), "invalid-max-coinbase");
+        let donation = refused(format!("{},donation=0.25", miner(1)));
+        assert_eq!(refusal_code(&donation), "invalid-donation");
     }
 
     // One donation, the higher rate, at the door
