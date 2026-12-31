@@ -1549,28 +1549,17 @@ impl WgpuPhotonEngine {
         self.queue.submit([encoder.finish()]);
 
         let slice = self.readback_gpu.slice(..self.readback_bytes as u64);
-        let ready = Arc::new(Mutex::new((None, None::<std::task::Waker>)));
-        let callback = Arc::clone(&ready);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let mut state = callback.lock().unwrap();
-            state.0 = Some(result);
-            if let Some(waker) = state.1.take() {
-                waker.wake();
-            }
-        });
+        let mapping = Mapping::default();
+        let callback = mapping.clone();
+        slice.map_async(wgpu::MapMode::Read, move |result| callback.answer(result));
         #[cfg(not(target_arch = "wasm32"))]
-        self._instance.poll_all(true);
-        std::future::poll_fn(|cx| {
-            let mut state = ready.lock().unwrap();
-            if let Some(result) = state.0.take() {
-                Poll::Ready(result)
-            } else {
-                state.1 = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        })
-        .await
-        .map_err(|error| format!("map WGPU bounded result: {error}"))?;
+        {
+            self._instance.poll_all(true);
+            mapping.after_the_wait()?;
+        }
+        mapping
+            .await
+            .map_err(|error| format!("map WGPU bounded result: {error}"))?;
 
         let view = slice
             .get_mapped_range()
@@ -1647,6 +1636,63 @@ impl WgpuPhotonEngine {
             total_winners,
             winners,
         })
+    }
+}
+
+/// What wgpu said to one `map_async`, and who waits for it.
+#[derive(Clone, Default)]
+struct Mapping(Arc<Mutex<MappingState>>);
+
+#[derive(Default)]
+struct MappingState {
+    result: Option<Result<(), wgpu::BufferAsyncError>>,
+    waiting: Option<std::task::Waker>,
+}
+
+impl Mapping {
+    fn state(&self) -> std::sync::MutexGuard<'_, MappingState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The callback of `map_async`.
+    fn answer(&self, result: Result<(), wgpu::BufferAsyncError>) {
+        let mut state = self.state();
+        state.result = Some(result);
+        if let Some(waker) = state.waiting.take() {
+            waker.wake();
+        }
+    }
+
+    /// What: an error when the wait for the GPU is over and wgpu has not
+    /// answered.
+    /// Why: when the driver loses the GPU (a reset, an unplugged eGPU),
+    /// `poll_all` returns without running the callback and without a word, and
+    /// whoever waits for the answer then waits for ever. `Device::poll` is no
+    /// way out: wgpu 31 panics in it for a lost GPU, and only a timeout comes
+    /// back as an error.
+    /// Look here if: a search never stops after a driver reset, or this error
+    /// shows on a GPU that works.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn after_the_wait(&self) -> Result<(), String> {
+        if self.state().result.is_some() {
+            return Ok(());
+        }
+        Err("the GPU was lost during a batch (driver reset or unplugged)".into())
+    }
+}
+
+impl std::future::Future for Mapping {
+    type Output = Result<(), wgpu::BufferAsyncError>;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        let mut state = self.state();
+        match state.result.take() {
+            Some(result) => Poll::Ready(result),
+            None => {
+                state.waiting = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
     }
 }
 
@@ -1847,6 +1893,51 @@ mod tests {
     use super::*;
     use crate::{crypto, search, tx};
     use secp256k1::{PublicKey, SecretKey};
+
+    // What: the wait for a batch ends, with and without an answer of wgpu.
+    // Why: with a lost GPU wgpu never runs the callback, and the worker then
+    // waited for ever and could not be stopped either.
+    // Look here if: a search hangs after a driver reset.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_batch_that_the_gpu_never_answers_ends_with_an_error() {
+        let read = |mapping: Mapping| {
+            mapping.after_the_wait()?;
+            crate::block_on::block_on(mapping).map_err(|error| error.to_string())
+        };
+        // The callback is still held, as wgpu holds it: nothing will wake.
+        let lost = Mapping::default();
+        let callback = lost.clone();
+        let error = read(lost).unwrap_err();
+        assert!(error.contains("the GPU was lost"), "{error}");
+        drop(callback);
+        let answered = Mapping::default();
+        answered.clone().answer(Ok(()));
+        assert_eq!(read(answered), Ok(()));
+        let failed = Mapping::default();
+        failed.clone().answer(Err(wgpu::BufferAsyncError));
+        assert_eq!(
+            read(failed),
+            Err(wgpu::BufferAsyncError.to_string()),
+            "what wgpu says is passed on"
+        );
+    }
+
+    // What: an answer that comes while somebody waits for it.
+    // Why: in a browser nobody polls, and the answer comes later.
+    // Look here if: the browser miner stops after its first batch.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_answer_that_comes_later_wakes_the_wait() {
+        let mapping = Mapping::default();
+        let callback = mapping.clone();
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            callback.answer(Ok(()));
+        });
+        assert!(crate::block_on::block_on(mapping).is_ok());
+        later.join().unwrap();
+    }
 
     // An explicit serial GPU gate: actual serializer -> GPU signatures/search
     // -> independent CPU signature, complete transaction and digest checks.

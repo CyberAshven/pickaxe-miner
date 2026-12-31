@@ -2940,16 +2940,26 @@ mod tests {
                 )
             })
             .collect();
+        let not_there = |error: &str| {
+            error.contains("no hardware WGPU adapter")
+                || crate::cuda_photon::cuda_unavailable_for_tests(error)
+        };
         let handle = match SearchHandle::start_inner(&devices, 100, control_job(1), false, None) {
             Ok(handle) => handle,
-            Err(error)
-                if error.contains("no hardware WGPU adapter")
-                    || crate::cuda_photon::cuda_unavailable_for_tests(&error) =>
-            {
+            Err(error) if not_there(&error) => {
                 eprintln!("skip multi-GPU search test: {error}");
                 return;
             }
             Err(error) => panic!("multi-GPU search start failed: {error}"),
+        };
+        // A search starts with the GPUs that are there, so on a computer with
+        // fewer than the test asks for only the worker of a missing one says so.
+        let missing = |stats: &SearchStats| {
+            stats
+                .gpus
+                .iter()
+                .filter_map(|gpu| gpu.last_error.clone())
+                .find(|error| not_there(error))
         };
         let every_gpu = |stats: &SearchStats, test: fn(&GpuSearchStats) -> bool| {
             stats.gpus.len() == devices.len() && stats.gpus.iter().all(test)
@@ -2959,11 +2969,16 @@ mod tests {
             Duration::from_secs(120),
             "every GPU mines",
             |stats| {
-                every_gpu(stats, |gpu| {
-                    gpu.candidates > 0 && gpu.status == GpuStatus::Mining
-                })
+                missing(stats).is_some()
+                    || every_gpu(stats, |gpu| {
+                        gpu.candidates > 0 && gpu.status == GpuStatus::Mining
+                    })
             },
         );
+        if let Some(error) = missing(&handle.snapshot()) {
+            eprintln!("skip multi-GPU search test: {error}");
+            return;
+        }
 
         // A job change reaches every GPU, not only the first to answer.
         handle.replace_job(control_job(2)).unwrap();
