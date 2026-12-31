@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug)]
@@ -22,7 +22,8 @@ pub struct Plan {
     /// The operator's name (`--pool-tag`) as given, from which P2Pool writes
     /// the coinbase tag; empty when none.
     pub operator_name: String,
-    pub tokens: Mutex<VecDeque<Vec<u8>>>,
+    /// The tokens in hand and when each came.
+    pub tokens: Mutex<VecDeque<(Instant, Vec<u8>)>>,
     pub consumed: AtomicUsize,
 }
 
@@ -68,7 +69,61 @@ struct Reply {
 /// `http::post_json`).
 pub const PREPARE_DEADLINE: Duration = Duration::from_secs(2);
 
+// Only a new token is sent
+// What: a token that came more than a second ago is dropped, a new one is
+// asked for, and the preparation waits up to a second for it.
+// Why: P2Pool binds a token to the share its chain stood on when it gave it,
+// and refuses it (HTTP 503) once the next share is in, about every ten
+// seconds. Two tokens are kept ahead, so between retries five seconds apart
+// each one sent was ten seconds old, and devices had no work for up to 25 s
+// after a block.
+// Look here if: preparations fail with "anchors differ", or wait for a token.
+/// How old a token may be when it is sent.
+const TOKEN_FRESH: Duration = Duration::from_secs(1);
+/// How long a preparation waits for a new token.
+const TOKEN_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether a token that came at `came` may still be sent at `now`.
+fn is_fresh(came: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(came) <= TOKEN_FRESH
+}
+
+/// P2Pool's reason for a refusal: its first 120 printable ASCII characters.
+fn refusal_reason(body: &[u8]) -> String {
+    body.iter()
+        .filter(|byte| (0x20..0x7f).contains(*byte))
+        .take(120)
+        .map(|byte| char::from(*byte))
+        .collect()
+}
+
 impl Plan {
+    /// The next token to send; every token taken or dropped is counted in
+    /// `consumed`, so the session asks for as many new ones.
+    fn take_token(&self) -> Result<Vec<u8>, String> {
+        let start = Instant::now();
+        loop {
+            {
+                let mut tokens = self
+                    .tokens
+                    .lock()
+                    .map_err(|_| "P2Pool token queue unavailable")?;
+                while let Some((came, token)) = tokens.pop_front() {
+                    // Replenish even if the HTTP helper fails. Otherwise two
+                    // preparation failures would permanently empty the queue.
+                    self.consumed.fetch_add(1, Ordering::Relaxed);
+                    if is_fresh(came, Instant::now()) {
+                        return Ok(token);
+                    }
+                }
+            }
+            if start.elapsed() >= TOKEN_WAIT {
+                return Err("waiting for a P2Pool job token".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Uses an already allocated token. Returned bytes are checked before any
     /// device can hash them; the SV2 pool independently checks PPLNS membership.
     /// `head` is the scriptSig before the coinbase tag (the height push and
@@ -87,15 +142,7 @@ impl Plan {
         node_subversion: &str,
         auxiliary: Option<AuxCommitment>,
     ) -> Result<Prepared, String> {
-        let token = self
-            .tokens
-            .lock()
-            .map_err(|_| "P2Pool token queue unavailable")?
-            .pop_front()
-            .ok_or("waiting for a P2Pool job token")?;
-        // Replenish even if the HTTP helper fails or its anchor is stale.
-        // Otherwise two preparation failures would permanently empty the queue.
-        self.consumed.fetch_add(1, Ordering::Relaxed);
+        let token = self.take_token()?;
         // The merge-mining commitment as P2Pool's MergeMiningCommitment
         // reads it: the root as hashed, the tree height and the salt.
         let aux = auxiliary.unwrap_or(AuxCommitment::EMPTY);
@@ -109,8 +156,15 @@ impl Plan {
             "auxiliary":{"root":aux.root,"height":aux.height,"salt":aux.salt},
         }))
         .map_err(|_| "cannot encode P2Pool preparation")?;
-        let response = super::http::post_json(&self.api, &body, 160_000, PREPARE_DEADLINE)?
-            .ok("P2Pool preparation")?;
+        let response = super::http::post_json(&self.api, &body, 160_000, PREPARE_DEADLINE)?;
+        let reason = refusal_reason(&response.body);
+        let response = response.ok("P2Pool preparation").map_err(|error| {
+            if reason.is_empty() {
+                error
+            } else {
+                format!("{error}: {reason}")
+            }
+        })?;
         let reply: Reply =
             serde_json::from_slice(&response).map_err(|_| "invalid P2Pool preparation response")?;
         validate(reply, &token, height, value, head, &aux)
@@ -294,7 +348,7 @@ mod tests {
             payout: "test".into(),
             share_owner: "owner".into(),
             operator_name: String::new(),
-            tokens: Mutex::new(VecDeque::from([vec![1; 76]])),
+            tokens: Mutex::new(VecDeque::from([(Instant::now(), vec![1; 76])])),
             consumed: AtomicUsize::new(0),
         };
         assert!(plan
@@ -307,6 +361,70 @@ mod tests {
             .unwrap_err()
             .contains("waiting"));
         assert_eq!(plan.consumed.load(Ordering::Relaxed), 1);
+    }
+
+    // What: a token that waited too long is never sent; the preparation asks
+    // for new ones and sends the one that comes.
+    // Why: P2Pool refuses a token once its share chain moved on.
+    // Look here if: TOKEN_FRESH or take_token changes.
+    #[test]
+    fn an_old_token_is_replaced_before_the_request() {
+        use super::fake::{plan, serve, Answer};
+        let (url, requests) = serve(vec![Answer::Valid]);
+        let plan = plan(&url, "owner", 0);
+        let came = Instant::now() - TOKEN_FRESH - Duration::from_millis(500);
+        plan.tokens
+            .lock()
+            .unwrap()
+            .extend([(came, vec![1; 76]), (came, vec![2; 76])]);
+        std::thread::scope(|scope| {
+            let preparing =
+                scope.spawn(|| plan.prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], "", None));
+            // The session: one new token for each one gone.
+            let start = Instant::now();
+            while plan.consumed.load(Ordering::Relaxed) < 2 && start.elapsed() < TOKEN_WAIT {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            plan.tokens
+                .lock()
+                .unwrap()
+                .push_back((Instant::now(), vec![7; 76]));
+            assert_eq!(preparing.join().unwrap().unwrap().token, vec![7; 76]);
+        });
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1["token"], hex::encode([7; 76]));
+        assert_eq!(plan.consumed.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_token_is_fresh_up_to_the_limit_and_not_past_it() {
+        let came = Instant::now();
+        assert!(is_fresh(came, came + TOKEN_FRESH));
+        assert!(!is_fresh(
+            came,
+            came + TOKEN_FRESH + Duration::from_millis(1)
+        ));
+    }
+
+    // Look here if: the dashboard shows a bare "HTTP 503" for a preparation.
+    #[test]
+    fn a_refusal_names_the_reason_the_pool_gave() {
+        let port = super::super::http::tests::serve(vec![
+            b"HTTP/1.1 503 Unavailable\r\nContent-Length: 12\r\n\r\ntips\x1b\ndiffer".to_vec(),
+        ]);
+        let plan = super::fake::plan(&format!("http://127.0.0.1:{port}/jd_prepare"), "owner", 1);
+        assert_eq!(
+            plan.prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], "", None)
+                .unwrap_err(),
+            "P2Pool preparation: HTTP 503: tipsdiffer"
+        );
+    }
+
+    #[test]
+    fn a_long_refusal_is_cut() {
+        assert_eq!(refusal_reason(&[b'a'; 121]).len(), 120);
+        assert_eq!(refusal_reason(&[b'a'; 120]).len(), 120);
     }
 
     // What: a preparation sends schema version 2: the script head, the
@@ -361,7 +479,10 @@ mod tests {
         use super::fake::{plan, serve, Answer};
         let (url, requests) = serve(vec![Answer::Valid]);
         let plan = plan(&url, "owner", 0);
-        plan.tokens.lock().unwrap().push_back(vec![5; 93]);
+        plan.tokens
+            .lock()
+            .unwrap()
+            .push_back((Instant::now(), vec![5; 93]));
         let prepared = plan
             .prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], "", None)
             .unwrap();
@@ -568,7 +689,10 @@ pub(crate) mod fake {
             payout: "payout".into(),
             share_owner: share_owner.to_owned(),
             operator_name: String::new(),
-            tokens: Mutex::new(vec![vec![1; 76]; tokens].into()),
+            // They stay fresh: no session replaces them.
+            tokens: Mutex::new(
+                vec![(Instant::now() + Duration::from_secs(3_600), vec![1; 76]); tokens].into(),
+            ),
             consumed: AtomicUsize::new(0),
         }
     }
