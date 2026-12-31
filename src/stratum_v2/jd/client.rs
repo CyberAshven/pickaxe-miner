@@ -800,7 +800,10 @@ fn uplink(
                 payout: payout.to_owned(),
                 share_owner: share_owner.to_owned(),
                 operator_name: target.operator_name.clone(),
-                tokens: std::sync::Mutex::new(VecDeque::from([first.bytes.clone()])),
+                tokens: std::sync::Mutex::new(VecDeque::from([(
+                    Instant::now(),
+                    first.bytes.clone(),
+                )])),
                 consumed: std::sync::atomic::AtomicUsize::new(0),
             }))
         })
@@ -1037,7 +1040,7 @@ fn uplink(
                         if queued.len() >= TOKENS_AHEAD {
                             return Err("unsolicited P2Pool job tokens".into());
                         }
-                        queued.push_back(token.bytes);
+                        queued.push_back((Instant::now(), token.bytes));
                         continue;
                     }
                     // Under the pool's own outputs a change of
