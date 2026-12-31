@@ -79,7 +79,8 @@ tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 cudarc = { version = "0.19.10", features = ["cuda-12000"] }
-clap = { version = "4.6.7", features = ["derive"] }
+# Its defaults without `color`, which six more crates are for.
+clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 # SIGTERM and SIGHUP take the Ctrl+C path (farm systems and
 # service managers stop miners with them).
 ctrlc = { version = "3.4", features = ["termination"] }
