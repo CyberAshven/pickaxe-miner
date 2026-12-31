@@ -26,9 +26,9 @@ browser-check = ["portable-wgpu"]
 # Stratum V2 for the BCH ASIC server, its firmware adapter and
 # the encrypted link between a GPU coordinator and its rigs. In the default
 # build since #32; the browser and portable builds choose their own features.
-# The server's device monitoring and control (asic-rs) and the
-# runtime it needs come with it.
-stratum-v2 = ["dep:stratum-core", "dep:asic-rs", "dep:tokio"]
+# The server's device monitoring and control (asic-rs), the
+# runtime it needs and P2Pool's own screens come with it.
+stratum-v2 = ["dep:stratum-core", "dep:asic-rs", "dep:tokio", "dep:p2poolv2_tui"]
 # The OpenCL engine for GPUs the other engines cannot drive
 # (older integrated GPUs, older cards, ARM GPUs). The OpenCL library is loaded
 # at runtime, so builds with it run on machines without one.
@@ -91,7 +91,7 @@ crossterm = { version = "0.29", features = ["osc52"] }
 # Without its `client` feature the crate is those views and the API's types
 # only (ratatui and serde): Pickaxe reads the API itself, and none of P2Pool's
 # share chain code comes with it. Pinned to a reviewed commit of P2Pool's main.
-p2poolv2_tui = { version = "0.0.1-alpha", git = "https://github.com/CyberAshven/BitcoinCash-p2poolv2.git", rev = "b896b251207086b45972172185d8736ae4872527", default-features = false }
+p2poolv2_tui = { version = "0.0.1-alpha", git = "https://github.com/CyberAshven/BitcoinCash-p2poolv2.git", rev = "b896b251207086b45972172185d8736ae4872527", default-features = false, optional = true }
 # ELECTRIC: the fee pot's address as a terminal QR code (no image support).
 qrcode = { version = "0.15.0", default-features = false }
 libloading = "0.9"
@@ -107,8 +107,10 @@ sigstore-verify = { version = "0.18.0", default-features = false, features = ["a
 # Device reports and controls for the ASIC server's workers.
 # asic-rs (256 Foundation, Apache-2.0) knows most SHA-256 makes and firmwares;
 # Pickaxe's own CGMiner and Bitaxe code extends it (src/stratum_v2/fleet.rs).
-# All its makes but Elphapex, Goldshell and Volcminer, whose machines mine
-# Scrypt or Blake2b and no Bitcoin Cash.
+# What: its default makes without Elphapex, Goldshell and Volcminer.
+# Why: their machines mine Scrypt or Blake2b and no Bitcoin Cash. This leaves
+# out the code for their firmware; their `makes` crates always come along.
+# Look here if: a newer asic-rs knows another make. It has to be added here.
 asic-rs = { version = "0.9.0", optional = true, default-features = false, features = [
     "core", "antminer", "auradine", "avalonminer", "bitaxe", "braiins", "epic", "forgeaxe", "futurebit",
     "luxminer", "marathon", "nerdaxe", "proto", "sealminer", "vnish", "whatsminer",

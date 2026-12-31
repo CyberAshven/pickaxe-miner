@@ -59,6 +59,9 @@ fn add_code(path: &Path, code: &mut String) {
 }
 
 /// Whether `code` names the crate `name`: `NAME::` or `use NAME`.
+///
+/// Look here if: nothing uses `http` or `capnp` any more and this test does
+/// not say so. Pickaxe has modules of the same names, and they count as well.
 fn names(code: &str, name: &str) -> bool {
     let of_a_word = |letter: char| letter.is_alphanumeric() || letter == '_';
     code.match_indices(name).any(|(at, _)| {
