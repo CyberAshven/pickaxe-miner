@@ -786,7 +786,7 @@ impl Vault {
 
 /// The deployment's vaults in Fulcrum's `blockchain.scripthash.listunspent`
 /// answer (with tokens): outputs of its category with a mutable NFT whose
-/// 16-byte state names one of its threads, one per thread (the highest
+/// 12-byte state names one of its threads, one per thread (the highest
 /// state height wins, should Fulcrum show two).
 pub fn vaults_from_listunspent(
     deployment: &Deployment,
@@ -933,7 +933,8 @@ fn vault_floor(size: usize) -> u64 {
 // The claim builder
 // What: the claim the covenant accepts for `proof` against `vault`, at
 // `fee_rate` satoshis per byte of its size bound (1 to 3) and lock time
-// `locktime` (the coinbase height by default): one input, the vault, with
+// `locktime` (by default the lowest the covenant takes for the coinbase's
+// ticks): one input, the vault, with
 // sequence 0xfffffffe and the unlocking pushes split preimage, payout
 // hash, proof and redeem script; the vault output with the next state, the
 // tokens less the reward and the satoshis less the fee and 800 per share
@@ -3003,11 +3004,11 @@ pub(crate) mod tests {
     const FIRST_CLAIM: &str = include_str!("test_data/tsafa-chipnet-first-claim.json");
 
     // A claim that is on the chain
-    // What: from the vault, and the proof, recipients and split of the
-    // claim that P2Pool's claimer sent and Knuth and BCHN accepted, Pickaxe
-    // builds the same transaction, byte for byte. The target eases with
-    // every block and the winning leaf still held that of height 398,153
-    // (1d00f9af), so it is harder than the claim target of the win's own
+    // What: from the vault, and the proof, recipients, split and leaf target
+    // of the claim that P2Pool's claimer sent and Knuth and BCHN accepted,
+    // Pickaxe builds the same transaction, byte for byte. The target eases
+    // with every block and the winning leaf still held that of height
+    // 398,153, so it is harder than the claim target of the win's own
     // height, 398,155 (1d00faa5).
     // Look here if: build_claim or check_claim disagrees with the chain.
     #[test]
@@ -3045,6 +3046,9 @@ pub(crate) mod tests {
         let [preimage, _, leaf_bits, proof, _] = pushes.as_slice() else {
             panic!("a claim's unlocking bytecode holds five pushes");
         };
+        let leaf_target = tick_delta(MiningNetwork::Chipnet, 398_126, 398_153)
+            .and_then(|ticks| claim_target_bits(0x1d00_ffff, ticks, 4));
+        assert_eq!(leaf_target, Some(0x1d00_f9af));
         assert_eq!(leaf_bits.as_slice(), 0x1d00_f9af_u32.to_le_bytes());
         let split = Split::parse(preimage).unwrap();
         assert_eq!(
@@ -3057,16 +3061,9 @@ pub(crate) mod tests {
             donation: Some(tx.outputs[2].locking.clone()),
             fee: Some(tx.outputs[3].locking.clone()),
         };
-        let claim = build_claim_with_leaf_target(
-            &deployment,
-            &vault,
-            proof,
-            &terms,
-            Some(0x1d00_f9af),
-            1,
-            None,
-        )
-        .unwrap();
+        let claim =
+            build_claim_with_leaf_target(&deployment, &vault, proof, &terms, leaf_target, 1, None)
+                .unwrap();
         assert_eq!(claim.plan.height, 398_155);
         assert_eq!(claim.plan.next_target_bits, 0x1d00_faa5);
         assert_eq!(claim.plan.locktime, 339_021);

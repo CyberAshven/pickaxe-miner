@@ -941,8 +941,8 @@ Every claim the builder makes passes it before it is broadcast.
 - The deployment of 2026-12-31 on Chipnet (genesis `134a4d7f…b7b9`,
   category `6945227c…a783`) uses this covenant. P2Pool's claimer built its
   first claim (`a85e6e7a…e5a8`, height 398,211), and BCHN and Knuth
-  accepted it. From the vault, proof, recipients and split of that claim in
-  `test_data/tsafa-chipnet-first-claim.json`,
+  accepted it. From the vault, proof, recipients, split and leaf target of
+  that claim in `test_data/tsafa-chipnet-first-claim.json`,
   `safa_auxpow::tests::the_first_claim_on_chipnet_is_rebuilt_byte_for_byte`
   builds the same 2,357 bytes.
 - The 2026-10-29 market deployment on Chipnet (genesis `8c5ecd6d…c471`,
