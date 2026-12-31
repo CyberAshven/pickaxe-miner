@@ -6,6 +6,8 @@ pub mod backend;
 pub mod backend_kind;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod benchmark;
+#[cfg(all(any(feature = "portable-wgpu", test), not(target_arch = "wasm32")))]
+mod block_on;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod child_process;
 #[cfg(not(target_arch = "wasm32"))]
