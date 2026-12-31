@@ -938,12 +938,19 @@ Every claim the builder makes passes it before it is broadcast.
   Pickaxe's hex. Once P2Pool's hex for them is in
   `test_data/tsafa-chipnet-claim.json`, the test compares the two byte for
   byte.
+- The deployment of 2026-12-31 on Chipnet (genesis `134a4d7f…b7b9`,
+  category `6945227c…a783`) uses this covenant. P2Pool's claimer built its
+  first claim (`a85e6e7a…e5a8`, height 398,211), and BCHN and Knuth
+  accepted it. From the vault, proof, recipients, split and leaf target of
+  that claim in `test_data/tsafa-chipnet-first-claim.json`,
+  `safa_auxpow::tests::the_first_claim_on_chipnet_is_rebuilt_byte_for_byte`
+  builds the same 2,357 bytes.
 - The 2026-10-29 market deployment on Chipnet (genesis `8c5ecd6d…c471`,
   category `1e642d4e…00fe`) is retired after CHIP-2025-03's one-minute
   switch. Its first confirmed claim (`e30dc911…a47f`, height 330,017) stays
-  pinned in `test_data/tsafa-chipnet-confirmed-claim.json` as a historical
-  record, and `safa_auxpow::tests::the_first_confirmed_chipnet_claim_is_rebuilt_byte_for_byte`
-  checks that the loader refuses its `virtual_sats` deployment file.
+  in `test_data/tsafa-chipnet-confirmed-claim.json` as a historical record,
+  and `safa_auxpow::tests::the_retired_market_deployment_is_refused` checks
+  that the loader refuses its `virtual_sats` deployment file.
 
 ## What Pickaxe does today
 
@@ -981,8 +988,8 @@ Every claim the builder makes passes it before it is broadcast.
   covenant's rules in Rust, not through a BCH 2026 VM. Cross-checks run the
   exported fixture claim through P2Pool's `cargo safa claim` (libauth-rs
   BCH 2026 VM) and pin its exact txid and hex (see Cross-checks with BCH
-  P2Pool). The new SplitCap-ASERT deployment has not been funded or claimed
-  on Chipnet yet.
+  P2Pool). Pickaxe rebuilds the first claim of the SplitCap-ASERT deployment
+  on Chipnet, but has not yet mined and sent one of its own there.
 - **BCH P2Pool** building output 0 in this format, so Pickaxe can merge-mine
   there.
 - **Disclosure at remote pools:** the adapter asks only its own server for
