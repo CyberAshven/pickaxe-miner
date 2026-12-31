@@ -19,7 +19,9 @@ Daily scans check both `master` and `dev`, including newly disclosed advisories
 when no code has changed. Dependabot proposes weekly Cargo and GitHub Actions
 updates into `dev`; reviews and CI are still required. Security-update PRs target
 GitHub's default branch (`master`); bring merged fixes back into `dev` too.
-No dependency updates are automatically merged.
+No dependency updates are automatically merged. A routine update is proposed
+when the release is seven days old (`cooldown`), because most bad releases are
+found in their first days. Security updates do not wait.
 
 GitHub activates schedules and reads `.github/dependabot.yml` from the default
 branch. These automations become active after this configuration is reviewed,
