@@ -3547,13 +3547,13 @@ mod retry_tests {
             if case == 4 {
                 offered.cohort = 2;
             }
-            let started = Instant::now();
             offer(&shared, Some(&uplink), &mut offered, 2, 2, next, true);
             settle(&shared, &uplink, &mut offered);
+            let failed = Instant::now();
             assert!(
                 offered
                     .retry
-                    .is_some_and(|at| at <= started + Duration::from_secs(1)),
+                    .is_some_and(|at| at <= failed + Duration::from_secs(1)),
                 "a failed preparation is retried within a second"
             );
             assert!(shared.hold.lock().unwrap().is_some());
@@ -4017,11 +4017,12 @@ mod p2pool_tests {
         let plan = p2pool_plan(1, &url, "owner", 0);
         let (uplink, _events) = handle(Some(plan.clone()));
         let (shared, _woken) = shared(&dir);
+        let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
         let mut offered = Offered {
             failures: 6,
+            failed_on: Some((template.previous_hash, template.bits)),
             ..Offered::default()
         };
-        let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
         let start = Instant::now();
         let mut due = true;
         let mut given = false;
