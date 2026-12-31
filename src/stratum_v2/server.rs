@@ -1761,8 +1761,8 @@ const JOB_LEASE: Duration = Duration::from_secs(30);
 // publication) in `finish_preparations`. One preparation runs at a time; a
 // newer offer waits for it, replacing an older waiting one, and a result
 // on another parent than the one waiting is dropped. A personal preparation
-// that fails is offered again after 0.25, 0.5, 0.5, 1, 2, then every 5 s, and devices
-// wait for it connected for the first failed offer's lease; a donation
+// that fails is offered again after 0.25, 0.5, 0.5, 1, 2, then every 5 s (always
+// 0.25 s when only a new token was missing), and devices wait for it connected for the first failed offer's lease; a donation
 // preparation that fails publishes the miner's own job alone.
 // Why: blocks found by devices waited behind the helper's HTTP calls on
 // the node thread, a failed preparation was retried only at the next
@@ -1936,11 +1936,19 @@ fn finish_offer(shared: &Shared, uplink: &UplinkHandle, offered: &mut Offered, p
         return;
     }
     if let Err(error) = personal {
+        // A missing token is no failure of the helper. The next try has to
+        // come while the token on its way is still new, however many failures
+        // came before.
+        let failures = (error == crate::p2pool::jd::NO_TOKEN).then_some(offered.failures);
         if let Ok(mut summary) = uplink.status.summary.lock() {
             summary.state = "preparing";
             summary.last_error = Some(error);
         }
         failed_preparation(shared, offered, &template, plan, valid_until);
+        if let Some(failures) = failures {
+            offered.failures = failures;
+            offered.retry = Some(Instant::now() + prepare_retry(1));
+        }
         return;
     }
     let own = match (own, donation) {
@@ -3995,6 +4003,57 @@ mod p2pool_tests {
             waits,
             [250, 500, 500, 1000, 2000, 5000, 5000].map(Duration::from_millis)
         );
+    }
+
+    // What: after many failures, a pool that takes longer than a second to
+    // give a token still gets its token used: the offer goes out again while
+    // the token is new, and the wait for it counts as no failure.
+    // Why: with a retry only every five seconds each token was too old again.
+    // Look here if: TOKEN_FRESH, TOKEN_WAIT or finish_offer changes.
+    #[test]
+    fn a_token_that_comes_late_is_used_while_it_is_new() {
+        let dir = TestDirectory::new();
+        let (url, _requests) = serve(vec![Answer::Valid]);
+        let plan = p2pool_plan(1, &url, "owner", 0);
+        let (uplink, _events) = handle(Some(plan.clone()));
+        let (shared, _woken) = shared(&dir);
+        let mut offered = Offered {
+            failures: 6,
+            ..Offered::default()
+        };
+        let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        let start = Instant::now();
+        let mut due = true;
+        let mut given = false;
+        while shared.job.read().unwrap().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "the token must be used"
+            );
+            if due {
+                offer(
+                    &shared,
+                    Some(&uplink),
+                    &mut offered,
+                    1,
+                    0,
+                    template.clone(),
+                    true,
+                );
+            }
+            if !given && start.elapsed() > Duration::from_millis(1_150) {
+                assert_eq!(offered.failures, 6);
+                let tokens = &plan.p2pool.as_ref().unwrap().tokens;
+                tokens
+                    .lock()
+                    .unwrap()
+                    .push_back((Instant::now(), vec![1; 76]));
+                given = true;
+            }
+            thread::sleep(Duration::from_millis(10));
+            due = finish_preparations(&shared, &uplink, &mut offered, Instant::now());
+        }
+        assert!(given);
     }
 
     // What: a P2Pool job carries the scriptSig the helper answered, the

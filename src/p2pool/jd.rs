@@ -80,6 +80,9 @@ pub const PREPARE_DEADLINE: Duration = Duration::from_secs(2);
 // Look here if: preparations fail with "anchors differ", or wait for a token.
 /// How old a token may be when it is sent.
 const TOKEN_FRESH: Duration = Duration::from_secs(1);
+/// Why a preparation ended when no new token came in time. The offer goes out
+/// again at once then, see `failed_preparation` in the server.
+pub const NO_TOKEN: &str = "waiting for a P2Pool job token";
 /// How long a preparation waits for a new token.
 const TOKEN_WAIT: Duration = Duration::from_secs(1);
 
@@ -118,7 +121,7 @@ impl Plan {
                 }
             }
             if start.elapsed() >= TOKEN_WAIT {
-                return Err("waiting for a P2Pool job token".into());
+                return Err(NO_TOKEN.into());
             }
             std::thread::sleep(Duration::from_millis(5));
         }

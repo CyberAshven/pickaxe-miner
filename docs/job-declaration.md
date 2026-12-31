@@ -353,6 +353,11 @@ counts as the overview line below.
   character boundary. A BCH P2Pool pool writes its coinbase tag from them
   after the script head, and the jobs carry the scriptSig it answers; a
   Pickaxe pool writes none.
+- P2Pool ties a job token to the share its chain stood on, about ten seconds.
+  A P2Pool preparation therefore sends only a token that came within the last
+  second. It drops older ones, asks for new ones and waits up to a second. When
+  none comes in that time, it tries again after a quarter of a second. A refresh
+  so takes about three tokens from the pool.
 - A refusal for a race at a new block (`stale-chain-tip`) only drops that
   template. The fourth other refusal in a row on one parent, a refused custom
   job, 5 rejected shares among the last 20 sent (not counting races at a new
