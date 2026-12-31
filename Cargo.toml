@@ -17,7 +17,7 @@ tail-grind = []
 rust-t2 = ["tail-grind"]
 # GPU V-coordinate diagnostic only; live mining keeps the reward at 700 sats.
 tail-value-grind = ["tail-grind"]
-portable-wgpu = ["dep:pollster", "dep:wgpu", "shared-rust-t2"]
+portable-wgpu = ["dep:wgpu", "shared-rust-t2"]
 # Internal compiler selection: portable builds import the native Rust hot path.
 shared-rust-t2 = []
 # Development-only browser export that checks the portable
@@ -26,9 +26,9 @@ browser-check = ["portable-wgpu"]
 # Stratum V2 for the BCH ASIC server, its firmware adapter and
 # the encrypted link between a GPU coordinator and its rigs. In the default
 # build since #32; the browser and portable builds choose their own features.
-# The server's device monitoring and control (asic-rs) and the
-# runtime it needs come with it.
-stratum-v2 = ["dep:stratum-core", "dep:asic-rs", "dep:tokio"]
+# The server's device monitoring and control (asic-rs), the
+# runtime it needs and P2Pool's own screens come with it.
+stratum-v2 = ["dep:stratum-core", "dep:asic-rs", "dep:tokio", "dep:p2poolv2_tui"]
 # The OpenCL engine for GPUs the other engines cannot drive
 # (older integrated GPUs, older cards, ARM GPUs). The OpenCL library is loaded
 # at runtime, so builds with it run on machines without one.
@@ -44,7 +44,7 @@ gui-preview = ["gui", "dep:egui_kittest", "dep:image"]
 # beside JSON-RPC (src/node/interface.rs). Builds without them still mine
 # through the node's JSON-RPC.
 node-grpc = ["dep:tonic", "dep:tonic-prost", "dep:prost", "dep:http", "dep:tokio", "dep:tokio-rustls", "dep:hyper-util", "dep:tower"]
-node-capnp = ["dep:capnp", "dep:capnp-rpc", "dep:futures", "dep:tokio", "dep:tokio-util"]
+node-capnp = ["dep:capnp", "dep:capnp-rpc", "dep:tokio", "dep:tokio-util"]
 
 [dependencies]
 sha2 = "0.11"
@@ -79,7 +79,8 @@ tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 cudarc = { version = "0.19.10", features = ["cuda-12000"] }
-clap = { version = "4.6.7", features = ["derive"] }
+# Its defaults without `color`, which six more crates are for.
+clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 # SIGTERM and SIGHUP take the Ctrl+C path (farm systems and
 # service managers stop miners with them).
 ctrlc = { version = "3.4", features = ["termination"] }
@@ -90,7 +91,7 @@ crossterm = { version = "0.29", features = ["osc52"] }
 # Without its `client` feature the crate is those views and the API's types
 # only (ratatui and serde): Pickaxe reads the API itself, and none of P2Pool's
 # share chain code comes with it. Pinned to a reviewed commit of P2Pool's main.
-p2poolv2_tui = { version = "0.0.1-alpha", git = "https://github.com/CyberAshven/BitcoinCash-p2poolv2.git", rev = "b896b251207086b45972172185d8736ae4872527", default-features = false }
+p2poolv2_tui = { version = "0.0.1-alpha", git = "https://github.com/CyberAshven/BitcoinCash-p2poolv2.git", rev = "b896b251207086b45972172185d8736ae4872527", default-features = false, optional = true }
 # ELECTRIC: the fee pot's address as a terminal QR code (no image support).
 qrcode = { version = "0.15.0", default-features = false }
 libloading = "0.9"
@@ -103,11 +104,17 @@ minisign-verify = "0.3.0"
 # (offline, no TUF network call or Tokio runtime; reuses aws-lc-rs and
 # rustls-webpki).
 sigstore-verify = { version = "0.18.0", default-features = false, features = ["aws-lc-rs"] }
-pollster = { version = "1.0", optional = true }
 # Device reports and controls for the ASIC server's workers.
 # asic-rs (256 Foundation, Apache-2.0) knows most SHA-256 makes and firmwares;
 # Pickaxe's own CGMiner and Bitaxe code extends it (src/stratum_v2/fleet.rs).
-asic-rs = { version = "0.9.0", optional = true }
+# What: its default makes without Elphapex, Goldshell and Volcminer.
+# Why: their machines mine Scrypt or Blake2b and no Bitcoin Cash. This leaves
+# out the code for their firmware; their `makes` crates always come along.
+# Look here if: a newer asic-rs knows another make. It has to be added here.
+asic-rs = { version = "0.9.0", optional = true, default-features = false, features = [
+    "core", "antminer", "auradine", "avalonminer", "bitaxe", "braiins", "epic", "forgeaxe", "futurebit",
+    "luxminer", "marathon", "nerdaxe", "proto", "sealminer", "vnish", "whatsminer",
+] }
 tokio = { version = "1.50", optional = true, features = ["net", "rt", "rt-multi-thread", "sync", "time"] }
 # A node's gRPC: tonic's client only (no server, no TLS of its own; TLS is
 # Pickaxe's rustls with the node's pinned certificate, src/tls.rs). Messages
@@ -123,7 +130,6 @@ tower = { version = "0.5.3", optional = true, default-features = false, features
 # in src/node/capnp/).
 capnp = { version = "0.28.4", optional = true }
 capnp-rpc = { version = "0.28.3", optional = true }
-futures = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 tokio-util = { version = "0.7", optional = true, features = ["compat"] }
 # bchd's rpc.cert (PEM) for its pinned certificate (src/node/bchd.rs).
 # 0.23 turns on `simd-unsafe` by default; decoding one PEM certificate does

@@ -121,7 +121,7 @@ impl Engine {
             BackendKind::Cuda => Cuda::new(gpu.index as usize).map(Self::Cuda),
             #[cfg(feature = "portable-wgpu")]
             BackendKind::Wgpu => {
-                pollster::block_on(Portable::new(gpu.index as usize)).map(Self::Wgpu)
+                crate::block_on::block_on(Portable::new(gpu.index as usize)).map(Self::Wgpu)
             }
             _ => Err("ELECTRIC needs a CUDA or portable wgpu build".into()),
         }
@@ -517,7 +517,7 @@ mod tests {
     #[ignore = "serial GPU test; stop live miners first"]
     fn electric_portable_matches_independent_hashes_if_wgpu_present() {
         oracle(&mut Engine::Wgpu(
-            pollster::block_on(Portable::new(0)).unwrap(),
+            crate::block_on::block_on(Portable::new(0)).unwrap(),
         ));
     }
 }

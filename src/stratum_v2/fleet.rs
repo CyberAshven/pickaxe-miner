@@ -242,9 +242,9 @@ impl Fleet {
     // at start, and a login entered on the Device panel is used at once and
     // saved once the device accepts it. Identification uses the login: for
     // the firmware it was saved for, or for any firmware while it has none.
-    // Why: stock Antminer, Elphapex, VolcMiner and SealMiner log in even to
-    // be identified, so a changed password left them unidentified; others
-    // refuse actions without the owner's login.
+    // Why: stock Antminer and SealMiner log in even to be identified, so a
+    // changed password left them unidentified; others refuse actions without
+    // the owner's login.
     // Look here if: a device with a changed password stays unidentified, or
     // a login is used for another device.
     /// Loads the saved device logins beside this config.
@@ -627,14 +627,7 @@ pub struct DevicePools {
 
 /// Firmwares whose pool settings asic-rs reads with their passwords; the
 /// others come back with password "x".
-const KEEPS_POOL_PASSWORDS: [&str; 6] = [
-    "AntMiner Stock",
-    "LuxOS",
-    "Marathon",
-    "Elphapex Stock",
-    "VolcMiner Stock",
-    "SealMiner Stock",
-];
+const KEEPS_POOL_PASSWORDS: [&str; 4] = ["AntMiner Stock", "LuxOS", "Marathon", "SealMiner Stock"];
 
 /// The fan percentages a device accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -801,9 +794,7 @@ pub enum LoginShape {
 pub fn login_shape(firmware: Option<&str>) -> LoginShape {
     match firmware {
         None => LoginShape::UserAndPassword("root"),
-        Some("AntMiner Stock" | "Elphapex Stock" | "VolcMiner Stock" | "Marathon" | "Braiins") => {
-            LoginShape::UserAndPassword("root")
-        }
+        Some("AntMiner Stock" | "Marathon" | "Braiins") => LoginShape::UserAndPassword("root"),
         Some("Auradine Stock") => LoginShape::UserAndPassword("admin"),
         Some("SealMiner Stock") => LoginShape::UserAndPassword("seal"),
         Some("FutureBit Stock") => LoginShape::UserAndPassword("futurebit"),
@@ -817,12 +808,7 @@ pub fn login_shape(firmware: Option<&str>) -> LoginShape {
 
 /// Firmwares asic-rs identifies only after logging in: a device that
 /// identifies as one with a login entered has accepted that login.
-pub const IDENTIFIES_WITH_LOGIN: [&str; 4] = [
-    "AntMiner Stock",
-    "Elphapex Stock",
-    "VolcMiner Stock",
-    "SealMiner Stock",
-];
+pub const IDENTIFIES_WITH_LOGIN: [&str; 2] = ["AntMiner Stock", "SealMiner Stock"];
 
 /// Pickaxe's own API for a device's fan and power, if any.
 fn own_api(miner: &dyn Miner) -> Option<OwnApi> {

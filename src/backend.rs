@@ -426,7 +426,7 @@ fn list_wgpu_devices() -> Result<Vec<GpuDevice>, String> {
     let instance = wgpu::Instance::new(crate::wgpu_photon::production_instance_descriptor(
         backends,
     )?);
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let adapters = crate::block_on::block_on(instance.enumerate_adapters(backends));
     let mut out = Vec::new();
 
     for adapter in adapters {

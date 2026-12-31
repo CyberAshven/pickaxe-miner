@@ -41,8 +41,15 @@ mining OSes, and a Docker image ([README](README.md), [guide](docs/guide.md)).
 - **Third-party code.** Study other miners and libraries, but write our own
   code. Don't run their binaries. P2Pool v2 is a separate upstream that
   Pickaxe installs and runs; don't change it from here.
-- **Dependencies**: move to the newest releases (`--locked` builds, the
-  `deny.toml` policy).
+- **Dependencies**: few, and those in their newest releases (`--locked`
+  builds, the `deny.toml` policy). Before a crate comes in, look at the
+  standard library, then at the crates `Cargo.lock` already has, then at a
+  small piece of our own code with tests, as `src/block_on.rs` is.
+  Cryptography, TLS, consensus rules and databases stay with well-kept
+  crates. Take a crate without the features Pickaxe does not use. The pull
+  request says why it is needed and how many crates it brings along
+  (`cargo tree`). A crate leaves in the change that stops using it;
+  `tests/dependencies.rs` finds one that was left behind.
 - **Comments** on anything non-obvious use the project's block: `What:`,
   `Why:`, `Look here if:`.
 - **Before every push**, all must pass:

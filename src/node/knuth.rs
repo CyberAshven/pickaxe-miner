@@ -298,19 +298,7 @@ mod tests {
     }
 
     fn run<T>(future: impl std::future::Future<Output = T>) -> T {
-        pollster_block_on(future)
-    }
-
-    /// A minimal executor: the fake never waits.
-    fn pollster_block_on<T>(future: impl std::future::Future<Output = T>) -> T {
-        use std::task::{Context, Poll, Waker};
-        let mut future = std::pin::pin!(future);
-        let mut context = Context::from_waker(Waker::noop());
-        loop {
-            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-                return value;
-            }
-        }
+        crate::block_on::block_on(future)
     }
 
     #[test]

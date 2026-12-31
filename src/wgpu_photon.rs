@@ -717,7 +717,7 @@ impl WgpuPhotonEngine {
         winner_cap: u32,
     ) -> Result<Self, String> {
         let table = m29_table::load_or_generate_m29_g16()?;
-        pollster::block_on(Self::new_async(
+        crate::block_on::block_on(Self::new_async(
             device_ordinal,
             max_candidates,
             winner_cap,
@@ -1341,7 +1341,7 @@ impl WgpuPhotonEngine {
         nonce_base: u32,
         candidate_count: u32,
     ) -> Result<PhotonCudaBatchResult, String> {
-        pollster::block_on(self.search_batch_async(nonce_base, candidate_count))
+        crate::block_on::block_on(self.search_batch_async(nonce_base, candidate_count))
     }
 
     pub async fn search_batch_async(
@@ -1858,7 +1858,7 @@ mod tests {
             .parse()
             .unwrap_or(0);
         let mut engine = WgpuPhotonEngine::new(ordinal, 4096, 4096).unwrap();
-        let checked = pollster::block_on(verify_t2_against_cpu(&mut engine)).unwrap();
+        let checked = crate::block_on::block_on(verify_t2_against_cpu(&mut engine)).unwrap();
         eprintln!(
             "T2 independent candidate checks={checked}; adapter={}",
             engine._adapter_name
@@ -2164,7 +2164,7 @@ mod tests {
             [PortableStages::Wgsl, PortableStages::Rust]
         };
         let mut engines = order.map(|stages| {
-            pollster::block_on(WgpuPhotonEngine::new_async(
+            crate::block_on::block_on(WgpuPhotonEngine::new_async(
                 0,
                 WGPU_T2_MAX_BATCH,
                 8,

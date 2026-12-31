@@ -1,11 +1,15 @@
 version: 2
 updates:
-  # Routine changes enter the alpha/testing branch for review.
+  # Routine changes enter the alpha/testing branch for review. A release is
+  # proposed when it is seven days old: most bad ones are found before that.
+  # Security updates do not wait.
   - package-ecosystem: cargo
     directory: "/"
     target-branch: dev
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     groups:
       compatible-rust-updates:
@@ -15,6 +19,8 @@ updates:
     target-branch: dev
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     groups:
       compatible-rust-updates:
@@ -28,6 +34,8 @@ updates:
     target-branch: dev
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 3
   # Security update PRs use GitHub's default branch; no routine duplicates.
   - package-ecosystem: cargo
