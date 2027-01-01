@@ -23,6 +23,7 @@
 use super::super::{
     channel::MAX_ACTIVE_JOBS,
     chunks::{self, Sequences},
+    coinbase_limit,
     extensions::{
         ungranted, ExtensionMessage, NewExtendedMiningJobCoinbaseSuffix, RequestExtensions,
         RequestExtensionsSuccess, LARGE_TEMPLATES, MERGE_DISCLOSURE, NEGOTIATION,
@@ -194,6 +195,9 @@ struct Relayed {
     /// Pickaxe's donation channel, whose work is the connection's own
     /// donation. It gets no donation lane.
     pays_donation: bool,
+    /// The longest coinbase the channel's login names; the donation lane's
+    /// jobs go to the same device, so its login names it too.
+    coinbase: Option<u32>,
     on_donation: bool,
     allocation: WorkAllocation,
     /// The device's job ids: lane (true: donation), the pool's job id and
@@ -953,6 +957,10 @@ impl Relay {
         };
         let open = relayed.open;
         let size = relayed.extranonce;
+        let named = relayed
+            .coinbase
+            .and_then(|bytes| coinbase_limit::naming(identity, bytes));
+        let identity = named.as_deref().unwrap_or(identity);
         let request_id = self.request_id();
         self.requests.insert(
             request_id,
@@ -1214,6 +1222,7 @@ impl Relay {
                     Some(Request::Device {
                         id,
                         name,
+                        identity,
                         pays_donation,
                         open,
                         ..
@@ -1249,6 +1258,7 @@ impl Relay {
                                 personal: lane,
                                 donation: Slot::Off,
                                 pays_donation,
+                                coinbase: coinbase_limit::named(&identity).ok().flatten(),
                                 on_donation: false,
                                 allocation: WorkAllocation::new(rand::random()),
                                 jobs: BTreeMap::new(),
@@ -1688,6 +1698,8 @@ pub(super) fn refusal_code(reason: &str) -> &'static str {
         "p2pkh-payout-required"
     } else if reason.starts_with("p2p=") {
         "invalid-share-address"
+    } else if reason == coinbase_limit::OPTION_ERROR {
+        "invalid-max-coinbase"
     } else {
         "unknown-user"
     }
@@ -2580,6 +2592,45 @@ mod tests {
         assert!(down.is_empty());
         assert_eq!(closes(up), vec![9, 13, 14]);
         assert!(relay.pool_frame(job(14, 5, &[1; 8]), T).unwrap().is_empty());
+    }
+
+    // A length P2Pool cannot use is refused with P2Pool's own code.
+    #[test]
+    fn a_login_with_an_unusable_coinbase_length_is_refused_as_p2pool_does() {
+        let logins = MinerLogins {
+            network: NETWORK,
+            p2pool: true,
+        };
+        let refused = |login: String| miner_login(logins, &login).unwrap_err();
+        let length = refused(format!("{},max-coinbase=499", miner(1)));
+        assert_eq!(refusal_code(&length), "invalid-max-coinbase");
+        let donation = refused(format!("{},donation=0.25", miner(1)));
+        assert_eq!(refusal_code(&donation), "invalid-donation");
+    }
+
+    // The donation's jobs go to the same device, on either of the
+    // donation's identities; a login without a length adds none.
+    #[test]
+    fn the_donation_lane_names_the_length_the_devices_login_does() {
+        let address = crate::donation::bch::address(NETWORK);
+        for (typed, named) in [
+            (",max-coinbase=900", ",max-coinbase=900"),
+            (",Max-Coinbase=900;donation=2", ",max-coinbase=900"),
+            ("", ""),
+        ] {
+            let mut relay = relay("100");
+            open_device(&mut relay, 7, &format!("{}{typed}", miner(2)), 5);
+            let (up, _) = split(relay.tick(Instant::now()).unwrap());
+            let (request, identity, _) = opened(up.into_iter().next().unwrap());
+            assert_eq!(identity, format!("{}{named}", share_identity(address)));
+            let refused = frame(Mining::OpenMiningChannelError(OpenMiningChannelError {
+                request_id: request,
+                error_code: "invalid-share-address".try_into().unwrap(),
+            }));
+            let (up, _) = split(relay.pool_frame(refused, T).unwrap());
+            let (_, identity, _) = opened(up.into_iter().next().unwrap());
+            assert_eq!(identity, format!("{address}{named}"));
+        }
     }
 
     // One donation, the higher rate, at the door
