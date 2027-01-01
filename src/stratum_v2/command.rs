@@ -1700,6 +1700,8 @@ fn pool_upstreams(
             if user.is_empty() || user.len() > 255 || user.chars().any(char::is_control) {
                 return Err("--upstream-user must be 1 to 255 printable characters".into());
             }
+            super::coinbase_limit::named(user)
+                .map_err(|error| format!("--upstream-user: {error}"))?;
             user.to_owned()
         }
         None => {
@@ -5332,6 +5334,14 @@ mod tests {
         assert!(one("pool.example", &key, None).is_err());
         assert!(one("pool.example:3336", "not-a-key", None).is_err());
         assert!(one("pool.example:3336", &key, Some("a\nb")).is_err());
+        assert!(one("pool.example:3336", &key, Some("a,max-coinbase=500")).is_ok());
+        assert_eq!(
+            one("pool.example:3336", &key, Some("a,max-coinbase=499")).err(),
+            Some(format!(
+                "--upstream-user: {}",
+                super::super::coinbase_limit::OPTION_ERROR
+            ))
+        );
         let mut wrong_version = vec![2, 0];
         wrong_version.extend([7u8; 32]);
         let wrong = stratum_core::bitcoin::base58::encode_check(&wrong_version);

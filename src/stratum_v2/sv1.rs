@@ -120,6 +120,12 @@ const DONATION_REQUEST: u32 = 2;
 /// The request ID that opens the device's channel once more, naming how long
 /// a coinbase the device reads.
 const LIMIT_REQUEST: u32 = 3;
+/// What the workers page says when the pool refuses that channel, or opens
+/// one that cannot carry a device.
+const LIMIT_UNUSABLE: &str = "the pool did not take the device's coinbase length";
+/// How long the device waits for the answer to it before it mines on its
+/// first channel meanwhile. A P2Pool node answers at once.
+const LIMIT_WAIT: Duration = Duration::from_secs(3);
 
 /// Where the BCH donation's work goes at a remote pool: a second channel at
 /// the same pool under the donation address, for the donation's share of
@@ -842,16 +848,18 @@ fn open(upstream: &Upstream) -> Result<Opened, String> {
     };
     let opened: OpenExtendedMiningChannelSuccess =
         binary_sv2::from_bytes(reply.payload()).map_err(|_| "invalid channel reply")?;
-    let p2pool = (upstream.remote && identity.contains(",p2p=")).then(|| identity.clone());
     let donation = upstream
         .donation
         .as_ref()
         .map(|route| donation_route(route, upstream, &identity, zero));
+    let mut bridge = Bridge::new(opened, upstream.remote, donation, upstream.start_difficulty)?
+        .with_fixed_version(upstream.fixed_version)
+        .with_extensions(extensions);
+    if upstream.remote {
+        bridge = bridge.opened_under(identity)?;
+    }
     Ok(Opened {
-        bridge: Bridge::new(opened, upstream.remote, donation, upstream.start_difficulty)?
-            .with_fixed_version(upstream.fixed_version)
-            .with_extensions(extensions)
-            .at_p2pool(p2pool),
+        bridge,
         send,
         receive,
         local,
@@ -1088,10 +1096,6 @@ fn serve_session(
         mut bridge,
         ..
     } = opened;
-    bridge.model = stats
-        .lock()
-        .ok()
-        .and_then(|stats| stats.device_stats.known_model(device, Instant::now()));
     // The peer, captured while the socket is still a TcpStream: a failed
     // request below names who it came from.
     let peer = stream
@@ -1109,7 +1113,10 @@ fn serve_session(
             send.set_limits(Limits::JD);
             receive.set_limits(Limits::JD);
         }
-        if !bridge.ready() && started.elapsed() >= DEADLINE {
+        for message in bridge.limit_overdue(Instant::now())? {
+            downstream.write(&message)?;
+        }
+        if bridge.setup_overdue(started.elapsed()) {
             return Err("SV1 setup timed out".into());
         }
         // Back to the preferred source
@@ -1247,7 +1254,7 @@ fn serve_session(
         for message in bridge.tick(Instant::now())? {
             downstream.write(&message)?;
         }
-        if let Some(issue) = bridge.donation_issue.take() {
+        if let Some(issue) = bridge.adapter_issue.take() {
             if let Ok(mut stats) = stats.lock() {
                 stats.device_stats.note_adapter(device, issue);
             }
@@ -1428,8 +1435,12 @@ enum Donation {
 // connected, under one identity for every device, it opens once more after
 // the device has given its name and login, and the first channel closes. The
 // device gets its first job after that. A node that refuses the option keeps
-// the device on a channel without it, as before; one from before the option
-// ignores it.
+// the device on its first channel, and the workers page says so; a node from
+// before the option ignores it. While a node does not answer, the device
+// mines on its first channel from the fourth second on; the donation's
+// channel waits, as its jobs would not be held to the length either. When the
+// answer then comes, a share or two of the old channel can be refused: each
+// channel counts its jobs from 1.
 // Why: P2Pool pays its miners in the coinbase, and a device that cannot read
 // a long one mines on for nothing without an error. The first channel still
 // opens at once, because its refusal is what sends a device to the next pool.
@@ -1442,10 +1453,13 @@ enum Limit {
     /// Until the device has given its name and login: the identity its
     /// channel opened under.
     Waiting(String),
-    /// The identity to open the channel under now.
-    Asking(String),
-    /// Sent.
-    Asked,
+    /// The identity to open the channel under now, and the length it names.
+    Asking(String, u32),
+    /// Sent at this time; the length.
+    Asked(Instant, u32),
+    /// Not answered within `LIMIT_WAIT`: the device mines on its first
+    /// channel until the answer comes; the length.
+    Late(u32),
 }
 
 struct Bridge {
@@ -1453,10 +1467,9 @@ struct Bridge {
     user: Lane,
     /// The name the device gave in mining.subscribe.
     name: String,
-    /// The model it reported on an earlier connection, if known.
-    model: Option<String>,
     limit: Limit,
-    /// The length the device's channel names; the donation's names it too.
+    /// The length the device's open channel names; the donation's names it
+    /// too.
     coinbase: Option<u32>,
     /// A channel to close at the pool: nothing mines on it any more.
     unused: Option<u32>,
@@ -1481,8 +1494,8 @@ struct Bridge {
     work: WorkSplit,
     /// The device mines the donation channel's jobs now.
     on_donation: bool,
-    /// A donation problem not yet shown on the device's row.
-    donation_issue: Option<&'static str>,
+    /// A problem at the pool not yet shown on the device's row.
+    adapter_issue: Option<&'static str>,
     /// Donation shares refused or unanswered since the last
     /// accepted one (see `donation_refused`).
     donation_refusals: u32,
@@ -1579,7 +1592,6 @@ impl Bridge {
         Ok(Self {
             user,
             name: String::new(),
-            model: None,
             limit: Limit::Settled,
             coinbase: None,
             unused: None,
@@ -1596,7 +1608,7 @@ impl Bridge {
             allocation: WorkAllocation::new(rand::random()),
             work: WorkSplit::default(),
             on_donation: false,
-            donation_issue: None,
+            adapter_issue: None,
             donation_refusals: 0,
             dropped: Vec::new(),
             owned: remote,
@@ -1618,23 +1630,38 @@ impl Bridge {
         self
     }
 
-    /// The device's channel opened at a BCH P2Pool node under `identity`,
-    /// before the device said what it is (`Limit`).
-    fn at_p2pool(mut self, identity: Option<String>) -> Self {
-        if let Some(identity) = identity {
+    /// The device's channel opened at a remote pool under `identity`, before
+    /// the device said what it is. A length the identity names holds for the
+    /// donation's channel too; at a P2Pool node the device gets one of its
+    /// own (`Limit`).
+    fn opened_under(mut self, identity: String) -> Result<Self, String> {
+        self.coinbase = coinbase_limit::named(&identity)?;
+        if coinbase_limit::names_share(&identity) {
             self.limit = Limit::Waiting(identity);
         }
-        self
+        Ok(self)
     }
 
     /// The length the device's channel names: the one its login names, else
-    /// the one `identity` does, else what the device is known to read.
+    /// the one `identity` does, else what the device is known to read, which
+    /// before it names itself is the shortest.
     fn length_for(&self, login: &str, identity: &str) -> Result<u32, String> {
-        Ok(match coinbase_limit::named(login)? {
+        let typed = match coinbase_limit::named(login)? {
+            Some(bytes) => Some(bytes),
+            None => coinbase_limit::named(identity)?,
+        };
+        Ok(match typed {
             Some(bytes) => bytes,
-            None => coinbase_limit::named(identity)?
-                .unwrap_or_else(|| coinbase_limit::of_device(&self.name, self.model.as_deref())),
+            None if self.subscribed => coinbase_limit::of_device(&self.name),
+            None => coinbase_limit::SHORTEST,
         })
+    }
+
+    /// Whether the device took too long to name itself and log in, `since`
+    /// it connected. The pool's answer for its length has a limit of its own
+    /// (`limit_overdue`).
+    fn setup_overdue(&self, since: Duration) -> bool {
+        !self.ready() && !self.asks_limit() && since >= DEADLINE
     }
 
     /// Once the device has given its name and login: the identity its channel
@@ -1646,23 +1673,43 @@ impl Bridge {
             return Ok(());
         };
         let bytes = self.length_for(login, identity)?;
-        let open = coinbase_limit::named(identity)? == Some(bytes);
-        let next = coinbase_limit::naming(identity, bytes);
-        self.coinbase = (open || next.is_some()).then_some(bytes);
-        self.limit = match next {
-            Some(next) if !open => Limit::Asking(next),
-            _ => Limit::Settled,
+        self.limit = if self.coinbase == Some(bytes) {
+            Limit::Settled
+        } else if let Some(next) = coinbase_limit::naming(identity, bytes) {
+            Limit::Asking(next, bytes)
+        } else {
+            self.adapter_issue = Some("the login is too long to name the device's coinbase length");
+            Limit::Settled
         };
         Ok(())
     }
 
+    /// Whether the device waits for the channel that names its length.
+    fn asks_limit(&self) -> bool {
+        matches!(self.limit, Limit::Asking(..) | Limit::Asked(..))
+    }
+
+    /// A pool that does not answer for the second channel in time: the device
+    /// gets the work of its first one.
+    fn limit_overdue(&mut self, now: Instant) -> Result<Vec<Value>, String> {
+        match self.limit {
+            Limit::Asked(at, bytes) if now.saturating_duration_since(at) >= LIMIT_WAIT => {
+                self.limit = Limit::Late(bytes);
+                self.adapter_issue =
+                    Some("the pool did not answer for the device's coinbase length");
+                self.notifications()
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// The device's channel, asked for once more, sent once.
     fn limit_request(&mut self) -> Result<Option<OpenExtendedMiningChannelOwned>, String> {
-        let Limit::Asking(identity) = &self.limit else {
+        let Limit::Asking(identity, bytes) = &self.limit else {
             return Ok(None);
         };
-        let identity = identity.clone();
-        self.limit = Limit::Asked;
+        let (identity, bytes) = (identity.clone(), *bytes);
+        self.limit = Limit::Asked(Instant::now(), bytes);
         sv1_to_sv2::build_sv2_open_extended_mining_channel(
             LIMIT_REQUEST,
             identity,
@@ -1766,7 +1813,6 @@ impl Bridge {
                 pending: BTreeMap::new(),
             },
             name: String::new(),
-            model: None,
             limit: Limit::Settled,
             coinbase: None,
             unused: None,
@@ -1783,7 +1829,7 @@ impl Bridge {
             allocation: WorkAllocation::new(rand::random()),
             work: WorkSplit::default(),
             on_donation: false,
-            donation_issue: None,
+            adapter_issue: None,
             donation_refusals: 0,
             dropped: Vec::new(),
             owned: true,
@@ -1859,7 +1905,7 @@ impl Bridge {
         self.subscribed
             && self.worker.is_some()
             && matches!(self.public, Public::Off | Public::Open)
-            && matches!(self.limit, Limit::Settled)
+            && matches!(self.limit, Limit::Settled | Limit::Late(_))
     }
 
     fn lane(&self, donation: bool) -> Option<&Lane> {
@@ -2026,7 +2072,11 @@ impl Bridge {
         let (Some(route), Some(rate)) = (&self.route, self.donation_rate()) else {
             return Ok(None);
         };
-        if !matches!(self.donation, Donation::Off) || !self.ready() || u16::from(rate) == 0 {
+        if !matches!(self.donation, Donation::Off)
+            || !self.ready()
+            || matches!(self.limit, Limit::Late(_))
+            || u16::from(rate) == 0
+        {
             return Ok(None);
         }
         // The donation's jobs go to the same device.
@@ -2054,7 +2104,7 @@ impl Bridge {
             self.suffixes.forget(|(keyed, _)| *keyed == channel);
         }
         self.donation = Donation::Unavailable;
-        self.donation_issue = Some(reason);
+        self.adapter_issue = Some(reason);
         if self.on_donation {
             self.on_donation = false;
             return self.switched();
@@ -2377,11 +2427,19 @@ impl Bridge {
                 .payload()
                 .first_chunk::<4>()
                 .map(|id| u32::from_le_bytes(*id));
-            let ignored = self.dropped.iter().any(|(channel, group)| {
-                let own_group = self.user.group != 0 && self.user.group == *group;
-                id == Some(*channel) || (*group != 0 && !own_group && id == Some(*group))
-            });
-            if ignored {
+            // A number the pool gave again is its new channel's.
+            let ours = |id: u32| {
+                [Some(&self.user), self.lane(true)]
+                    .into_iter()
+                    .flatten()
+                    .any(|lane| lane.channel == id || (lane.group != 0 && lane.group == id))
+            };
+            let given_up = |id: u32| {
+                self.dropped
+                    .iter()
+                    .any(|(channel, group)| *channel == id || (*group != 0 && *group == id))
+            };
+            if id.is_some_and(|id| given_up(id) && !ours(id)) {
                 return Ok((out, verdicts));
             }
         }
@@ -2403,6 +2461,11 @@ impl Bridge {
             }
             return Ok((out, verdicts));
         }
+        // The request that an answer to a channel request names.
+        let answers = frame
+            .payload()
+            .first_chunk::<4>()
+            .map(|id| u32::from_le_bytes(*id));
         match kind {
             // A common-protocol Reconnect: the device reconnects, and the
             // adapter with it.
@@ -2482,33 +2545,46 @@ impl Bridge {
             // P2Pool's answer to the device's channel, asked for once more
             // (`Limit`). Whichever channel is not used closes.
             MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS
-                if matches!(self.limit, Limit::Asked) =>
+                if answers == Some(LIMIT_REQUEST)
+                    && matches!(self.limit, Limit::Asked(..) | Limit::Late(_)) =>
             {
                 let opened: OpenExtendedMiningChannelSuccess =
                     binary_sv2::from_bytes(frame.payload()).map_err(|_| "invalid channel reply")?;
-                if opened.request_id != LIMIT_REQUEST || opened.channel_id == self.user.channel {
+                if opened.channel_id == self.user.channel {
                     return Err("unexpected SV2 channel".into());
                 }
                 let lane = Lane::new(&opened, self.start_difficulty)?;
-                self.limit = Limit::Settled;
+                let asked = std::mem::replace(&mut self.limit, Limit::Settled);
                 if lane.extra_size < POOL_EXTRANONCE1 + POOL_EXTRANONCE2 {
-                    self.coinbase = None;
                     self.leave(&lane);
+                    self.adapter_issue = Some(LIMIT_UNUSABLE);
                 } else {
                     let first = std::mem::replace(&mut self.user, lane);
                     self.leave(&first);
+                    if let Limit::Late(_) = asked {
+                        self.adapter_issue =
+                            Some("the pool answered late for the device's coinbase length");
+                    }
+                    if let Limit::Asked(_, bytes) | Limit::Late(bytes) = asked {
+                        self.coinbase = Some(bytes);
+                    }
                 }
-                out.extend(self.notifications()?);
+                // Late, the device has its job, or gets the new channel's.
+                if let Limit::Asked(..) = asked {
+                    out.extend(self.notifications()?);
+                }
             }
-            MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR if matches!(self.limit, Limit::Asked) => {
-                let error: OpenMiningChannelError =
-                    binary_sv2::from_bytes(frame.payload()).map_err(|_| "invalid channel error")?;
-                if error.request_id != LIMIT_REQUEST {
-                    return Err("unexpected SV2 channel error".into());
+            MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR
+                if answers == Some(LIMIT_REQUEST)
+                    && matches!(self.limit, Limit::Asked(..) | Limit::Late(_)) =>
+            {
+                binary_sv2::from_bytes::<OpenMiningChannelError>(frame.payload())
+                    .map_err(|_| "invalid channel error")?;
+                let asked = std::mem::replace(&mut self.limit, Limit::Settled);
+                self.adapter_issue = Some(LIMIT_UNUSABLE);
+                if matches!(asked, Limit::Asked(..)) {
+                    out.extend(self.notifications()?);
                 }
-                self.limit = Limit::Settled;
-                self.coinbase = None;
-                out.extend(self.notifications()?);
             }
             // The pool's answer to the donation channel.
             MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS if self.remote => {
@@ -3322,7 +3398,7 @@ mod tests {
         assert!(!bridge.on_donation);
         assert!(matches!(bridge.donation, Donation::Unavailable));
         assert_eq!(
-            bridge.donation_issue,
+            bridge.adapter_issue,
             Some("the pool refuses the donation's shares")
         );
         assert!(bridge.tick(Instant::now()).unwrap().is_empty());
@@ -3500,7 +3576,7 @@ mod tests {
         let after = bridge.upstream(close).unwrap().0;
         assert_eq!(after[1]["params"][0], "6");
         assert_eq!(
-            bridge.donation_issue,
+            bridge.adapter_issue,
             Some("the pool closed the donation channel")
         );
         assert!(bridge.tick(Instant::now()).unwrap().is_empty());
@@ -3920,7 +3996,7 @@ mod tests {
         .unwrap();
         assert!(bridge.upstream(refused).unwrap().0.is_empty());
         assert_eq!(
-            bridge.donation_issue,
+            bridge.adapter_issue,
             Some("the pool refused the donation channel")
         );
         assert!(bridge.tick(Instant::now()).unwrap().is_empty());
@@ -4011,12 +4087,12 @@ mod tests {
         };
         assert!(bridge.donation_request().unwrap().is_some());
         assert!(bridge.upstream(refused()).unwrap().0.is_empty());
-        assert_eq!(bridge.donation_issue, None);
+        assert_eq!(bridge.adapter_issue, None);
         assert_eq!(bridge.route.as_ref().unwrap().identity, "donation");
         assert!(bridge.donation_request().unwrap().is_some());
         assert!(bridge.upstream(refused()).unwrap().0.is_empty());
         assert_eq!(
-            bridge.donation_issue,
+            bridge.adapter_issue,
             Some("the pool refused the donation channel")
         );
     }
@@ -4652,7 +4728,17 @@ mod tests {
             None,
         )
         .unwrap()
-        .at_p2pool(Some(identity.to_owned()))
+        .opened_under(identity.to_owned())
+        .unwrap()
+    }
+
+    /// A donation of `rate` percent under `identity`.
+    fn donation_at(identity: &str, rate: &str) -> DonationRoute {
+        DonationRoute {
+            identity: identity.into(),
+            rate: Arc::new(RwLock::new(rate.parse().unwrap())),
+            fallback: None,
+        }
     }
 
     /// The device names itself, then logs in; the answer to its login.
@@ -4756,7 +4842,73 @@ mod tests {
         assert_eq!(bridge.user.channel, 3);
         assert_eq!(bridge.unused, None);
         assert_eq!(bridge.coinbase, None);
+        assert_eq!(bridge.adapter_issue, Some(LIMIT_UNUSABLE));
         assert!(bridge.limit_request().unwrap().is_none());
+    }
+
+    // A pool that does not answer for the length
+    // What: the device gets its first channel's job once `LIMIT_WAIT` is
+    // over and mines there until the answer comes: then on the channel that
+    // names the length, or on the first one for good. The donation's channel
+    // opens after that.
+    // Look here if: devices connect and get no job, or show a hashrate at a
+    // slow P2Pool node and find no shares.
+    #[test]
+    fn a_pool_that_does_not_answer_for_the_length_keeps_the_device_mining() {
+        let waited = || {
+            let mut bridge = p2pool_bridge(
+                "bchtest:qq,p2p=bchtest:qs",
+                Some(donation_at("bchtest:qd", "2")),
+            );
+            bridge.upstream(group_job(3, 1)).unwrap();
+            bridge.upstream(group_parent(3, 1)).unwrap();
+            log_in(&mut bridge, "cgminer/4.11.1", "rig1");
+            assert!(bridge.asks_limit(), "to be sent");
+            bridge.limit_request().unwrap();
+            let Limit::Asked(at, _) = bridge.limit else {
+                panic!("not asked");
+            };
+            let just_before = at + LIMIT_WAIT - Duration::from_nanos(1);
+            assert!(bridge.limit_overdue(just_before).unwrap().is_empty());
+            assert!(bridge.asks_limit() && !bridge.ready());
+            let sent = bridge.limit_overdue(at + LIMIT_WAIT).unwrap();
+            assert_eq!(sent.len(), 2, "the job that waited: {sent:?}");
+            assert_eq!(sent[1]["params"][0], "1");
+            assert!(bridge.ready() && !bridge.asks_limit());
+            assert!(bridge.adapter_issue.take().is_some());
+            assert!(bridge
+                .limit_overdue(at + 2 * LIMIT_WAIT)
+                .unwrap()
+                .is_empty());
+            assert!(bridge.donation_request().unwrap().is_none());
+            // The job is still its own.
+            bridge.upstream(group_job(3, 2)).unwrap();
+            let sent = bridge.upstream(group_parent(3, 2)).unwrap().0;
+            assert_eq!(sent[1]["params"][0], "2");
+            bridge
+        };
+        let donation = |bridge: &mut Bridge| {
+            let open = bridge.donation_request().unwrap().expect("the donation's");
+            open.user_identity.as_utf8_or_hex()
+        };
+        let mut late = waited();
+        let (sent, _) = late.upstream(opened(LIMIT_REQUEST, 4, 8)).unwrap();
+        assert!(sent.is_empty(), "no job on it yet: {sent:?}");
+        assert_eq!((late.user.channel, late.unused.take()), (4, Some(3)));
+        assert_eq!(late.coinbase, Some(750));
+        assert!(late.adapter_issue.is_some());
+        late.upstream(group_job(4, 3)).unwrap();
+        let sent = late.upstream(group_parent(4, 3)).unwrap().0;
+        assert_eq!(sent[1]["params"][0], "3");
+        assert_eq!(sent[1]["params"][8], true, "the old job is over");
+        assert_eq!(donation(&mut late), "bchtest:qd,max-coinbase=750");
+
+        let mut refusing = waited();
+        let refusal = refused(LIMIT_REQUEST, "invalid-max-coinbase");
+        assert!(refusing.upstream(refusal).unwrap().0.is_empty());
+        assert_eq!((refusing.user.channel, refusing.unused), (3, None));
+        assert_eq!(refusing.adapter_issue, Some(LIMIT_UNUSABLE));
+        assert_eq!(donation(&mut refusing), "bchtest:qd");
     }
 
     // A channel with fewer than the adapter's eight extranonce bytes cannot
@@ -4764,13 +4916,109 @@ mod tests {
     #[test]
     fn a_second_channel_too_small_for_a_device_is_the_one_that_closes() {
         let mut bridge = p2pool_bridge("bchtest:qq,p2p=bchtest:qs", None);
+        bridge.upstream(group_job(3, 1)).unwrap();
+        bridge.upstream(group_parent(3, 1)).unwrap();
         log_in(&mut bridge, "cgminer/4.11.1", "rig1");
         bridge.limit_request().unwrap();
-        bridge.upstream(opened(LIMIT_REQUEST, 4, 7)).unwrap();
+        let sent = bridge.upstream(opened(LIMIT_REQUEST, 4, 7)).unwrap().0;
         assert!(bridge.ready());
+        assert_eq!(sent.len(), 2, "the job that waited: {sent:?}");
+        assert_eq!(sent[1]["params"][0], "1");
         assert_eq!(bridge.user.channel, 3);
         assert_eq!(bridge.unused, Some(4));
         assert_eq!(bridge.coinbase, None);
+        assert_eq!(bridge.adapter_issue, Some(LIMIT_UNUSABLE));
+    }
+
+    // Both channels ask for the start difficulty and are held to it.
+    #[test]
+    fn the_second_channel_starts_at_the_configured_difficulty() {
+        let mut bridge = p2pool_bridge("bchtest:qq,p2p=bchtest:qs", None);
+        bridge.start_difficulty = Some(1_000_000);
+        log_in(&mut bridge, "cgminer/4.11.1", "rig1");
+        let open = bridge.limit_request().unwrap().unwrap();
+        assert_eq!(open.nominal_hash_rate, nominal_hashrate(Some(1_000_000)));
+        bridge.upstream(opened(LIMIT_REQUEST, 4, 8)).unwrap();
+        let mut grant = opened(LIMIT_REQUEST, 4, 8);
+        let grant = binary_sv2::from_bytes(grant.payload()).unwrap();
+        let clamped = Lane::new(&grant, Some(1_000_000)).unwrap().target;
+        assert_ne!(clamped, [255; 32], "the pool's own grant");
+        assert_eq!(bridge.user.target, clamped);
+    }
+
+    // The start of a job's coinbase, whose rest never comes to a closed
+    // channel; a number the pool gives again starts without it.
+    #[test]
+    fn the_closed_channels_coinbase_chunks_are_forgotten() {
+        let mut bridge =
+            p2pool_bridge("bchtest:qq,p2p=bchtest:qs", None).with_extensions(Extensions {
+                large: true,
+                ..Extensions::default()
+            });
+        bridge.upstream(chunk(3, 1, &[9; 100])).unwrap();
+        assert_eq!(bridge.suffixes.open(), 1);
+        log_in(&mut bridge, "cgminer/4.11.1", "rig1");
+        bridge.limit_request().unwrap();
+        bridge.upstream(opened(LIMIT_REQUEST, 4, 8)).unwrap();
+        assert_eq!(bridge.suffixes.open(), 0);
+        bridge.upstream(chunk(3, 2, &[9; 100])).unwrap();
+        assert_eq!(bridge.suffixes.open(), 0, "sent before the close");
+    }
+
+    // A closed channel's number and group
+    // What: a number the pool gives again is its new channel's, and a group
+    // still reaches the donation's channel when only that one is left in it.
+    // Look here if: the donation's channel gets no jobs at P2Pool.
+    #[test]
+    fn a_closed_channels_number_and_group_can_be_the_donations() {
+        for (group, donation, addressed) in [(9, 3, 3), (10, 5, 9)] {
+            let mut bridge = p2pool_bridge(
+                "bchtest:qq,p2p=bchtest:qs",
+                Some(donation_at("bchtest:qd", "2")),
+            );
+            log_in(&mut bridge, "cgminer/4.11.1", "rig1");
+            bridge.limit_request().unwrap();
+            bridge.upstream(opened(LIMIT_REQUEST, 4, 8)).unwrap();
+            assert_eq!(bridge.unused.take(), Some(3));
+            bridge.user.group = group;
+            bridge.donation_request().unwrap().unwrap();
+            bridge
+                .upstream(opened(DONATION_REQUEST, donation, 8))
+                .unwrap();
+            bridge.upstream(group_job(addressed, 7)).unwrap();
+            bridge.upstream(group_parent(addressed, 7)).unwrap();
+            assert!(bridge.lane(true).unwrap().notify.is_some(), "{addressed}");
+        }
+    }
+
+    // What: a device has `DEADLINE` to name itself and log in. Once it did,
+    // the wait for the pool's answer does not count.
+    // Look here if: devices that log in late lose their connection.
+    #[test]
+    fn a_late_login_still_waits_for_the_channel_that_names_the_length() {
+        let mut bridge = p2pool_bridge("bchtest:qq,p2p=bchtest:qs", None);
+        assert!(!bridge.setup_overdue(DEADLINE - Duration::from_nanos(1)));
+        assert!(bridge.setup_overdue(DEADLINE));
+        log_in(&mut bridge, "cgminer/4.11.1", "rig1");
+        assert!(!bridge.setup_overdue(DEADLINE), "to be asked");
+        bridge.limit_request().unwrap();
+        assert!(!bridge.setup_overdue(DEADLINE), "asked");
+        bridge.upstream(opened(LIMIT_REQUEST, 4, 8)).unwrap();
+        assert!(!bridge.setup_overdue(DEADLINE), "ready");
+    }
+
+    #[test]
+    fn a_login_too_long_for_the_length_keeps_its_first_channel() {
+        let room = 255 - ",max-coinbase=750".len();
+        let bare = "bchtest:qq,p2p=bchtest:qs,donation=";
+        let fits = format!("{bare}{}", "1".repeat(room - bare.len()));
+        for (identity, asked) in [(fits.clone(), true), (format!("{fits}1"), false)] {
+            let mut bridge = p2pool_bridge(&identity, None);
+            log_in(&mut bridge, "cgminer/4.11.1", "rig1");
+            assert_eq!(bridge.limit_request().unwrap().is_some(), asked);
+            assert_eq!(bridge.ready(), !asked);
+            assert_eq!(bridge.adapter_issue.is_some(), !asked);
+        }
     }
 
     #[test]
@@ -4791,24 +5039,38 @@ mod tests {
             let mut bridge = p2pool_bridge(identity, None);
             log_in(&mut bridge, "whatsminer/v1.1", login);
             let open = bridge.limit_request().unwrap();
+            assert_eq!(bridge.ready(), open.is_none());
+            if open.is_some() {
+                bridge.upstream(opened(LIMIT_REQUEST, 4, 8)).unwrap();
+            }
             (
                 open.map(|open| open.user_identity.as_utf8_or_hex()),
                 bridge.coinbase,
-                bridge.ready(),
             )
         };
         let bare = "bchtest:qq,p2p=bchtest:qs";
         let named = "bchtest:qq,p2p=bchtest:qs,max-coinbase=2250";
         assert_eq!(
             asked(bare, "rig1,max-coinbase=900"),
-            (Some(format!("{bare},max-coinbase=900")), Some(900), false)
+            (Some(format!("{bare},max-coinbase=900")), Some(900))
         );
         assert_eq!(
             asked(named, "rig1,max-coinbase=900"),
-            (Some(format!("{bare},max-coinbase=900")), Some(900), false)
+            (Some(format!("{bare},max-coinbase=900")), Some(900))
+        );
+        // P2Pool's other separators.
+        assert_eq!(
+            asked(
+                "bchtest:qq P2P=bchtest:qs;max-coinbase=2250",
+                "rig1 max-coinbase=900"
+            ),
+            (
+                Some("bchtest:qq P2P=bchtest:qs,max-coinbase=900".into()),
+                Some(900)
+            )
         );
         // The open channel names the identity's own already.
-        assert_eq!(asked(named, "rig1"), (None, Some(2_250), true));
+        assert_eq!(asked(named, "rig1"), (None, Some(2_250)));
     }
 
     #[test]
@@ -4841,29 +5103,6 @@ mod tests {
             open.user_identity.as_utf8_or_hex(),
             "bchtest:qq,p2p=bchtest:qs,max-coinbase=6500"
         );
-    }
-
-    #[test]
-    fn a_model_known_from_an_earlier_connection_sets_the_length() {
-        let mut bridge = p2pool_bridge("bchtest:qq,p2p=bchtest:qs", None);
-        bridge.model = Some("Avalonminer AvalonNano3".into());
-        log_in(&mut bridge, "cgminer/4.11.1", "rig1");
-        assert!(bridge.limit_request().unwrap().is_some());
-        assert_eq!(bridge.coinbase, Some(6_144));
-    }
-
-    // Another pool reads the whole username as the account.
-    #[test]
-    fn a_pool_that_is_not_p2pool_never_sees_the_option() {
-        let mut bridge = grouped_bridge(Some(DonationRoute {
-            identity: "donation".into(),
-            rate: Arc::new(RwLock::new(BchDonation::default())),
-            fallback: None,
-        }));
-        assert!(bridge.ready());
-        assert!(bridge.limit_request().unwrap().is_none());
-        let donation = bridge.donation_request().unwrap().unwrap();
-        assert_eq!(donation.user_identity.as_utf8_or_hex(), "donation");
     }
 
     #[test]
@@ -4929,6 +5168,16 @@ mod tests {
             .is_empty());
         assert_eq!(identity(&mut bridge), format!("{payout}.rig1,p2p={share}"));
         assert_eq!(bridge.coinbase, None);
+
+        // Its channel opens before it has said what it is.
+        let mut early = Bridge::miners(logins, true, None);
+        early
+            .request(json!({"id":1,"method":"mining.authorize","params":[payout, "x"]}))
+            .unwrap();
+        assert_eq!(
+            identity(&mut early),
+            format!("{payout},p2p={share},max-coinbase=500")
+        );
 
         let mut typed = Bridge::miners(logins, true, None);
         log_in(

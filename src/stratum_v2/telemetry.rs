@@ -656,19 +656,6 @@ impl Devices {
         }
     }
 
-    /// The model a connected device reported, on this connection or on the
-    /// one whose row it took over; none on an address that several devices
-    /// may use (see `sharing`), as it can be another device's.
-    pub(super) fn known_model(&self, id: u64, now: Instant) -> Option<String> {
-        let row = self.rows.get(&id)?;
-        if row.ip.is_some_and(|ip| self.sharing(ip, now).is_some()) {
-            return None;
-        }
-        std::iter::once(row)
-            .chain(row.replaced.iter().map(|(_, old)| old))
-            .find_map(|row| row.report.as_ref()?.model.clone())
-    }
-
     pub fn channels(&mut self, id: u64, count: usize) {
         if let Some(row) = self.rows.get_mut(&id) {
             row.channels = count;
@@ -1586,40 +1573,6 @@ mod tests {
         assert!(!json.contains("10.9.8.7"));
         devices.close(id, true, None, now);
         assert!(devices.addresses().is_empty());
-    }
-
-    // The model survives a reconnect
-    // What: a device's new connection knows the model its earlier one
-    // reported, before the device is asked again. Another address does not,
-    // nor does one that two devices use.
-    // Look here if: an Avalon Nano 3 names 750 bytes at P2Pool each time.
-    #[test]
-    fn a_reconnected_device_is_known_by_the_model_it_reported() {
-        let now = Instant::now();
-        let mut devices = Devices::default();
-        let connect = |devices: &mut Devices, port: u16, ip: &str, at: Instant| {
-            let id = devices.connect(([127, 0, 0, 1], port).into(), true, at);
-            devices.set_address(id, ip.parse().unwrap());
-            id
-        };
-        let first = connect(&mut devices, 5000, "10.9.8.7", now);
-        assert_eq!(devices.known_model(first, now), None);
-        let report = DeviceReport {
-            model: Some("Avalonminer AvalonNano3".into()),
-            ..DeviceReport::default()
-        };
-        devices.set_report(first, Some(report));
-        let model = Some("Avalonminer AvalonNano3".to_owned());
-        assert_eq!(devices.known_model(first, now), model);
-        let later = now + Duration::from_secs(600);
-        devices.close(first, true, None, later);
-        let again = connect(&mut devices, 5001, "10.9.8.7", later);
-        assert_eq!(devices.known_model(again, later), model);
-        let other = connect(&mut devices, 5002, "10.9.8.8", later);
-        assert_eq!(devices.known_model(other, later), None);
-        connect(&mut devices, 5003, "10.9.8.7", later);
-        let side_by_side = later + SHORT_LIVED;
-        assert_eq!(devices.known_model(again, side_by_side), None);
     }
 
     // What: a worker that went offline keeps its local address for the
