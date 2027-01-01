@@ -152,6 +152,8 @@ impl OwnNode {
         let started_with = UpdateState::load(&home).last_update;
         // The worker reads `auto_update` at each check, so it runs with
         // auto-update off too and starts updating once it is turned on.
+        let back =
+            matches!(&update, Update::Available(release) if installed.went_back_from(release));
         let live = worker::start_live(
             plan,
             installed,
@@ -167,7 +169,7 @@ impl OwnNode {
             started_with,
             update_note: match update {
                 // The update worker installs it once P2Pool serves.
-                Update::Available(release) if settings.auto_update => Some(format!(
+                Update::Available(release) if settings.auto_update && !back => Some(format!(
                     "P2Pool {} is available and installs by itself",
                     release.tag
                 )),

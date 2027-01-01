@@ -18,6 +18,7 @@ pub mod peers;
 pub mod release;
 pub mod screen;
 pub mod slot;
+pub mod store;
 pub mod view;
 pub mod worker;
 
@@ -62,7 +63,7 @@ impl ShareChain {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    /// Install a newer verified release before starting P2Pool (on by
+    /// Install a newer signed release by itself while P2Pool runs (on by
     /// default, as Claude updates itself). Off, the screen shows a newer
     /// release and installs it on `u` or `pickaxe p2pool update`.
     pub auto_update: bool,
@@ -111,7 +112,14 @@ impl Settings {
 /// crash leaves the old file or the new one, never half of one.
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let partial = path.with_extension("partial");
-    std::fs::write(&partial, bytes).map_err(|error| format!("{}: {error}", partial.display()))?;
+    std::fs::File::create(&partial)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, bytes)?;
+            // On the disk before it gets its name, or a power cut leaves an
+            // empty file with it.
+            file.sync_all()
+        })
+        .map_err(|error| format!("{}: {error}", partial.display()))?;
     std::fs::rename(&partial, path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
