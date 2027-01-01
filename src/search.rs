@@ -2929,10 +2929,18 @@ mod tests {
     #[cfg(feature = "portable-wgpu")]
     #[test]
     fn several_gpus_share_job_changes_pauses_and_stop_if_wgpu_present() {
-        let named = std::env::var("PICKAXE_TEST_MULTI_GPU").ok();
+        // Counted before the start: a search begins with the GPUs that are
+        // there, and the test would wait for the others.
+        let two = || crate::backend::list_devices(BackendKind::Wgpu).is_ok_and(|all| all.len() > 1);
+        let named = match std::env::var("PICKAXE_TEST_MULTI_GPU") {
+            Ok(named) => named,
+            Err(_) if two() => "wgpu:0,wgpu:1".into(),
+            Err(_) => {
+                eprintln!("skip multi-GPU search test: this computer has fewer than two GPUs");
+                return;
+            }
+        };
         let devices: Vec<(BackendKind, usize)> = named
-            .as_deref()
-            .unwrap_or("wgpu:0,wgpu:1")
             .split(',')
             .map(|entry| {
                 let (backend, ordinal) = entry.trim().split_once(':').expect("backend:ordinal");
@@ -2942,27 +2950,8 @@ mod tests {
                 )
             })
             .collect();
-        let not_there = |error: &str| {
-            error.contains("no hardware WGPU adapter")
-                || crate::cuda_photon::cuda_unavailable_for_tests(error)
-        };
-        let handle = match SearchHandle::start_inner(&devices, 100, control_job(1), false, None) {
-            Ok(handle) => handle,
-            Err(error) if named.is_none() && not_there(&error) => {
-                eprintln!("skip multi-GPU search test: {error}");
-                return;
-            }
-            Err(error) => panic!("multi-GPU search start failed: {error}"),
-        };
-        // A search starts with the GPUs that are there, so on a computer with
-        // fewer than the test asks for only the worker of a missing one says so.
-        let missing = |stats: &SearchStats| {
-            stats
-                .gpus
-                .iter()
-                .filter_map(|gpu| gpu.last_error.clone())
-                .find(|error| not_there(error))
-        };
+        let handle = SearchHandle::start_inner(&devices, 100, control_job(1), false, None)
+            .unwrap_or_else(|error| panic!("multi-GPU search start failed: {error}"));
         let every_gpu = |stats: &SearchStats, test: fn(&GpuSearchStats) -> bool| {
             stats.gpus.len() == devices.len() && stats.gpus.iter().all(test)
         };
@@ -2971,18 +2960,11 @@ mod tests {
             Duration::from_secs(120),
             "every GPU mines",
             |stats| {
-                missing(stats).is_some()
-                    || every_gpu(stats, |gpu| {
-                        gpu.candidates > 0 && gpu.status == GpuStatus::Mining
-                    })
+                every_gpu(stats, |gpu| {
+                    gpu.candidates > 0 && gpu.status == GpuStatus::Mining
+                })
             },
         );
-        if let Some(error) = missing(&handle.snapshot()) {
-            // Whoever names the GPUs wants to see each of them mine.
-            assert_eq!(named, None, "{error}");
-            eprintln!("skip multi-GPU search test: {error}");
-            return;
-        }
 
         // A job change reaches every GPU, not only the first to answer.
         handle.replace_job(control_job(2)).unwrap();
