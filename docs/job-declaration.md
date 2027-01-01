@@ -569,8 +569,8 @@ are connected (the table is in [stratum-v2.md](stratum-v2.md), "Older ASICs and
 long coinbases"), and under the plain login while there is none. When a device
 comes that reads less, tokens asked for with a longer length are dropped, and
 the current template is offered again for a shorter coinbase, once for each
-length a job was asked for with. The option works from share version 3 on; an
-older node ignores it, and its jobs stay long.
+length a job was asked for with. The option needs a P2Pool node of January 2027
+or newer; an older node ignores it, and its jobs stay long.
 
 Preparation runs off the thread that submits found blocks. Each helper request
 has one 2-second deadline for the name lookup, connection, TLS and every read.

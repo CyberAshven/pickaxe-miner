@@ -531,7 +531,7 @@ the device's username, or after `--upstream-user` for every device. The
 device's own comes first. Together with `--p2pool-prepare-api` it cannot go
 into `--upstream-user`: the server does not start.
 
-The option works at P2Pool from share version 3 on; an older node ignores it.
+The option needs a P2Pool node of January 2027 or newer; an older node ignores it.
 Where every device mines under one identity, the adapter opens the device's
 channel when it connects and once more when it has said what it is, and closes
 the first. A node that refuses the length keeps the device on its first
