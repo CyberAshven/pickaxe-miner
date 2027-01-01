@@ -625,6 +625,9 @@ impl Seen {
             self.node_failed = Some(error.trim().to_owned());
         } else if line.contains("Share chain is not current") {
             self.share_chain_behind = true;
+            // P2Pool logs this only after its node synced, so the old syncing
+            // reason must not stay on the screen while the share chain catches up.
+            self.node_syncing = false;
         } else if line.contains("Share chain is current") {
             self.share_chain_behind = false;
         } else if line.contains("Stratum V2 listening on") {
@@ -653,6 +656,8 @@ pub(crate) struct NodeCheck {
 
 #[derive(serde::Deserialize)]
 struct NodeStatusAnswer {
+    #[serde(default)]
+    stage: String,
     #[serde(default)]
     checks: Vec<NodeStatusCheck>,
 }
@@ -683,9 +688,14 @@ fn screen_text(text: &str) -> String {
 }
 
 /// The `bitcoin_node` check of a `/node_status` answer; only the fields
-/// above are read.
+/// above are read. The check says why P2Pool waits only while its stage is
+/// `waiting_for_bitcoin_node`; in all other stages, and without a stage, it
+/// does not name a wait.
 fn node_check(body: &[u8]) -> Option<NodeCheck> {
     let answer: NodeStatusAnswer = serde_json::from_slice(body).ok()?;
+    if answer.stage != "waiting_for_bitcoin_node" {
+        return None;
+    }
     let check = answer
         .checks
         .into_iter()
@@ -1763,6 +1773,24 @@ mod tests {
         .into_bytes()
     }
 
+    fn node_status_answer_in_stage(
+        stage: Option<&str>,
+        level: &str,
+        value: &str,
+        detail: &str,
+        message: Option<&str>,
+    ) -> Vec<u8> {
+        let mut answer: serde_json::Value =
+            serde_json::from_slice(&node_status_answer(level, value, detail, message)).unwrap();
+        match stage {
+            Some(stage) => answer["stage"] = serde_json::json!(stage),
+            None => {
+                answer.as_object_mut().unwrap().remove("stage");
+            }
+        }
+        serde_json::to_vec(&answer).unwrap()
+    }
+
     /// A node whose `/health` answers 503 and whose `/node_status` answers
     /// `body` (or a 404 when `body` is `None`).
     fn status_probe(body: Option<&[u8]>) -> (Probe, Vec<String>) {
@@ -1845,6 +1873,66 @@ mod tests {
                 format!("waiting for the BCH node: {expected}")
             );
         }
+    }
+
+    // What: the `bitcoin_node` check only explains a wait in the stage that
+    // waits for the node; in every other stage, or without a stage, the log
+    // lines decide.
+    // Look here if: P2Pool's start stages or `/node_status` change.
+    #[test]
+    fn only_the_waiting_for_bitcoin_node_stage_uses_the_bitcoin_node_check() {
+        let now = Instant::now();
+        let message = "It gives P2Pool no answer. Check that it runs, and that url under [bitcoinrpc] is right.";
+        for stage in [
+            Some("opening_store"),
+            Some("starting_services"),
+            Some("running"),
+            None,
+        ] {
+            let body =
+                node_status_answer_in_stage(stage, "notice", "No answer", "for 2 s", Some(message));
+            let (answer, _) = status_probe(Some(&body));
+            assert!(answer.node_check.is_none(), "{stage:?}");
+            assert_eq!(
+                assess(&Seen::default(), &answer, now),
+                State::Starting,
+                "{stage:?}"
+            );
+        }
+        let body = node_status_answer_in_stage(
+            Some("waiting_for_bitcoin_node"),
+            "notice",
+            "No answer",
+            "for 2 s",
+            Some(message),
+        );
+        let (answer, _) = status_probe(Some(&body));
+        assert_eq!(
+            assess(&Seen::default(), &answer, now),
+            State::WaitingForNode("No answer: It gives P2Pool no answer.".into())
+        );
+    }
+
+    // What: P2Pool logs the share chain line only once its node has synced,
+    // so it ends the old syncing wait and lets the share chain state show.
+    // Look here if: the order of P2Pool's syncing and share chain lines changes.
+    #[test]
+    fn the_share_chain_line_ends_the_syncing_wait() {
+        let now = Instant::now();
+        let api = Probe {
+            api: true,
+            ..Probe::default()
+        };
+        let mut seen = Seen::default();
+        seen.line("2026-10-19 INFO Bitcoin node still syncing, checking again in 30s...");
+        assert_eq!(
+            assess(&seen, &api, now),
+            State::WaitingForNode("it is still syncing".into())
+        );
+        seen.line(
+            "INFO Share chain is not current, waiting before accepting stratum connections...",
+        );
+        assert_eq!(assess(&seen, &api, now), State::SyncingShareChain);
     }
 
     #[test]
