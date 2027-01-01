@@ -63,7 +63,7 @@ impl ShareChain {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    /// Install a newer verified release before starting P2Pool (on by
+    /// Install a newer signed release by itself while P2Pool runs (on by
     /// default, as Claude updates itself). Off, the screen shows a newer
     /// release and installs it on `u` or `pickaxe p2pool update`.
     pub auto_update: bool,

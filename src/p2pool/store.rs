@@ -90,11 +90,11 @@ pub fn belongs(store: &Path, build: &Build) -> bool {
 
 /// Comes before each change on the disk. A test stops or fails them in turn.
 #[cfg(not(test))]
-fn step(_: &Path) -> Result<(), String> {
+pub(super) fn step(_: &Path) -> Result<(), String> {
     Ok(())
 }
 #[cfg(test)]
-use tests::step;
+pub(super) use tests::step;
 
 /// Runs one change on the disk and names `path` when it fails.
 fn change<T>(path: &Path, run: impl FnOnce() -> std::io::Result<T>) -> Result<T, String> {
@@ -120,13 +120,14 @@ fn clear(path: &Path) -> Result<(), String> {
 }
 
 /// Deletes `folder`, which is `store` or lies beside it. It loses its name
-/// first, so half of one is never there to go back to.
+/// first, so half of one is never there to go back to, and files that cannot
+/// be deleted hold nothing up: `tidy` tries them again and says so.
 fn drop_store(store: &Path, folder: &Path) -> Result<(), String> {
     let old = old_path(store);
     clear(&old)?;
     if exists(folder) {
         rename(folder, &old)?;
-        clear(&old)?;
+        let _ = clear(&old);
     }
     Ok(())
 }
@@ -408,7 +409,7 @@ pub(super) mod tests {
 
     /// What happens at a change on the disk.
     #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Fault {
+    pub(in super::super) enum Fault {
         /// Pickaxe is stopped before it.
         Stop,
         /// It fails, and so do the changes after it, this many together.
@@ -420,7 +421,7 @@ pub(super) mod tests {
         static NEXT: Cell<Option<(Fault, usize)>> = const { Cell::new(None) };
     }
 
-    pub(super) fn step(path: &Path) -> Result<(), String> {
+    pub(in super::super) fn step(path: &Path) -> Result<(), String> {
         let Some((fault, good)) = NEXT.get() else {
             return Ok(());
         };
@@ -446,7 +447,11 @@ pub(super) mod tests {
 
     /// Runs `what` with `fault` after `good` changes. None when it was stopped.
     /// The flag says whether the fault came at all.
-    fn with<T>(fault: Fault, good: usize, what: impl FnOnce() -> T) -> (Option<T>, bool) {
+    pub(in super::super) fn with<T>(
+        fault: Fault,
+        good: usize,
+        what: impl FnOnce() -> T,
+    ) -> (Option<T>, bool) {
         NEXT.set(Some((fault, good)));
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(what)).ok();
         let came = done.is_none() || NEXT.get().is_none_or(|(left, _)| left != fault);
@@ -601,6 +606,20 @@ pub(super) mod tests {
         give(&store, "b", "c", false).unwrap();
         assert!(belongs(&store, &build("c")) && belongs(&aside_path(&store), &build("b")));
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+        // Once it has lost its name it is gone, so files of it that cannot be
+        // deleted are no reason to call the change off.
+        for good in 0.. {
+            let (store, _) = begin(true, false);
+            let (done, came) = with(Fault::Fail(1), good, || give(&store, "b", "c", false));
+            let error = done.unwrap().err().unwrap_or_default();
+            let old = old_path(&store).display().to_string();
+            assert!(!error.contains(&old), "{good}: {error}");
+            std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+            if !came {
+                assert!(good > 5, "{good} changes");
+                break;
+            }
+        }
     }
 
     // What: two builds whose releases name their store formats, or do not.
@@ -797,6 +816,17 @@ pub(super) mod tests {
                 let known = label(folder)?.build;
                 ["b", "c"].into_iter().find(|name| known.same(&build(name)))
             };
+            assert_eq!((owner(&store), owner(&aside)), owners, "{here} {beside}");
+            // Stopped before one label was written, it is done again.
+            for (folder, opened) in [(&store, here), (&aside, beside)] {
+                let _ = std::fs::remove_file(folder.join(LABEL));
+                if opened > 0 {
+                    opened_at(folder, opened);
+                }
+            }
+            let go = || label_old(&store, (&build("b"), first), (&build("c"), last));
+            let (_, _) = with(Fault::Stop, 1, go);
+            go().unwrap();
             assert_eq!((owner(&store), owner(&aside)), owners, "{here} {beside}");
             // Whatever has a label now keeps it.
             assert_eq!(label(&aside).is_some(), beside > 0);

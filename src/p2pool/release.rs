@@ -639,7 +639,9 @@ fn record(home: &Path, new: Installed) -> Result<Installed, String> {
 
 pub(super) fn save(home: &Path, record: &Installed) -> Result<(), String> {
     let text = serde_json::to_string_pretty(record).map_err(|error| error.to_string())?;
-    super::write_atomically(&record_path(home), text.as_bytes())
+    let path = record_path(home);
+    super::store::step(&path)?;
+    super::write_atomically(&path, text.as_bytes())
 }
 
 /// Goes back to the version before the installed one; the installed one

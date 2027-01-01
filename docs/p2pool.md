@@ -103,9 +103,10 @@ update worker beside P2Pool; `pickaxe p2pool run --no-update` runs none.
   fails (the network drops, the disk fills, the proxy is down), the running
   P2Pool and `installed.json` stay as they were, the status says "P2Pool TAG
   did not download: REASON", and the next check tries again.
-- **Swap:** Pickaxe stops the running P2Pool with SIGTERM (and a kill after
-  10 seconds), starts the new binary with the same configuration and watches
-  its API.
+- **Swap:** Pickaxe writes the configuration, stops the running P2Pool with
+  SIGTERM (and a kill after 10 seconds), starts the new binary and watches its
+  API. When the configuration cannot be written (the disk is full), the running
+  P2Pool is not stopped.
 - **Health:** the new version is healthy once its API answers `/health`
   within 120 seconds of its start. Healthy means the process runs and its API
   answers; its share chain may still be syncing. The status then says
@@ -115,8 +116,10 @@ update worker beside P2Pool; `pickaxe p2pool run --no-update` runs none.
   failed), Pickaxe goes back to the version that ran before it and says "NEW
   did not start; back on OLD". When going back fails (the disk is full, for
   example), the status says why, and Pickaxe tries again after another 120
-  seconds. The new build, its tag and SHA-256, is not installed again; a
-  rebuild on the same tag is, and so is a newer tag.
+  seconds. A version that somebody installed by hand meanwhile comes instead of
+  the old one, and the status says "NEW did not start; now on TAG". The new
+  build, its tag and SHA-256, is not installed again; a rebuild on the same tag
+  is, and so is a newer tag.
 - **Share-chain store:** each version keeps its own store. The one in use is
   `p2pool/store-<network>-<chain>.db`, and beside it, as `<store>.previous`,
   lies the one of the version before. A file in each (`pickaxe-build.json`)

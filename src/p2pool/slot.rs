@@ -12,14 +12,14 @@ pub trait Target: Send + Sync {
     /// True once the P2Pool API answered since the last start.
     fn api_answered(&self) -> bool;
     fn state(&self) -> State;
-    /// Stops the current child gracefully, writes the configuration of
-    /// `installed`, runs `between` (which readies the store) and starts
-    /// `installed`. Nothing can fail after `between`, so an error means that
-    /// it did not run or failed itself; the previous version is then started
-    /// again. A new binary that cannot run is not caught here: the supervisor
-    /// keeps retrying it, and the caller's health check (`api_answered`)
-    /// decides whether to roll back. After `Slot::stop` it returns an error
-    /// and runs nothing.
+    /// Writes the configuration of `installed`, stops the current child
+    /// gracefully, runs `between` (which readies the store) and starts
+    /// `installed`. When the configuration cannot be written, the current
+    /// child runs on. Nothing can fail after `between`, so any other error is
+    /// its own, and the previous version is started again. A new binary that
+    /// cannot run is not caught here: the supervisor keeps retrying it, and
+    /// the caller's health check (`api_answered`) decides whether to roll
+    /// back. After `Slot::stop` it returns an error and runs nothing.
     fn replace(
         &self,
         installed: Installed,
@@ -140,6 +140,12 @@ impl Target for Slot {
             return Err("P2Pool is stopping".into());
         }
         let old = lock(&self.plan).clone();
+        let mut next = old.clone();
+        next.binary = installed.binary.clone();
+        next.tag = installed.tag.clone();
+        // On a full disk this fails, and then P2Pool must not be down: the
+        // configuration of the previous version could not be written either.
+        let command = next.command()?;
         // Stopping joins the supervise thread, which ends the child with
         // SIGTERM and a kill after the grace.
         let supervisor = lock(&self.supervisor).take();
@@ -149,11 +155,8 @@ impl Target for Slot {
         if *lock(&self.stopped) {
             return Err("P2Pool is stopping".into());
         }
-        let mut next = old.clone();
-        next.binary = installed.binary.clone();
-        next.tag = installed.tag.clone();
-        match next.command().and_then(|ready| between().map(|()| ready)) {
-            Ok(command) => {
+        match between() {
+            Ok(()) => {
                 *lock(&self.supervisor) = Some(Supervisor::start(command, Some(self.api_port)));
                 *lock(&self.plan) = next;
                 *lock(&self.installed) = installed;
@@ -393,11 +396,13 @@ mod tests {
     }
 
     // What: the configuration of the new version cannot be written.
-    // Why: `between` gives the store away. Done first, the previous version
-    // ran on a store that was not its own any more.
-    // Look here if: `between` was called.
+    // Why: `between` gives the store away, so the previous version would run on
+    // one that is not its own any more. And once stopped it stayed down, since
+    // its own configuration could not be written either.
+    // Look here if: `between` was called, or P2Pool is down after an update on
+    // a full disk.
     #[test]
-    fn the_store_stays_where_it_is_when_the_configuration_cannot_be_written() {
+    fn p2pool_runs_on_when_the_configuration_cannot_be_written() {
         let dir = test_dir("slot-no-config");
         let old = well_behaved(&dir, "old");
         let plan = plan(&dir, old.clone());
@@ -413,7 +418,10 @@ mod tests {
         });
         assert!(replaced.is_err() && !called, "{replaced:?} {called}");
         assert_eq!(slot.installed().tag, "v1");
+        assert!(!dir.join("old.term").exists());
+        assert_ne!(slot.state(), State::Stopped);
         slot.stop();
+        assert!(dir.join("old.term").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
