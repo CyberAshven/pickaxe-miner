@@ -4,7 +4,7 @@
 //! whether the new build came up. Only `load` and `save` touch the disk; the
 //! share-chain stores are `store.rs`'s.
 
-use super::release::{Installed, Release, ReleaseInfo, Verified};
+use super::release::{Installed, Release, Verified};
 use crate::update::release::Version;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -240,6 +240,7 @@ pub fn resume(mut state: UpdateState, now: u64) -> UpdateState {
 #[cfg(test)]
 mod tests {
     use super::super::release::tests::feed_release;
+    use super::super::release::ReleaseInfo;
     use super::super::test_dir;
     use super::*;
     use crate::update::trust::{Trust, Unsigned};
