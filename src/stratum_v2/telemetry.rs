@@ -2,7 +2,7 @@
 //! Socket addresses only join the in-process SV1 adapter to its SV2 connection;
 //! public snapshots contain generated labels, not worker identities or payouts.
 
-use super::{device_api::DeviceReport, template::Hash};
+use super::{coinbase_limit::SEPARATORS, device_api::DeviceReport, template::Hash};
 use num_traits::ToPrimitive;
 use serde::Serialize;
 use std::{
@@ -257,17 +257,33 @@ impl Device {
 /// The worker name in a username, never an address: printable, at most 24
 /// characters. (PR #42: visible to the other server modules, so the Device
 /// panel's pool view can name a pool's worker this way, never by an address.)
+/// The login's options (`,donation=2`) are no part of it.
 pub(super) fn worker_name(username: &str) -> Option<String> {
-    let username = username.trim();
+    let username = without_options(username).trim();
     let name = match username.rsplit_once('.') {
         Some((_, name)) => name,
         None => username,
     };
+    let address = name.split(SEPARATORS).any(looks_like_address);
     let name: String = name.chars().filter(char::is_ascii_graphic).collect();
-    if name.is_empty() || looks_like_address(&name) {
+    if name.is_empty() || address || looks_like_address(&name) {
         return None;
     }
     Some(name.chars().take(24).collect())
+}
+
+/// A login up to its options, which start at the first separator that a
+/// `key=` follows.
+fn without_options(login: &str) -> &str {
+    login
+        .match_indices(SEPARATORS)
+        .find(|(at, _)| {
+            login[at + 1..]
+                .split(SEPARATORS)
+                .next()
+                .is_some_and(|option| option.contains('='))
+        })
+        .map_or(login, |(at, _)| login[..at].trim_end_matches(SEPARATORS))
 }
 
 /// What: a row's label, from its owner's worker name or the generated one,
@@ -1340,6 +1356,29 @@ mod tests {
         assert_eq!(worker_name(address), None);
         assert_eq!(worker_name(bare), None);
         assert_eq!(worker_name(" \u{1b} "), None);
+        // A login's options are no part of the name, and do not hide an
+        // address in front of them.
+        assert_eq!(
+            worker_name(&format!("{address}.rig1,max-coinbase=6144")).as_deref(),
+            Some("rig1")
+        );
+        assert_eq!(
+            worker_name(&format!("{bare}.rig1;donation=0.5")).as_deref(),
+            Some("rig1")
+        );
+        assert_eq!(
+            worker_name("rack-7 max-coinbase=750").as_deref(),
+            Some("rack-7")
+        );
+        assert_eq!(worker_name(&format!("{bare},max-coinbase=6144")), None);
+        assert_eq!(worker_name(",max-coinbase=6144"), None);
+        assert_eq!(worker_name(&format!("{bare}, max-coinbase=6144")), None);
+        assert_eq!(worker_name(&format!("{bare},rig1")), None);
+        assert_eq!(
+            worker_name("rig1, max-coinbase=6144").as_deref(),
+            Some("rig1")
+        );
+        assert_eq!(worker_name("my rig, old").as_deref(), Some("myrig,old"));
         let mut devices = Devices::default();
         let id = devices.connect("127.0.0.1:4000".parse().unwrap(), true, Instant::now());
         devices.set_worker(id, address);
