@@ -212,6 +212,9 @@ bchtest:...` writes `p2pool/<network>.toml` at each start:
 When P2Pool exits, Pickaxe starts it again after 5, 10, 30, then 60 seconds,
 and back to 5 once it ran for a minute. P2Pool exits at start when the node
 is not ready; the screen then says why ("the BCH node is not ready: ...").
+Newer P2Pool stays up and waits for the node instead; Pickaxe reads the
+`bitcoin_node` check of its `/node_status` answer and says why on the screen
+("waiting for the BCH node: ...").
 Quitting stops P2Pool by ending its process. On Windows P2Pool runs in a job
 object that ends with Pickaxe, so it also stops when Pickaxe crashes or is
 closed by force, and frees its ports; on Linux and macOS it keeps running

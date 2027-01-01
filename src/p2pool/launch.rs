@@ -636,32 +636,106 @@ impl Seen {
     }
 }
 
+/// The largest `/node_status` answer taken.
+const NODE_STATUS_LIMIT: usize = 64 << 10;
+/// The longest piece of P2Pool's text shown on the screen.
+const NODE_TEXT_MAX: usize = 160;
+
+/// The fields of P2Pool's `/node_status` check `bitcoin_node` that the
+/// screen needs, with foreign text cleaned and cut to length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NodeCheck {
+    pub level: String,
+    pub value: String,
+    pub detail: String,
+    pub message: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct NodeStatusAnswer {
+    #[serde(default)]
+    checks: Vec<NodeStatusCheck>,
+}
+
+#[derive(serde::Deserialize)]
+struct NodeStatusCheck {
+    name: String,
+    #[serde(default)]
+    level: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// P2Pool's text for a line on the screen: colour codes and control
+/// characters dropped, trimmed, and cut to [`NODE_TEXT_MAX`] characters.
+fn screen_text(text: &str) -> String {
+    plain(text)
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(NODE_TEXT_MAX)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// The `bitcoin_node` check of a `/node_status` answer; only the fields
+/// above are read.
+fn node_check(body: &[u8]) -> Option<NodeCheck> {
+    let answer: NodeStatusAnswer = serde_json::from_slice(body).ok()?;
+    let check = answer
+        .checks
+        .into_iter()
+        .find(|check| check.name == "bitcoin_node")?;
+    Some(NodeCheck {
+        level: screen_text(&check.level),
+        value: screen_text(&check.value),
+        detail: screen_text(&check.detail),
+        message: check.message.as_deref().map(screen_text),
+    })
+}
+
 /// What P2Pool's API answered.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Probe {
     pub api: bool,
     pub tip: Option<u64>,
     pub peers: Option<usize>,
+    /// The `bitcoin_node` check from `/node_status`, when `/health` did not
+    /// answer 200.
+    pub node_check: Option<NodeCheck>,
 }
 
 /// Asks P2Pool's API whether it is up, its share-chain tip and its peers,
-/// with the addresses of those it dialed out to.
+/// with the addresses of those it dialed out to. When `/health` does not
+/// answer 200, asks `/node_status` why.
 fn probe(api_port: u16) -> (Probe, Vec<String>) {
-    let get = |path: &str| {
+    let get = |path: &str, limit: usize| {
         super::http::get(
             &format!("http://127.0.0.1:{api_port}{path}"),
             "application/json",
-            1 << 20,
+            limit,
             Duration::from_secs(2),
         )
         .ok()
         .filter(|response| response.status == 200)
     };
-    let Some(_) = get("/health") else {
-        return Default::default();
+    let Some(_) = get("/health", 1 << 20) else {
+        let node_check =
+            get("/node_status", NODE_STATUS_LIMIT).and_then(|response| node_check(&response.body));
+        return (
+            Probe {
+                node_check,
+                ..Probe::default()
+            },
+            Vec::new(),
+        );
     };
     let json = |path: &str| {
-        get(path)
+        get(path, 1 << 20)
             .and_then(|response| serde_json::from_slice::<serde_json::Value>(&response.body).ok())
     };
     let tip = json("/chain_info").and_then(|info| info["chain_tip_height"].as_u64());
@@ -673,12 +747,54 @@ fn probe(api_port: u16) -> (Probe, Vec<String>) {
             peers: peers
                 .as_ref()
                 .and_then(|peers| peers.as_array().map(Vec::len)),
+            node_check: None,
         },
         peers
             .as_ref()
             .map(super::peers::outbound)
             .unwrap_or_default(),
     )
+}
+
+/// The first sentence of `text`, up to and including its full stop, question
+/// mark or exclamation mark; all of it when it has none.
+fn first_sentence(text: &str) -> &str {
+    let end = text
+        .char_indices()
+        .find(|(_, ch)| matches!(ch, '.' | '?' | '!'))
+        .map(|(at, ch)| at + ch.len_utf8());
+    match end {
+        Some(end) => text[..end].trim(),
+        None => text.trim(),
+    }
+}
+
+/// Why the `bitcoin_node` check keeps P2Pool from working, in one line:
+/// its value and the first sentence of its message, or the heights in its
+/// detail while it is syncing. `None` when the check is good.
+fn waiting_reason(check: &NodeCheck) -> Option<String> {
+    if check.level == "good" {
+        return None;
+    }
+    let detail = (!check.detail.is_empty()).then_some(check.detail.as_str());
+    let message = check
+        .message
+        .as_deref()
+        .map(first_sentence)
+        .filter(|sentence| !sentence.is_empty());
+    let reason = match (message, detail) {
+        (Some(sentence), _) if !check.value.is_empty() => {
+            format!("{}: {sentence}", check.value)
+        }
+        (Some(sentence), _) => sentence.to_owned(),
+        (None, Some(detail)) if check.value.starts_with("Syncing") => {
+            format!("{} ({detail})", check.value)
+        }
+        (None, _) if !check.value.is_empty() => check.value.clone(),
+        (None, Some(detail)) => detail.to_owned(),
+        (None, None) => "not ready".to_owned(),
+    };
+    Some(screen_text(&reason))
 }
 
 /// The state from what the log said and the API answered.
@@ -693,6 +809,9 @@ pub(crate) fn assess(seen: &Seen, probe: &Probe, now: Instant) -> State {
             tip: probe.tip,
             peers: probe.peers,
         };
+    }
+    if let Some(reason) = probe.node_check.as_ref().and_then(waiting_reason) {
+        return State::WaitingForNode(reason);
     }
     if seen.node_syncing {
         return State::WaitingForNode("it is still syncing".into());
@@ -1547,6 +1666,7 @@ mod tests {
             api: true,
             tip: Some(42),
             peers: Some(1),
+            node_check: None,
         };
         let mut seen = Seen::default();
         assert_eq!(assess(&seen, &Probe::default(), now), State::Starting);
@@ -1594,6 +1714,248 @@ mod tests {
             .light(),
             Light::Red
         );
+    }
+
+    fn http_answer(status: u16, body: &[u8]) -> Vec<u8> {
+        let mut answer = format!(
+            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        answer.extend_from_slice(body);
+        answer
+    }
+
+    fn node_status_answer(
+        level: &str,
+        value: &str,
+        detail: &str,
+        message: Option<&str>,
+    ) -> Vec<u8> {
+        serde_json::json!({
+            "level": level,
+            "version": "0.0.1-alpha",
+            "as_of": 1_798_500_000u64,
+            "uptime_secs": 12,
+            "stage": "waiting_for_bitcoin_node",
+            "stage_since": 1_798_500_000u64,
+            "checks": [{
+                "name": "bitcoin_node",
+                "label": "BCH node",
+                "level": level,
+                "value": value,
+                "detail": detail,
+                "message": message,
+                "progress": null
+            }],
+            "bitcoin_node": {
+                "software": "BCHN 29.2.1",
+                "blocks": 465000,
+                "headers": 930000,
+                "initial_block_download": true,
+                "verification_progress": 0.299,
+                "connections": 8,
+                "clock_ahead_secs": 0,
+                "unanswered_since": null
+            }
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// A node whose `/health` answers 503 and whose `/node_status` answers
+    /// `body` (or a 404 when `body` is `None`).
+    fn status_probe(body: Option<&[u8]>) -> (Probe, Vec<String>) {
+        let port = super::super::http::tests::serve(vec![
+            http_answer(503, b""),
+            match body {
+                Some(body) => http_answer(200, body),
+                None => http_answer(404, b"not found"),
+            },
+        ]);
+        probe(port)
+    }
+
+    // What: the five answers of P2Pool's `/node_status` `bitcoin_node` check
+    // make P2Pool wait for the BCH node with the value and the first sentence
+    // of its message, or the sync heights from its detail.
+    // Look here if: the wording of the waiting reason changes.
+    #[test]
+    fn the_five_node_status_answers_say_why_p2pool_waits() {
+        let now = Instant::now();
+        let cases: [(&str, &str, &str, Option<&str>, &str); 5] = [
+            (
+                "notice",
+                "No answer",
+                "for 2 s",
+                Some(
+                    "It gives P2Pool no answer. Check that it runs, and that url under \
+                     [bitcoinrpc] is right.",
+                ),
+                "No answer: It gives P2Pool no answer.",
+            ),
+            (
+                "urgent",
+                "Login refused",
+                "for 5 s",
+                Some(
+                    "It refuses P2Pool's login. Check username and password under [bitcoinrpc], \
+                     and restart P2Pool after changing them.",
+                ),
+                "Login refused: It refuses P2Pool's login.",
+            ),
+            (
+                "urgent",
+                "Out of date",
+                "for 2 s",
+                Some(
+                    "It has switched its RPC off, because its release is too old for the rules of \
+                     its network. Update it.",
+                ),
+                "Out of date: It has switched its RPC off, because its release is too old for the \
+                 rules of its network.",
+            ),
+            (
+                "urgent",
+                "Wrong chain",
+                "BCHN 29.2.1, block 930000, 8 peers",
+                Some(
+                    "The node in [bitcoinrpc] is on chain \"chip\", but bitcoin_cash_network = \
+                     \"regtest\" needs a node on chain \"regtest\". Point [bitcoinrpc] at a node \
+                     on Bitcoin Cash regtest, or set bitcoin_cash_network to the node's network.",
+                ),
+                "Wrong chain: The node in [bitcoinrpc] is on chain \"chip\", but \
+                 bitcoin_cash_network = \"regtest\" needs a node on chain \"regtest\".",
+            ),
+            (
+                "notice",
+                "Syncing, 29.9%",
+                "block 465000 of 930000",
+                None,
+                "Syncing, 29.9% (block 465000 of 930000)",
+            ),
+        ];
+        for (level, value, detail, message, expected) in cases {
+            let body = node_status_answer(level, value, detail, message);
+            let (answer, _) = status_probe(Some(&body));
+            let state = assess(&Seen::default(), &answer, now);
+            assert_eq!(state, State::WaitingForNode(expected.to_owned()));
+            assert_eq!(
+                state.summary(),
+                format!("waiting for the BCH node: {expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_good_bitcoin_node_check_is_not_waiting() {
+        let body = node_status_answer("good", "Synced", "BCHN 29.2.1, block 930000, 8 peers", None);
+        let (answer, _) = status_probe(Some(&body));
+        assert_eq!(
+            answer.node_check.as_ref().map(|check| check.level.as_str()),
+            Some("good")
+        );
+        assert_eq!(
+            assess(&Seen::default(), &answer, Instant::now()),
+            State::Starting
+        );
+    }
+
+    #[test]
+    fn an_answer_without_the_bitcoin_node_check_does_not_wait() {
+        let body = serde_json::json!({
+            "level": "notice",
+            "checks": [{
+                "name": "share_chain",
+                "label": "Share chain",
+                "level": "notice",
+                "value": "No shares yet",
+                "detail": "",
+                "message": null,
+                "progress": null
+            }]
+        })
+        .to_string();
+        let (answer, _) = status_probe(Some(body.as_bytes()));
+        assert!(answer.node_check.is_none());
+        assert_eq!(
+            assess(&Seen::default(), &answer, Instant::now()),
+            State::Starting
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_no_json_does_not_wait() {
+        let (answer, _) = status_probe(Some(b"not json"));
+        assert!(answer.node_check.is_none());
+        assert_eq!(
+            assess(&Seen::default(), &answer, Instant::now()),
+            State::Starting
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_too_long_is_not_read() {
+        let body = serde_json::json!({
+            "checks": [{
+                "name": "bitcoin_node",
+                "label": "BCH node",
+                "level": "urgent",
+                "value": "No answer",
+                "detail": "",
+                "message": null,
+                "progress": null
+            }],
+            "padding": "x".repeat(NODE_STATUS_LIMIT)
+        })
+        .to_string();
+        assert!(body.len() > NODE_STATUS_LIMIT);
+        let (answer, _) = status_probe(Some(body.as_bytes()));
+        assert!(answer.node_check.is_none());
+        assert_eq!(
+            assess(&Seen::default(), &answer, Instant::now()),
+            State::Starting
+        );
+    }
+
+    #[test]
+    fn node_status_text_is_cleaned_and_cut_for_the_screen() {
+        let long = format!("It {}. Check later.", "x".repeat(300));
+        let body = node_status_answer(
+            "notice",
+            "Bad\u{1b}[31m\u{7} \tvalue",
+            "block 1 of 2",
+            Some(&long),
+        );
+        let (answer, _) = status_probe(Some(&body));
+        let check = answer.node_check.unwrap();
+        assert_eq!(check.value, "Bad value");
+        let reason = waiting_reason(&check).unwrap();
+        assert!(reason.chars().count() <= NODE_TEXT_MAX);
+        assert!(!reason.chars().any(char::is_control));
+        assert!(reason.starts_with("Bad value: It "));
+    }
+
+    // What: a P2Pool that does not know `/node_status` (404) keeps the two
+    // old log lines as the reason on the screen.
+    // Look here if: the old log lines or the 404 fallback change.
+    #[test]
+    fn a_404_keeps_the_two_old_log_lines_working() {
+        let now = Instant::now();
+        let (answer, _) = status_probe(None);
+        assert!(answer.node_check.is_none());
+        let mut seen = Seen::default();
+        seen.line("2026-10-19 INFO Bitcoin node still syncing, checking again in 30s...");
+        assert_eq!(
+            assess(&seen, &answer, now),
+            State::WaitingForNode("it is still syncing".into())
+        );
+        let (answer, _) = status_probe(None);
+        assert!(answer.node_check.is_none());
+        let mut seen = Seen::default();
+        seen.line("ERROR Failed to verify Bitcoin node is ready: 401 Unauthorized");
+        assert_eq!(seen.node_failed.as_deref(), Some("401 Unauthorized"));
+        assert_eq!(assess(&seen, &answer, now), State::Starting);
     }
 
     const FAKE: &str = "PICKAXE_TEST_FAKE_P2POOL";
