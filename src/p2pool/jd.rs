@@ -1,6 +1,7 @@
 //! P2Pool-specific coinbase preparation stays in the P2Pool process. The
 //! miner's own BCH template and transaction list never leave this adapter
 //! until it sends the standard Full-Template Job Declaration, if selected.
+use crate::stratum_v2::coinbase_limit::Devices;
 use crate::stratum_v2::extensions::str0_255;
 use crate::stratum_v2::jd::declared::CoinbaseShape;
 use crate::stratum_v2::merge::commitment::AuxCommitment;
@@ -22,9 +23,19 @@ pub struct Plan {
     /// The operator's name (`--pool-tag`) as given, from which P2Pool writes
     /// the coinbase tag; empty when none.
     pub operator_name: String,
-    /// The tokens in hand and when each came.
-    pub tokens: Mutex<VecDeque<(Instant, Vec<u8>)>>,
+    pub tokens: Mutex<VecDeque<Token>>,
     pub consumed: AtomicUsize,
+    /// The Stratum V1 devices that mine the jobs.
+    pub devices: Devices,
+}
+
+/// A job token in hand.
+#[derive(Debug)]
+pub struct Token {
+    pub came: Instant,
+    /// The coinbase length it was asked for with, if any.
+    pub length: Option<u32>,
+    pub bytes: Vec<u8>,
 }
 
 impl PartialEq for Plan {
@@ -76,7 +87,8 @@ pub const PREPARE_DEADLINE: Duration = Duration::from_secs(2);
 // and refuses it (HTTP 503) once the next share is in, about every ten
 // seconds. Two tokens are kept ahead, so between retries five seconds apart
 // each one sent was ten seconds old, and devices had no work for up to 25 s
-// after a block.
+// after a block. A token asked for before a device with a shorter coinbase
+// length came is dropped the same way: its job would be too long for it.
 // Look here if: preparations fail with "anchors differ", or wait for a token.
 /// How old a token may be when it is sent.
 const TOKEN_FRESH: Duration = Duration::from_secs(1);
@@ -111,12 +123,12 @@ impl Plan {
                     .tokens
                     .lock()
                     .map_err(|_| "P2Pool token queue unavailable")?;
-                while let Some((came, token)) = tokens.pop_front() {
+                while let Some(token) = tokens.pop_front() {
                     // Replenish even if the HTTP helper fails. Otherwise two
                     // preparation failures would permanently empty the queue.
                     self.consumed.fetch_add(1, Ordering::Relaxed);
-                    if is_fresh(came, Instant::now()) {
-                        return Ok(token);
+                    if is_fresh(token.came, Instant::now()) && self.devices.read(token.length) {
+                        return Ok(token.bytes);
                     }
                 }
             }
@@ -351,8 +363,9 @@ mod tests {
             payout: "test".into(),
             share_owner: "owner".into(),
             operator_name: String::new(),
-            tokens: Mutex::new(VecDeque::from([(Instant::now(), vec![1; 76])])),
+            tokens: Mutex::new(VecDeque::from([token(Instant::now(), None, 1)])),
             consumed: AtomicUsize::new(0),
+            devices: Devices::default(),
         };
         assert!(plan
             .prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], "", None)
@@ -372,14 +385,49 @@ mod tests {
     // Look here if: TOKEN_FRESH or take_token changes.
     #[test]
     fn an_old_token_is_replaced_before_the_request() {
+        let came = Instant::now() - TOKEN_FRESH - Duration::from_millis(500);
+        replaced([token(came, None, 1), token(came, None, 2)], None);
+    }
+
+    // What: a token that names no length, or one the newest device cannot
+    // read, is never sent, however new it is.
+    // Why: the job from it would be too long for that device.
+    // Look here if: an older ASIC behind Job Declaration finds no shares.
+    #[test]
+    fn a_token_for_a_longer_coinbase_is_replaced_before_the_request() {
+        let now = Instant::now();
+        replaced([token(now, None, 1), token(now, Some(751), 2)], Some(750));
+    }
+
+    #[test]
+    fn a_token_for_a_coinbase_every_device_reads_is_sent() {
+        for (length, shortest) in [(Some(750), Some(750)), (Some(500), Some(750)), (None, None)] {
+            let plan = super::fake::plan("http://127.0.0.1:1/", "owner", 0);
+            let _device = shortest.map(|bytes| plan.devices.connect(bytes));
+            plan.tokens
+                .lock()
+                .unwrap()
+                .push_back(token(Instant::now(), length, 7));
+            assert_eq!(plan.take_token(), Ok(vec![7; 76]), "{length:?}");
+        }
+    }
+
+    fn token(came: Instant, length: Option<u32>, byte: u8) -> Token {
+        Token {
+            came,
+            length,
+            bytes: vec![byte; 76],
+        }
+    }
+
+    /// Neither of `useless` is sent while a device that reads `shortest` is
+    /// there, but the token that the session brings for them.
+    fn replaced(useless: [Token; 2], shortest: Option<u32>) {
         use super::fake::{plan, serve, Answer};
         let (url, requests) = serve(vec![Answer::Valid]);
         let plan = plan(&url, "owner", 0);
-        let came = Instant::now() - TOKEN_FRESH - Duration::from_millis(500);
-        plan.tokens
-            .lock()
-            .unwrap()
-            .extend([(came, vec![1; 76]), (came, vec![2; 76])]);
+        let _device = shortest.map(|bytes| plan.devices.connect(bytes));
+        plan.tokens.lock().unwrap().extend(useless);
         std::thread::scope(|scope| {
             let preparing =
                 scope.spawn(|| plan.prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], "", None));
@@ -391,7 +439,7 @@ mod tests {
             plan.tokens
                 .lock()
                 .unwrap()
-                .push_back((Instant::now(), vec![7; 76]));
+                .push_back(token(Instant::now(), shortest, 7));
             assert_eq!(preparing.join().unwrap().unwrap().token, vec![7; 76]);
         });
         let requests = requests.lock().unwrap();
@@ -482,10 +530,10 @@ mod tests {
         use super::fake::{plan, serve, Answer};
         let (url, requests) = serve(vec![Answer::Valid]);
         let plan = plan(&url, "owner", 0);
-        plan.tokens
-            .lock()
-            .unwrap()
-            .push_back((Instant::now(), vec![5; 93]));
+        plan.tokens.lock().unwrap().push_back(Token {
+            bytes: vec![5; 93],
+            ..token(Instant::now(), None, 5)
+        });
         let prepared = plan
             .prepare(100, 0x1d00ffff, &[2; 32], 10000, &[1, 100], "", None)
             .unwrap();
@@ -694,9 +742,16 @@ pub(crate) mod fake {
             operator_name: String::new(),
             // They stay fresh: no session replaces them.
             tokens: Mutex::new(
-                vec![(Instant::now() + Duration::from_secs(3_600), vec![1; 76]); tokens].into(),
+                (0..tokens)
+                    .map(|_| Token {
+                        came: Instant::now() + Duration::from_secs(3_600),
+                        length: None,
+                        bytes: vec![1; 76],
+                    })
+                    .collect(),
             ),
             consumed: AtomicUsize::new(0),
+            devices: Devices::default(),
         }
     }
 }

@@ -11,7 +11,7 @@ mod bch;
 #[cfg(feature = "stratum-v2")]
 pub mod channel;
 #[cfg(feature = "stratum-v2")]
-mod coinbase_limit;
+pub(crate) mod coinbase_limit;
 #[cfg(feature = "stratum-v2")]
 pub mod command;
 #[cfg(feature = "stratum-v2")]

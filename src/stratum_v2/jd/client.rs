@@ -21,6 +21,7 @@ use crate::{
     p2pool::jd::Prepared,
     stratum_v2::{
         chunks::{self, Sequences},
+        coinbase_limit::{self, Devices},
         extensions::{
             core_str0_255, negotiation_wait, pages, str0_255, ungranted,
             AllocateMiningJobTokenCoinbaseOutputs, DeclareMiningJobCoinbaseSuffix,
@@ -132,6 +133,9 @@ pub struct JdTarget {
     /// The pool's second node, which checks every payout answer
     /// (VerifyPayoutOutputs, `verify`); `None` checks none.
     pub verify: Option<VerifyNode>,
+    /// The Stratum V1 devices that mine the jobs; none are counted unless
+    /// P2Pool prepares them.
+    pub devices: Devices,
 }
 
 // The miner's donation at a Pickaxe pool
@@ -758,9 +762,14 @@ fn uplink(
         return Err("the pool's extranonce space is too small for Job Declaration".into());
     }
     let compact = rollable < JD_ROLLABLE;
-    let mut requests = 0u32;
+    let mut requests = Requests {
+        login,
+        devices: target.devices.clone(),
+        last: 0,
+        lengths: HashMap::new(),
+    };
     for _ in 0..TOKENS_AHEAD {
-        allocate(&login, &mut jd, &mut requests)?;
+        requests.allocate(&mut jd)?;
     }
     let mut tokens: VecDeque<Token> = VecDeque::new();
     // Token outputs over 65,535 bytes arrive as AllocateMiningJobToken.
@@ -800,11 +809,13 @@ fn uplink(
                 payout: payout.to_owned(),
                 share_owner: share_owner.to_owned(),
                 operator_name: target.operator_name.clone(),
-                tokens: std::sync::Mutex::new(VecDeque::from([(
-                    Instant::now(),
-                    first.bytes.clone(),
-                )])),
+                tokens: std::sync::Mutex::new(VecDeque::from([crate::p2pool::jd::Token {
+                    came: Instant::now(),
+                    length: requests.length(first.request),
+                    bytes: first.bytes.clone(),
+                }])),
                 consumed: std::sync::atomic::AtomicUsize::new(0),
+                devices: target.devices.clone(),
             }))
         })
         .transpose()?;
@@ -866,7 +877,7 @@ fn uplink(
         }
         if let Some(p2pool) = &plan.p2pool {
             for _ in 0..p2pool.consumed.swap(0, Ordering::Relaxed) {
-                allocate(&login, &mut jd, &mut requests)?;
+                requests.allocate(&mut jd)?;
             }
         }
         // The next preparation's request (see `PayoutWork`).
@@ -882,7 +893,7 @@ fn uplink(
             if let Some(work) = payout.as_mut() {
                 if work.idle() {
                     if let Some(token) = tokens.pop_front() {
-                        allocate(&login, &mut jd, &mut requests)?;
+                        requests.allocate(&mut jd)?;
                         let id = next_payout;
                         next_payout = next_payout.wrapping_add(1);
                         jd.send(work.request(id, token)?)?;
@@ -906,7 +917,9 @@ fn uplink(
             verifier.note_epoch(epoch);
             match payout.as_mut() {
                 Some(work) => {
-                    if let Some(prepared) = work.check(verifier, &login, epoch, Instant::now())? {
+                    if let Some(prepared) =
+                        work.check(verifier, &requests.login, epoch, Instant::now())?
+                    {
                         payout = None;
                         if prepared {
                             status.update(|summary| {
@@ -988,7 +1001,7 @@ fn uplink(
                             .ok_or("malformed PayoutOutputsStale")?;
                         epoch += 1;
                         for _ in tokens.drain(..) {
-                            allocate(&login, &mut jd, &mut requests)?;
+                            requests.allocate(&mut jd)?;
                         }
                     }
                     (LARGE_TEMPLATES, PROVIDE_MISSING_TRANSACTIONS_POSITIONS)
@@ -1040,7 +1053,11 @@ fn uplink(
                         if queued.len() >= TOKENS_AHEAD {
                             return Err("unsolicited P2Pool job tokens".into());
                         }
-                        queued.push_back((Instant::now(), token.bytes));
+                        queued.push_back(crate::p2pool::jd::Token {
+                            came: Instant::now(),
+                            length: requests.length(token.request),
+                            bytes: token.bytes,
+                        });
                         continue;
                     }
                     // Under the pool's own outputs a change of
@@ -1316,7 +1333,7 @@ fn uplink(
                     },
                 };
                 if queued && plan.p2pool.is_none() {
-                    allocate(&login, &mut jd, &mut requests)?;
+                    requests.allocate(&mut jd)?;
                 }
                 if full {
                     let request = next_declaration;
@@ -1647,6 +1664,7 @@ fn granted_by(reply: &mut SerializedFrame, requested: &[u16]) -> Result<Granted,
 /// reservation a 0x5052 answer must fit), its rates when it is a Pickaxe
 /// pool's, and the PayoutOutputsStale notices seen when it arrived.
 struct Token {
+    request: u32,
     bytes: Vec<u8>,
     reservation: usize,
     rates: super::token::PoolRates,
@@ -2126,16 +2144,40 @@ fn answer(receiver: &mut Receiver, stop: &AtomicBool) -> Result<SerializedFrame,
     Err("the pool did not answer".into())
 }
 
-fn allocate(login: &str, jd: &mut Sender, requests: &mut u32) -> Result<(), String> {
-    *requests = requests.wrapping_add(1);
-    jd.send(encoded(
-        AllocateMiningJobToken {
-            user_identifier: login.try_into().map_err(|_| "identity too long")?,
-            request_id: *requests,
-        },
-        MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN,
-        false,
-    )?)
+/// A session's requests for job tokens.
+struct Requests {
+    login: String,
+    devices: Devices,
+    last: u32,
+    /// The coinbase length that a request on its way was made for.
+    lengths: HashMap<u32, u32>,
+}
+
+impl Requests {
+    /// Asks for one token, for a coinbase that every connected device reads.
+    fn allocate(&mut self, jd: &mut Sender) -> Result<(), String> {
+        self.last = self.last.wrapping_add(1);
+        let length = self.devices.shortest();
+        let named = length.and_then(|bytes| coinbase_limit::naming(&self.login, bytes));
+        let login = named.as_deref().unwrap_or(&self.login);
+        jd.send(encoded(
+            AllocateMiningJobToken {
+                user_identifier: login.try_into().map_err(|_| "identity too long")?,
+                request_id: self.last,
+            },
+            MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN,
+            false,
+        )?)?;
+        if let Some(bytes) = length {
+            self.lengths.insert(self.last, bytes);
+        }
+        Ok(())
+    }
+
+    /// The length that `request`, now answered, was made for.
+    fn length(&mut self, request: u32) -> Option<u32> {
+        self.lengths.remove(&request)
+    }
 }
 
 /// The coinbase size limit of the newest template published (today's
@@ -2250,6 +2292,7 @@ fn token_for(
         .collect();
     Ok((
         Token {
+            request: success.request_id,
             bytes,
             reservation: outputs.len(),
             rates,
@@ -2598,6 +2641,7 @@ mod tests {
                 .map(|bps| Arc::new(RwLock::new(BchDonation::try_from(bps).unwrap()))),
             operator_name: String::new(),
             verify: None,
+            devices: Devices::default(),
         };
         assert_eq!(target(None).login(), "bchtest:qq.rig");
         assert_eq!(
@@ -2875,6 +2919,7 @@ mod tests {
             pickaxe_donation: None,
             operator_name: String::new(),
             verify: None,
+            devices: Devices::default(),
         };
         let (handle, _worker) = spawn_p2pool(
             vec![target],
@@ -2986,6 +3031,7 @@ mod tests {
                 // P2Pool writes the coinbase tag from it.
                 operator_name: "Pickaxe JD test".into(),
                 verify: None,
+                devices: Devices::default(),
             };
             let session_stop = Arc::new(AtomicBool::new(false));
             let guard = Stop(session_stop.clone());
@@ -3471,6 +3517,7 @@ mod tests {
                 pickaxe_donation: None,
                 operator_name: String::new(),
                 verify: None,
+                devices: Devices::default(),
             };
             let result = setup_jd(&target, full);
             let setups = server.join().unwrap();
@@ -3489,8 +3536,8 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     enum Seen {
         /// The extensions its Job Declaration connection had been asked for
-        /// when the client wanted a token.
-        Asked(Vec<u16>),
+        /// when the client wanted a token, and the login it wanted it for.
+        Asked(Vec<u16>, String),
         /// A share: the job it names, and its nonce.
         Share(u32, u32),
     }
@@ -3554,12 +3601,13 @@ mod tests {
                     )
                     .unwrap()],
                     MESSAGE_TYPE_ALLOCATE_MINING_JOB_TOKEN => {
-                        let _ = report.send(Seen::Asked(asked.clone()));
+                        let request: AllocateMiningJobToken =
+                            binary_sv2::from_bytes(frame.payload()).unwrap();
+                        let login = request.user_identifier.as_utf8_or_hex();
+                        let _ = report.send(Seen::Asked(asked.clone(), login));
                         if !asked.contains(&LARGE_TEMPLATES) {
                             return;
                         }
-                        let request: AllocateMiningJobToken =
-                            binary_sv2::from_bytes(frame.payload()).unwrap();
                         vec![encoded(
                             AllocateMiningJobTokenSuccess {
                                 request_id: request.request_id,
@@ -3638,6 +3686,7 @@ mod tests {
             pickaxe_donation: None,
             operator_name: String::new(),
             verify: None,
+            devices: Devices::default(),
         };
         (target, seen)
     }
@@ -3673,11 +3722,12 @@ mod tests {
             let (mut target, seen) = scripted_pool(mode, vec![5; 93], [0xff; 32], [0xff; 32]);
             target.identity.push_str(",p2p=owner");
             target.p2pool_prepare_api = Some("http://127.0.0.1:1/jd_prepare".into());
+            let login = target.identity.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let (handle, worker) = spawn(vec![target], stop.clone());
             assert_eq!(
                 seen.recv_timeout(Duration::from_secs(5)),
-                Ok(Seen::Asked(vec![LARGE_TEMPLATES])),
+                Ok(Seen::Asked(vec![LARGE_TEMPLATES], login)),
                 "{}",
                 mode.as_str()
             );
@@ -3686,6 +3736,49 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
             worker.join().unwrap();
         }
+    }
+
+    // What: a session asks for its tokens without a length while no Stratum V1
+    // device is there. Once one is, the tokens in hand are not used for the
+    // next preparation, and the new ones name the shortest length.
+    // Why: a token sets the coinbase limit of the job it declares, and the
+    // device mines for nothing on a job that it cannot read.
+    // Look here if: `Requests`, `Plan::take_token` or the option's name
+    // changes.
+    #[test]
+    fn a_sessions_tokens_name_the_shortest_length_of_the_devices() {
+        let (mut target, seen) =
+            scripted_pool(JdMode::FullTemplate, vec![5; 93], [0xff; 32], [0xff; 32]);
+        target.identity.push_str(",p2p=owner");
+        target.p2pool_prepare_api = Some("http://127.0.0.1:1/jd_prepare".into());
+        let (login, devices) = (target.identity.clone(), target.devices.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (handle, worker) = spawn(vec![target], stop.clone());
+        let plan = until(&handle, || handle.status.plan.read().unwrap().clone());
+        let plan = plan.p2pool.as_ref().unwrap();
+        let lengths = || {
+            let tokens = plan.tokens.lock().unwrap();
+            let lengths: Vec<_> = tokens.iter().map(|token| token.length).collect();
+            (lengths.len() == TOKENS_AHEAD).then_some(lengths)
+        };
+        assert_eq!(until(&handle, lengths), [None, None]);
+        let _devices = [6_500, 750].map(|bytes| devices.connect(bytes));
+        // Nothing listens at the helper's address, so it fails after the
+        // token.
+        let failed = plan.prepare(100, 0x1d00ffff, &[2; 32], 10_000, &[1, 100], "", None);
+        assert_ne!(failed.unwrap_err(), crate::p2pool::jd::NO_TOKEN);
+        assert_eq!(until(&handle, lengths), [Some(750), Some(750)]);
+        let asked: Vec<_> = seen
+            .try_iter()
+            .map(|seen| match seen {
+                Seen::Asked(_, login) => login,
+                Seen::Share(..) => panic!("no share was sent"),
+            })
+            .collect();
+        let named = format!("{login},max-coinbase=750");
+        assert!(asked == [&login, &login, &named, &named, &named].map(String::as_str));
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
     }
 
     // What: the plan opens at the channel's share target and follows the
@@ -3757,7 +3850,7 @@ mod tests {
             while shares.last() != Some(&(2, 8)) {
                 match seen.recv_timeout(Duration::from_secs(5)).unwrap() {
                     Seen::Share(job, nonce) => shares.push((job, nonce)),
-                    Seen::Asked(_) => (),
+                    Seen::Asked(..) => (),
                 }
             }
             assert_eq!(shares, sent);
@@ -3956,6 +4049,7 @@ mod tests {
         let ask = asks.recv_timeout(Duration::from_secs(5)).unwrap();
         let mut work = PayoutWork::new(ask);
         let token = |epoch: u64| Token {
+            request: 1,
             bytes: vec![0xaa; 26],
             reservation: 64,
             rates: super::super::token::PoolRates {
@@ -4339,6 +4433,7 @@ mod tests {
             pickaxe_donation: None,
             operator_name: String::new(),
             verify: None,
+            devices: Devices::default(),
         };
         (target, seen, done)
     }
