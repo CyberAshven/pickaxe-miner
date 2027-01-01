@@ -1,11 +1,10 @@
 //! The decisions of a live P2Pool update, as pure functions over a small
 //! saved state. The worker (`worker.rs`) runs them against the P2Pool
-//! child: it asks `decide` what to do with a release it found, `health`
-//! whether the new build came up, and `housekeeping` when to drop the
-//! share-chain store it set aside. Only `load`, `save` and the three store
-//! functions touch the disk.
+//! child: it asks `decide` what to do with a release it found, and `health`
+//! whether the new build came up. Only `load` and `save` touch the disk; the
+//! share-chain stores are `store.rs`'s.
 
-use super::release::{Installed, Release, ReleaseInfo, Verified};
+use super::release::{Installed, Release, Verified};
 use crate::update::release::Version;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -15,9 +14,6 @@ use std::time::Duration;
 pub const CHECK_EVERY: Duration = Duration::from_secs(600);
 /// How long a new build has to answer before it is rolled back.
 pub const HEALTH_WINDOW: Duration = Duration::from_secs(120);
-/// Seconds a healthy update keeps the old share-chain store before it is
-/// deleted.
-pub const KEEP_ASIDE: u64 = 86_400;
 
 /// One P2Pool build: its tag and the SHA-256 of its archive in lowercase
 /// hex. P2Pool moves tags, so the tag alone does not name a build.
@@ -26,6 +22,10 @@ pub const KEEP_ASIDE: u64 = 86_400;
 pub struct Build {
     pub tag: String,
     pub sha256: String,
+    /// The store format its signed `release.json` named, when it had one.
+    /// It tells no builds apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_format: Option<u32>,
 }
 
 impl Build {
@@ -33,6 +33,7 @@ impl Build {
         Self {
             tag: installed.tag.clone(),
             sha256: installed.sha256.to_ascii_lowercase(),
+            store_format: installed.store_format,
         }
     }
 
@@ -40,6 +41,7 @@ impl Build {
         Self {
             tag: release.tag.clone(),
             sha256: hex::encode(verified.sha256),
+            store_format: verified.info.as_ref().map(|info| info.store_format),
         }
     }
 
@@ -55,10 +57,8 @@ impl Build {
 pub struct Swap {
     pub from: Build,
     pub to: Build,
-    /// Unix seconds when the new build was installed.
+    /// Unix seconds when the new build was started.
     pub started_at: u64,
-    /// The old share-chain store was set aside for it.
-    pub aside: bool,
 }
 
 impl Swap {
@@ -77,8 +77,6 @@ pub struct UpdateState {
     /// rebuild on the same tag is.
     pub failed: Option<Build>,
     pub swap: Option<Swap>,
-    /// Unix seconds when a healthy update left an aside store behind.
-    pub aside_since: Option<u64>,
     /// The sentence the screen and status line show about the last update.
     pub last_update: Option<String>,
 }
@@ -130,12 +128,8 @@ pub enum Action {
     Install {
         release: Release,
         verified: Verified,
-        set_aside: bool,
     },
-    Rollback {
-        restore_store: bool,
-    },
-    DeleteAside,
+    Rollback,
     AskPickaxeUpdate,
     Wait(Duration),
 }
@@ -162,15 +156,6 @@ pub fn classify(release: Release, verified: Verified, running: Version) -> Offer
     }
 }
 
-/// Whether the share-chain store must be set aside for the new build: yes
-/// unless both store formats are known and equal.
-pub fn needs_aside(installed: &Installed, info: Option<&ReleaseInfo>) -> bool {
-    match (installed.store_format, info) {
-        (Some(have), Some(info)) => have != info.store_format,
-        _ => true,
-    }
-}
-
 /// What to do with `offer`. A signed one installs, unless this very build
 /// failed before; nothing else installs by itself. With `auto_update` off,
 /// or while a swap is open (the worker runs `health`, not this, until the
@@ -192,20 +177,13 @@ pub fn decide(
             if state.failed.as_ref().is_some_and(|failed| failed.same(&to)) {
                 return (next, Vec::new());
             }
-            let set_aside = needs_aside(installed, verified.info.as_ref());
             next.swap = Some(Swap {
                 from: Build::of_installed(installed),
                 to,
                 started_at: now,
-                aside: set_aside,
             });
             next.failed = None;
-            let action = Action::Install {
-                release,
-                verified,
-                set_aside,
-            };
-            (next, vec![action])
+            (next, vec![Action::Install { release, verified }])
         }
         Offer::Unsigned(release) => {
             next.last_update = Some(format!(
@@ -235,9 +213,8 @@ pub fn health(state: &UpdateState, answered: bool, now: u64) -> (UpdateState, Ve
     };
     if answered {
         next.swap = None;
-        if swap.aside {
-            next.aside_since = Some(now);
-        }
+        // It came late, after going back from it had failed.
+        next.failed = next.failed.filter(|failed| !failed.same(&swap.to));
         next.last_update = Some(format!(
             "Updated P2Pool {} to {}",
             swap.from.tag, swap.to.tag
@@ -248,24 +225,9 @@ pub fn health(state: &UpdateState, answered: bool, now: u64) -> (UpdateState, Ve
         next.swap = None;
         next.failed = Some(swap.to.clone());
         next.last_update = Some(swap.did_not_start());
-        let action = Action::Rollback {
-            restore_store: swap.aside,
-        };
-        return (next, vec![action]);
+        return (next, vec![Action::Rollback]);
     }
     (next, Vec::new())
-}
-
-/// Drops the aside store once the update has run healthy for a day.
-pub fn housekeeping(state: &UpdateState, now: u64) -> (UpdateState, Vec<Action>) {
-    let mut next = state.clone();
-    match state.aside_since {
-        Some(since) if now.saturating_sub(since) >= KEEP_ASIDE => {
-            next.aside_since = None;
-            (next, vec![Action::DeleteAside])
-        }
-        _ => (next, Vec::new()),
-    }
 }
 
 /// A swap found at start (Pickaxe or the machine stopped during it) gets a
@@ -277,53 +239,10 @@ pub fn resume(mut state: UpdateState, now: u64) -> UpdateState {
     state
 }
 
-/// Where the share-chain store goes aside: `<store>.previous`.
-pub fn aside_path(store: &Path) -> PathBuf {
-    let mut name = store.as_os_str().to_owned();
-    name.push(".previous");
-    PathBuf::from(name)
-}
-
-fn remove_any(path: &Path) -> Result<(), String> {
-    let result = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => Err(error),
-    };
-    result.map_err(|error| format!("{}: {error}", path.display()))
-}
-
-/// Moves the store aside, replacing an older aside store. No store is
-/// nothing to set aside. The old aside store is removed first, so when the
-/// rename then fails the store stays where it was and no aside store is left.
-pub fn store_aside(store: &Path) -> Result<(), String> {
-    if std::fs::symlink_metadata(store).is_err() {
-        return Ok(());
-    }
-    let aside = aside_path(store);
-    remove_any(&aside)?;
-    std::fs::rename(store, &aside)
-        .map_err(|error| format!("{} to {}: {error}", store.display(), aside.display()))
-}
-
-/// Puts the aside store back in place of the store. With no aside store it
-/// fails and leaves the store alone. The store is removed before the rename,
-/// so when the rename fails there is no store, and the aside store is still
-/// there to restore by hand.
-pub fn store_restore(store: &Path) -> Result<(), String> {
-    let aside = aside_path(store);
-    if std::fs::symlink_metadata(&aside).is_err() {
-        return Err(format!("{}: no store was set aside", aside.display()));
-    }
-    remove_any(store)?;
-    std::fs::rename(&aside, store)
-        .map_err(|error| format!("{} to {}: {error}", aside.display(), store.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::release::tests::feed_release;
+    use super::super::release::ReleaseInfo;
     use super::super::test_dir;
     use super::*;
     use crate::update::trust::{Trust, Unsigned};
@@ -368,19 +287,20 @@ mod tests {
         }
     }
 
-    fn swapping(aside: bool) -> UpdateState {
+    fn swapping() -> UpdateState {
         UpdateState {
             swap: Some(Swap {
                 from: Build {
                     tag: "v0.0.1".into(),
                     sha256: A.into(),
+                    ..Build::default()
                 },
                 to: Build {
                     tag: "v0.0.2".into(),
                     sha256: B.into(),
+                    ..Build::default()
                 },
                 started_at: 1000,
-                aside,
             }),
             ..UpdateState::default()
         }
@@ -395,12 +315,17 @@ mod tests {
         assert!(actions.is_empty());
     }
 
+    // What: a newer signed release installs, and the swap names both builds
+    // with their store formats.
+    // Why: whether the new build goes on with the store follows from these.
+    // Look here if: a new store format starts on the old store.
     #[test]
-    fn a_signed_newer_release_installs_and_sets_the_store_aside_when_formats_differ() {
+    fn a_signed_newer_release_installs_and_the_swap_knows_both_store_formats() {
         let state = UpdateState {
             failed: Some(Build {
                 tag: "v0.0.9".into(),
                 sha256: A.into(),
+                ..Build::default()
             }),
             ..UpdateState::default()
         };
@@ -411,76 +336,24 @@ mod tests {
             Some(Swap {
                 from: Build {
                     tag: "v0.0.1".into(),
-                    sha256: A.into()
+                    sha256: A.into(),
+                    store_format: Some(13),
                 },
                 to: Build {
                     tag: "v0.0.2".into(),
-                    sha256: B.into()
+                    sha256: B.into(),
+                    store_format: Some(14),
                 },
                 started_at: 77,
-                aside: true,
             })
         );
         assert_eq!(next.failed, None);
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Install {
-                set_aside: true,
-                ..
-            }]
-        ));
-    }
-
-    #[test]
-    fn the_same_store_format_keeps_the_store_in_place() {
-        let current = installed("v0.0.1", A, Some(14));
-        let (next, actions) = decide(
-            &UpdateState::default(),
-            &current,
-            signed(0xbb, Some(14)),
-            true,
-            1,
-        );
-        assert_eq!(next.swap.map(|swap| swap.aside), Some(false));
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Install {
-                set_aside: false,
-                ..
-            }]
-        ));
-    }
-
-    #[test]
-    fn an_unknown_store_format_sets_the_store_aside() {
-        let info = ReleaseInfo {
-            tag: "v0.0.2".into(),
-            store_format: 14,
-            min_pickaxe: None,
-        };
-        assert!(needs_aside(&installed("v0.0.1", A, None), Some(&info)));
-        assert!(needs_aside(&installed("v0.0.1", A, Some(14)), None));
-        assert!(!needs_aside(&installed("v0.0.1", A, Some(14)), Some(&info)));
-        let current = installed("v0.0.1", A, None);
-        let (_, actions) = decide(
-            &UpdateState::default(),
-            &current,
-            signed(0xbb, Some(14)),
-            true,
-            1,
-        );
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Install {
-                set_aside: true,
-                ..
-            }]
-        ));
+        assert!(matches!(actions.as_slice(), [Action::Install { .. }]));
     }
 
     #[test]
     fn an_open_swap_starts_and_changes_nothing() {
-        let state = swapping(true);
+        let state = swapping();
         let current = installed("v0.0.2", B, Some(14));
         let unsigned = Offer::Unsigned(feed_release(Some([0xcc; 32]), false));
         let needs = Offer::NeedsPickaxe {
@@ -500,6 +373,7 @@ mod tests {
             failed: Some(Build {
                 tag: "v0.0.2".into(),
                 sha256: "aa".repeat(32),
+                ..Build::default()
             }),
             ..UpdateState::default()
         };
@@ -590,50 +464,36 @@ mod tests {
     }
 
     #[test]
-    fn health_inside_the_window_settles_and_remembers_when_the_store_went_aside() {
-        let (next, actions) = health(&swapping(true), true, 1050);
+    fn health_inside_the_window_settles() {
+        let (next, actions) = health(&swapping(), true, 1050);
         assert!(actions.is_empty());
-        assert_eq!(next.swap, None);
-        assert_eq!(next.aside_since, Some(1050));
+        assert_eq!((next.swap, next.failed), (None, None));
         assert_eq!(
             next.last_update.as_deref(),
             Some("Updated P2Pool v0.0.1 to v0.0.2")
         );
-        let (next, _) = health(&swapping(false), true, 1050);
-        assert_eq!(next.aside_since, None);
     }
 
     #[test]
     fn no_answer_for_120_seconds_rolls_back_and_remembers_the_failed_build() {
-        let state = swapping(true);
+        let state = swapping();
         let (next, actions) = health(&state, false, 1000 + 119);
         assert_eq!(next, state);
         assert!(actions.is_empty());
         let (next, actions) = health(&state, false, 1000 + 120);
-        assert_eq!(
-            actions,
-            vec![Action::Rollback {
-                restore_store: true
-            }]
-        );
+        assert_eq!(actions, vec![Action::Rollback]);
         assert_eq!(next.swap, None);
         assert_eq!(
             next.failed,
             Some(Build {
                 tag: "v0.0.2".into(),
-                sha256: B.into()
+                sha256: B.into(),
+                ..Build::default()
             })
         );
         assert_eq!(
             next.last_update.as_deref(),
             Some("v0.0.2 did not start; back on v0.0.1")
-        );
-        let (_, actions) = health(&swapping(false), false, 1200);
-        assert_eq!(
-            actions,
-            vec![Action::Rollback {
-                restore_store: false
-            }]
         );
         // A clock that stepped back is not a panic, and not a rollback.
         let (next, actions) = health(&state, false, 10);
@@ -642,24 +502,8 @@ mod tests {
     }
 
     #[test]
-    fn the_aside_store_is_deleted_after_a_day_healthy() {
-        let state = UpdateState {
-            aside_since: Some(500),
-            ..UpdateState::default()
-        };
-        let (next, actions) = housekeeping(&state, 500 + 86_399);
-        assert_eq!(next, state);
-        assert!(actions.is_empty());
-        let (next, actions) = housekeeping(&state, 500 + 86_400);
-        assert_eq!(actions, vec![Action::DeleteAside]);
-        assert_eq!(next.aside_since, None);
-        let (_, actions) = housekeeping(&UpdateState::default(), u64::MAX);
-        assert!(actions.is_empty());
-    }
-
-    #[test]
     fn a_swap_interrupted_by_a_crash_restarts_its_health_window() {
-        let resumed = resume(swapping(true), 5000);
+        let resumed = resume(swapping(), 5000);
         assert_eq!(
             resumed.swap.as_ref().map(|swap| swap.started_at),
             Some(5000)
@@ -672,58 +516,27 @@ mod tests {
     }
 
     #[test]
-    fn store_aside_and_restore_round_trip_and_a_new_aside_replaces_the_old_one() {
-        let home = test_dir("autoupdate-store");
-        let store = home.join("store-chipnet-mini.db");
-        let aside = aside_path(&store);
-        assert_eq!(aside, home.join("store-chipnet-mini.db.previous"));
-        // Nothing to set aside is fine; nothing to restore is an error.
-        store_aside(&store).unwrap();
-        let error = store_restore(&store).unwrap_err();
-        assert!(error.contains("store-chipnet-mini.db.previous"), "{error}");
-        std::fs::create_dir_all(store.join("sub")).unwrap();
-        std::fs::write(store.join("sub/one"), b"one").unwrap();
-        store_aside(&store).unwrap();
-        assert!(!store.exists());
-        assert_eq!(std::fs::read(aside.join("sub/one")).unwrap(), b"one");
-        // A new store goes aside over the old aside one.
-        std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(store.join("two"), b"two").unwrap();
-        store_aside(&store).unwrap();
-        assert!(!aside.join("sub").exists());
-        assert_eq!(std::fs::read(aside.join("two")).unwrap(), b"two");
-        // Restore replaces whatever the new build left in the store.
-        std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(store.join("junk"), b"junk").unwrap();
-        store_restore(&store).unwrap();
-        assert_eq!(std::fs::read(store.join("two")).unwrap(), b"two");
-        assert!(!store.join("junk").exists());
-        assert!(!aside.exists());
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
     fn update_state_round_trips_and_ignores_unknown_fields() {
         let home = test_dir("autoupdate-state");
         assert_eq!(UpdateState::load(&home), UpdateState::default());
-        let mut state = swapping(true);
-        state.aside_since = Some(7);
+        let mut state = swapping();
         state.last_update = Some("Updated".into());
         state.failed = Some(Build {
             tag: "v0.0.3".into(),
             sha256: A.into(),
+            store_format: Some(15),
         });
         state.save(&home).unwrap();
         assert_eq!(UpdateState::load(&home), state);
         std::fs::write(
             home.join("update-state.json"),
-            r#"{"aside_since": 3, "from_a_newer_pickaxe": {"x": 1}}"#,
+            r#"{"aside_since": 3, "last_update": "Updated"}"#,
         )
         .unwrap();
         assert_eq!(
             UpdateState::load(&home),
             UpdateState {
-                aside_since: Some(3),
+                last_update: Some("Updated".into()),
                 ..UpdateState::default()
             }
         );

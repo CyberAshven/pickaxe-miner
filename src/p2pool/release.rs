@@ -200,6 +200,46 @@ impl Installed {
                 .digest
                 .is_none_or(|digest| self.sha256.eq_ignore_ascii_case(&hex::encode(digest)))
     }
+
+    /// This build with `current` to roll back to. The same build again keeps the
+    /// one it had; another one (a new tag, or this tag rebuilt) becomes it.
+    pub(super) fn after(self, current: Installed) -> Self {
+        let previous = if current.sha256.eq_ignore_ascii_case(&self.sha256) {
+            current.previous
+        } else {
+            Some(Box::new(Installed {
+                previous: None,
+                ..current
+            }))
+        };
+        Self { previous, ..self }
+    }
+
+    /// The version to go back to, with this one to return to.
+    pub(super) fn the_one_before(mut self) -> Result<Self, String> {
+        let previous = self
+            .previous
+            .take()
+            .ok_or("there is no earlier P2Pool version to go back to")?;
+        if !previous.binary.is_file() {
+            return Err(format!("{} is gone", previous.binary.display()));
+        }
+        Ok(Self {
+            previous: Some(Box::new(self)),
+            ..*previous
+        })
+    }
+
+    /// Whether `release` is the build that somebody, or the update worker, went
+    /// back from: the other one of the two, installed later. It is not put in
+    /// again by itself. The one from before an update is, when it is the newest
+    /// again because its successor was withdrawn.
+    pub fn went_back_from(&self, release: &Release) -> bool {
+        let previous = self.previous.as_ref();
+        previous.is_some_and(|previous| {
+            previous.installed_at >= self.installed_at && previous.is(release)
+        })
+    }
 }
 
 /// `tag build 1a2b3c4d`: the first 8 hex digits of the archive's SHA-256.
@@ -463,26 +503,34 @@ pub fn install_verified(
     verified: &Verified,
     feed: &dyn Feed,
 ) -> Result<Installed, String> {
+    record(home, fetch(home, release, verified, feed)?)
+}
+
+/// The first half of `install_verified`: the release lies unpacked beside the
+/// others, and installed.json does not name it yet.
+pub(super) fn fetch(
+    home: &Path,
+    release: &Release,
+    verified: &Verified,
+    feed: &dyn Feed,
+) -> Result<Installed, String> {
     let archive = feed.get(
         &release.asset_url,
         "application/octet-stream",
         ARCHIVE_LIMIT,
     )?;
-    let mut installed = install_archive(
+    let unpacked = unpack(
         home,
         &release.tag,
         &release.asset,
         &archive,
         verified.sha256,
     )?;
-    let signed = verified.trust.is_signed();
-    let store_format = verified.info.as_ref().map(|info| info.store_format);
-    if signed || store_format.is_some() {
-        installed.signed = signed;
-        installed.store_format = store_format;
-        save(home, &installed)?;
-    }
-    Ok(installed)
+    Ok(Installed {
+        signed: verified.trust.is_signed(),
+        store_format: verified.info.as_ref().map(|info| info.store_format),
+        ..unpacked
+    })
 }
 
 /// The SHA-256 a `.sha256` file publishes: `HEX`, `HEX  NAME` or
@@ -508,11 +556,23 @@ pub(crate) fn parse_sha256(text: &str, asset: &str) -> Result<[u8; 32], String> 
     Err(format!("the .sha256 file names no checksum for {asset}"))
 }
 
-/// Installs a downloaded archive whose SHA-256 must be `expected`: unpacks
-/// it into `versions/<tag>-<first 12 hex of its SHA-256>`, finds the node
-/// binary and records it, keeping the version before it. A tag rebuilt
-/// gets a folder of its own, so the build before it stays to roll back to.
+/// Installs a downloaded archive whose SHA-256 must be `expected` and records
+/// it, keeping the version before it.
 pub fn install_archive(
+    home: &Path,
+    tag: &str,
+    asset: &str,
+    archive: &[u8],
+    expected: [u8; 32],
+) -> Result<Installed, String> {
+    record(home, unpack(home, tag, asset, archive, expected)?)
+}
+
+/// Unpacks a downloaded archive whose SHA-256 must be `expected` into
+/// `versions/<tag>-<first 12 hex of its SHA-256>` and finds the node binary. A
+/// tag rebuilt gets a folder of its own, so the build before it stays to roll
+/// back to.
+fn unpack(
     home: &Path,
     tag: &str,
     asset: &str,
@@ -554,52 +614,42 @@ pub fn install_archive(
     }
     std::fs::rename(&staging, &destination)
         .map_err(|error| format!("{}: {error}", destination.display()))?;
-    let binary = destination.join(found.strip_prefix(&staging).unwrap_or(&found));
-    // The same build again keeps the version to roll back to; another one
-    // (a new tag, or this tag rebuilt) becomes it.
-    let previous = match installed(home)? {
-        Some(current) if current.sha256.eq_ignore_ascii_case(&sha256) => current.previous,
-        Some(mut current) => {
-            current.previous = None;
-            Some(Box::new(current))
-        }
-        None => None,
-    };
-    let record = Installed {
+    Ok(Installed {
         tag: tag.to_owned(),
-        binary,
+        binary: destination.join(found.strip_prefix(&staging).unwrap_or(&found)),
         sha256,
         installed_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs()),
         signed: false,
         store_format: None,
-        previous,
+        previous: None,
+    })
+}
+
+/// Names `new` in installed.json, with the version before it to roll back to.
+fn record(home: &Path, new: Installed) -> Result<Installed, String> {
+    let record = match installed(home)? {
+        Some(current) => new.after(current),
+        None => new,
     };
     save(home, &record)?;
     Ok(record)
 }
 
-fn save(home: &Path, record: &Installed) -> Result<(), String> {
+pub(super) fn save(home: &Path, record: &Installed) -> Result<(), String> {
     let text = serde_json::to_string_pretty(record).map_err(|error| error.to_string())?;
-    super::write_atomically(&record_path(home), text.as_bytes())
+    let path = record_path(home);
+    super::store::step(&path)?;
+    super::write_atomically(&path, text.as_bytes())
 }
 
 /// Goes back to the version before the installed one; the installed one
 /// becomes the version to go back to.
 pub fn rollback(home: &Path) -> Result<Installed, String> {
-    let current = installed(home)?.ok_or("P2Pool is not installed")?;
-    let mut previous = *current
-        .previous
-        .clone()
-        .ok_or("there is no earlier P2Pool version to go back to")?;
-    if !previous.binary.is_file() {
-        return Err(format!("{} is gone", previous.binary.display()));
-    }
-    previous.previous = Some(Box::new(Installed {
-        previous: None,
-        ..current
-    }));
+    let previous = installed(home)?
+        .ok_or("P2Pool is not installed")?
+        .the_one_before()?;
     save(home, &previous)?;
     Ok(previous)
 }

@@ -1,7 +1,7 @@
 //! The P2Pool child in a slot that can be swapped: the update worker stops
-//! the running P2Pool gracefully, moves the share-chain store when the new
-//! version needs it, and starts the new binary, all behind one call.
-use super::launch::{Plan, State, Supervisor};
+//! the running P2Pool gracefully, readies the share-chain store for the new
+//! version, and starts the new binary, all behind one call.
+use super::launch::{Command, Plan, State, Supervisor};
 use super::release::Installed;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -12,13 +12,14 @@ pub trait Target: Send + Sync {
     /// True once the P2Pool API answered since the last start.
     fn api_answered(&self) -> bool;
     fn state(&self) -> State;
-    /// Stops the current child gracefully, runs `between` (the store
-    /// move), then starts `installed`. When `between` or writing the new
-    /// configuration fails, the previous version is started again and the
-    /// error returned. A new binary that cannot run is not caught here: the
-    /// supervisor keeps retrying it, and the caller's health check
-    /// (`api_answered`) decides whether to roll back. After `Slot::stop` it
-    /// returns an error and runs nothing.
+    /// Writes the configuration of `installed`, stops the current child
+    /// gracefully, runs `between` (which readies the store) and starts
+    /// `installed`. When the configuration cannot be written, the current
+    /// child runs on. Nothing can fail after `between`, so any other error is
+    /// its own, and the previous version is started again. A new binary that
+    /// cannot run is not caught here: the supervisor keeps retrying it, and
+    /// the caller's health check (`api_answered`) decides whether to roll
+    /// back. After `Slot::stop` it returns an error and runs nothing.
     fn replace(
         &self,
         installed: Installed,
@@ -69,12 +70,6 @@ impl Slot {
         if let Some(supervisor) = supervisor {
             supervisor.stop();
         }
-    }
-
-    fn start_with(&self, plan: &Plan) -> Result<(), String> {
-        let command = plan.command()?;
-        *lock(&self.supervisor) = Some(Supervisor::start(command, Some(self.api_port)));
-        Ok(())
     }
 
     /// The plan of the version that runs now, its peers already chosen.
@@ -139,6 +134,12 @@ impl Target for Slot {
             return Err("P2Pool is stopping".into());
         }
         let old = lock(&self.plan).clone();
+        let mut next = old.clone();
+        next.binary = installed.binary.clone();
+        next.tag = installed.tag.clone();
+        // On a full disk this fails, and then P2Pool must not be down: the
+        // configuration of the previous version could not be written either.
+        let command = next.command()?;
         // Stopping joins the supervise thread, which ends the child with
         // SIGTERM and a kill after the grace.
         let supervisor = lock(&self.supervisor).take();
@@ -148,31 +149,27 @@ impl Target for Slot {
         if *lock(&self.stopped) {
             return Err("P2Pool is stopping".into());
         }
-        let started = between().and_then(|()| {
-            let mut next = old.clone();
-            next.binary = installed.binary.clone();
-            next.tag = installed.tag.clone();
-            self.start_with(&next).map(|()| next)
-        });
-        match started {
-            Ok(next) => {
-                *lock(&self.plan) = next;
-                *lock(&self.installed) = installed;
-                Ok(())
-            }
-            Err(error) => match self.start_with(&old) {
-                Ok(()) => Err(error),
-                Err(again) => Err(format!(
-                    "{error}; the previous version did not start again: {again}"
-                )),
-            },
-        }
+        let done = between();
+        let command = if done.is_ok() {
+            *lock(&self.plan) = next;
+            *lock(&self.installed) = installed;
+            command
+        } else {
+            // The configuration that lies there now differs only in the tag it
+            // names, so the previous version starts on a full disk, too.
+            old.command().unwrap_or(Command {
+                program: old.binary,
+                ..command
+            })
+        };
+        *lock(&self.supervisor) = Some(Supervisor::start(command, Some(self.api_port)));
+        done
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::super::launch::{Command, STOP_GRACE};
+    use super::super::launch::STOP_GRACE;
     use super::super::{test_dir, Settings, ShareChain};
     use super::*;
     use crate::config::MiningNetwork;
@@ -366,9 +363,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // What: when `between` fails, the old version starts again.
-    // Why: the running version must not stay down after a failed move.
-    // Look here if: the slot is empty or reports the new version.
     // What: after stop, replace fails and runs neither `between` nor a start.
     // Why: shutdown must not move the store or start P2Pool again.
     // Look here if: `between` ran or the new marker file exists.
@@ -396,22 +390,66 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // What: the configuration of the new version cannot be written.
+    // Why: `between` gives the store away, so the previous version would run on
+    // one that is not its own any more. And once stopped it stayed down, since
+    // its own configuration could not be written either.
+    // Look here if: `between` was called, or P2Pool is down after an update on
+    // a full disk.
+    #[test]
+    fn p2pool_runs_on_when_the_configuration_cannot_be_written() {
+        let dir = test_dir("slot-no-config");
+        let old = well_behaved(&dir, "old");
+        let plan = plan(&dir, old.clone());
+        let config = dir.join("chipnet.toml");
+        let slot = Slot::start(plan, installed("v1", old.clone()), 1).unwrap();
+        wait_for(&dir.join("old.start"));
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir_all(config.join("in the way")).unwrap();
+        let mut called = false;
+        let replaced = slot.replace(installed("v2", old), &mut || {
+            called = true;
+            Ok(())
+        });
+        assert!(replaced.is_err() && !called, "{replaced:?} {called}");
+        assert_eq!(slot.installed().tag, "v1");
+        assert!(!dir.join("old.term").exists());
+        assert_ne!(slot.state(), State::Stopped);
+        slot.stop();
+        assert!(dir.join("old.term").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // What: when `between` fails, the old version starts again, also when no
+    // configuration can be written any more.
+    // Why: the running version must not stay down after a failed move, and
+    // what stops the move is often a full disk.
+    // Look here if: the slot is empty or reports the new version.
     #[test]
     fn a_failed_between_starts_the_previous_version_again() {
-        let dir = test_dir("slot-between-fails");
-        let old = well_behaved(&dir, "old");
-        let new = well_behaved(&dir, "new");
-        let slot = Slot::start(plan(&dir, old.clone()), installed("v1", old), 1).unwrap();
-        wait_for(&dir.join("old.start"));
-        std::fs::remove_file(dir.join("old.start")).unwrap();
-        let error = slot
-            .replace(installed("v2", new), &mut || Err("disk full".into()))
-            .unwrap_err();
-        assert_eq!(error, "disk full");
-        wait_for(&dir.join("old.start"));
-        assert!(!dir.join("new.start").exists());
-        assert_eq!(slot.installed().tag, "v1");
-        slot.stop();
-        std::fs::remove_dir_all(&dir).unwrap();
+        for writable in [true, false] {
+            let dir = test_dir("slot-between-fails");
+            let old = well_behaved(&dir, "old");
+            let new = well_behaved(&dir, "new");
+            let slot = Slot::start(plan(&dir, old.clone()), installed("v1", old), 1).unwrap();
+            wait_for(&dir.join("old.start"));
+            std::fs::remove_file(dir.join("old.start")).unwrap();
+            let config = dir.join("chipnet.toml");
+            let error = slot
+                .replace(installed("v2", new), &mut || {
+                    if !writable {
+                        std::fs::remove_file(&config).unwrap();
+                        std::fs::create_dir_all(config.join("in the way")).unwrap();
+                    }
+                    Err("disk full".into())
+                })
+                .unwrap_err();
+            assert_eq!(error, "disk full");
+            wait_for(&dir.join("old.start"));
+            assert!(!dir.join("new.start").exists());
+            assert_eq!(slot.installed().tag, "v1");
+            slot.stop();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }
