@@ -277,9 +277,10 @@ fn roll_back(ctx: &Context, swap: &Swap) -> Result<(), String> {
     } else {
         named.clone()
     };
+    let wanted = next.clone();
     // Also changed while the new build stopped, which takes up to 10 seconds.
     change_over(ctx, next, &swap.to, false, || match recorded(ctx)? {
-        now if now == named => Ok(()),
+        now if now == named || now == wanted => Ok(()),
         now => Err(format!("installed.json names {} by now", now.tag)),
     })?;
     lock(&ctx.report).rolled_back = true;
@@ -1248,6 +1249,30 @@ pub(crate) mod tests {
         assert_eq!(p2pool("c", &store).as_deref(), Ok("abc"));
         let note = Some("v0.0.2 did not start; now on v0.0.3");
         assert_eq!((state.last_update.as_deref(), state.swap), (note, None));
+        std::fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    // What: somebody goes back by hand while the silent build stops.
+    // Why: that is where the way back leads anyway.
+    // Look here if: P2Pool takes two minutes more to come back.
+    #[test]
+    fn a_rollback_by_hand_while_the_silent_build_stops_costs_no_time() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
+        let s = on_a_store("worker-back-meanwhile", STORE_FORMAT);
+        let (state, _) = tick(&s.ctx, UpdateState::default(), 1000);
+        s.target.answered.store(false, Ordering::SeqCst);
+        let home = s.home.clone();
+        *s.target.while_it_stops.lock().unwrap() = Some(Box::new(move || {
+            release::rollback(&home).unwrap();
+        }));
+        let (state, _) = tick(&s.ctx, state, 1120);
+        assert_eq!(s.target.installed().tag, "v0.0.1");
+        assert_eq!(installed_now(&s).tag, "v0.0.1");
+        let note = Some("v0.0.2 did not start; back on v0.0.1");
+        assert_eq!(state.last_update.as_deref(), note);
+        assert_eq!(p2pool("a", &s.ctx.store).as_deref(), Ok("aa"));
         std::fs::remove_dir_all(&s.home).unwrap();
     }
 

@@ -120,12 +120,14 @@ fn clear(path: &Path) -> Result<(), String> {
 }
 
 /// Deletes `folder`, which is `store` or lies beside it. It loses its name
-/// first, so half of one is never there to go back to, and files that cannot
-/// be deleted hold nothing up: `tidy` tries them again and says so.
+/// first, so half of one is never there to go back to. Files that cannot be
+/// deleted do not stop this change, nor the way back from it. `tidy` tries them
+/// again and says so; while they lie there, no other store is deleted, and an
+/// update that needs the place aside is called off.
 fn drop_store(store: &Path, folder: &Path) -> Result<(), String> {
-    let old = old_path(store);
-    clear(&old)?;
     if exists(folder) {
+        let old = old_path(store);
+        clear(&old)?;
         rename(folder, &old)?;
         let _ = clear(&old);
     }
@@ -414,6 +416,8 @@ pub(super) mod tests {
         Stop,
         /// It fails, and so do the changes after it, this many together.
         Fail(u32),
+        /// What lost its name cannot be deleted, however often.
+        Undeletable,
     }
 
     thread_local! {
@@ -431,6 +435,10 @@ pub(super) mod tests {
         }
         match fault {
             Fault::Stop => std::panic::resume_unwind(Box::new("stopped")),
+            Fault::Undeletable if path.to_string_lossy().ends_with(".previous.old") => {
+                Err(format!("{}: permission denied", path.display()))
+            }
+            Fault::Undeletable => Ok(()),
             Fault::Fail(times) => {
                 NEXT.set((times > 1).then_some((Fault::Fail(times - 1), 0)));
                 Err(format!("{}: no space left", path.display()))
@@ -620,6 +628,29 @@ pub(super) mod tests {
                 break;
             }
         }
+    }
+
+    // What: files of a store that went cannot be deleted, at any try.
+    // Why: each way back asked for them to go first, so P2Pool stayed on a
+    // build that did not answer.
+    // Look here if: going back fails with ".previous.old" in the error.
+    #[test]
+    fn files_that_cannot_be_deleted_do_not_block_the_way_back() {
+        let (store, _) = begin(true, false);
+        let give = |from, to| {
+            let (done, _) = with(Fault::Undeletable, 0, || give(&store, from, to, false));
+            done.unwrap()
+        };
+        give("b", "c").unwrap();
+        assert!(belongs(&store, &build("c")) && exists(&old_path(&store)));
+        give("c", "b").unwrap();
+        assert_eq!(run("b", &store).as_deref(), Ok("a!b!b"));
+        // The place for the next one is taken until `tidy` has cleared it.
+        assert!(give("b", "d").unwrap_err().contains(".previous.old"));
+        assert!(belongs(&store, &build("b")) && belongs(&aside_path(&store), &build("c")));
+        tidy(&store, 5).unwrap();
+        give("b", "d").unwrap();
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 
     // What: two builds whose releases name their store formats, or do not.
