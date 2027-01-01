@@ -5284,6 +5284,18 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_logs_in_before_it_names_itself_counts_once_it_has() {
+        let devices = Devices::default();
+        let mut bridge = declared_bridge(&devices);
+        let login = json!({"id":1,"method":"mining.authorize","params":["rig1", "x"]});
+        bridge.request(login).unwrap();
+        assert_eq!(devices.shortest(), None);
+        let name = json!({"id":2,"method":"mining.subscribe","params":["cgminer/4.11.1"]});
+        bridge.request(name).unwrap();
+        assert_eq!(devices.shortest(), Some(750));
+    }
+
+    #[test]
     fn a_length_in_the_login_counts_for_declared_jobs() {
         let devices = Devices::default();
         let mut bridge = declared_bridge(&devices);
