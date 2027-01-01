@@ -22,6 +22,10 @@ pub const HEALTH_WINDOW: Duration = Duration::from_secs(120);
 pub struct Build {
     pub tag: String,
     pub sha256: String,
+    /// The store format its signed `release.json` named, when it had one.
+    /// It tells no builds apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_format: Option<u32>,
 }
 
 impl Build {
@@ -29,6 +33,7 @@ impl Build {
         Self {
             tag: installed.tag.clone(),
             sha256: installed.sha256.to_ascii_lowercase(),
+            store_format: installed.store_format,
         }
     }
 
@@ -36,6 +41,7 @@ impl Build {
         Self {
             tag: release.tag.clone(),
             sha256: hex::encode(verified.sha256),
+            store_format: verified.info.as_ref().map(|info| info.store_format),
         }
     }
 
@@ -122,8 +128,6 @@ pub enum Action {
     Install {
         release: Release,
         verified: Verified,
-        /// The new build starts without the store of the one before.
-        set_aside: bool,
     },
     Rollback,
     AskPickaxeUpdate,
@@ -152,19 +156,6 @@ pub fn classify(release: Release, verified: Verified, running: Version) -> Offer
     }
 }
 
-/// Whether the share-chain store must be set aside for the new build, which
-/// then starts without one: yes unless both store formats are known and
-/// equal. With equal ones the new build goes on with the store, and a copy
-/// lies aside.
-pub fn needs_aside(installed: &Installed, info: Option<&ReleaseInfo>) -> bool {
-    other_format(installed.store_format, info.map(|info| info.store_format))
-}
-
-/// `needs_aside` for two store formats.
-pub fn other_format(have: Option<u32>, new: Option<u32>) -> bool {
-    have.is_none() || have != new
-}
-
 /// What to do with `offer`. A signed one installs, unless this very build
 /// failed before; nothing else installs by itself. With `auto_update` off,
 /// or while a swap is open (the worker runs `health`, not this, until the
@@ -186,19 +177,13 @@ pub fn decide(
             if state.failed.as_ref().is_some_and(|failed| failed.same(&to)) {
                 return (next, Vec::new());
             }
-            let set_aside = needs_aside(installed, verified.info.as_ref());
             next.swap = Some(Swap {
                 from: Build::of_installed(installed),
                 to,
                 started_at: now,
             });
             next.failed = None;
-            let action = Action::Install {
-                release,
-                verified,
-                set_aside,
-            };
-            (next, vec![action])
+            (next, vec![Action::Install { release, verified }])
         }
         Offer::Unsigned(release) => {
             next.last_update = Some(format!(
@@ -305,10 +290,12 @@ mod tests {
                 from: Build {
                     tag: "v0.0.1".into(),
                     sha256: A.into(),
+                    ..Build::default()
                 },
                 to: Build {
                     tag: "v0.0.2".into(),
                     sha256: B.into(),
+                    ..Build::default()
                 },
                 started_at: 1000,
             }),
@@ -325,12 +312,17 @@ mod tests {
         assert!(actions.is_empty());
     }
 
+    // What: a newer signed release installs, and the swap names both builds
+    // with their store formats.
+    // Why: whether the new build goes on with the store follows from these.
+    // Look here if: a new store format starts on the old store.
     #[test]
-    fn a_signed_newer_release_installs_and_sets_the_store_aside_when_formats_differ() {
+    fn a_signed_newer_release_installs_and_the_swap_knows_both_store_formats() {
         let state = UpdateState {
             failed: Some(Build {
                 tag: "v0.0.9".into(),
                 sha256: A.into(),
+                ..Build::default()
             }),
             ..UpdateState::default()
         };
@@ -341,70 +333,19 @@ mod tests {
             Some(Swap {
                 from: Build {
                     tag: "v0.0.1".into(),
-                    sha256: A.into()
+                    sha256: A.into(),
+                    store_format: Some(13),
                 },
                 to: Build {
                     tag: "v0.0.2".into(),
-                    sha256: B.into()
+                    sha256: B.into(),
+                    store_format: Some(14),
                 },
                 started_at: 77,
             })
         );
         assert_eq!(next.failed, None);
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Install {
-                set_aside: true,
-                ..
-            }]
-        ));
-    }
-
-    #[test]
-    fn the_same_store_format_keeps_the_store_in_place() {
-        let current = installed("v0.0.1", A, Some(14));
-        let (next, actions) = decide(
-            &UpdateState::default(),
-            &current,
-            signed(0xbb, Some(14)),
-            true,
-            1,
-        );
-        assert!(next.swap.is_some());
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Install {
-                set_aside: false,
-                ..
-            }]
-        ));
-    }
-
-    #[test]
-    fn an_unknown_store_format_sets_the_store_aside() {
-        let info = ReleaseInfo {
-            tag: "v0.0.2".into(),
-            store_format: 14,
-            min_pickaxe: None,
-        };
-        assert!(needs_aside(&installed("v0.0.1", A, None), Some(&info)));
-        assert!(needs_aside(&installed("v0.0.1", A, Some(14)), None));
-        assert!(!needs_aside(&installed("v0.0.1", A, Some(14)), Some(&info)));
-        let current = installed("v0.0.1", A, None);
-        let (_, actions) = decide(
-            &UpdateState::default(),
-            &current,
-            signed(0xbb, Some(14)),
-            true,
-            1,
-        );
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Install {
-                set_aside: true,
-                ..
-            }]
-        ));
+        assert!(matches!(actions.as_slice(), [Action::Install { .. }]));
     }
 
     #[test]
@@ -429,6 +370,7 @@ mod tests {
             failed: Some(Build {
                 tag: "v0.0.2".into(),
                 sha256: "aa".repeat(32),
+                ..Build::default()
             }),
             ..UpdateState::default()
         };
@@ -542,7 +484,8 @@ mod tests {
             next.failed,
             Some(Build {
                 tag: "v0.0.2".into(),
-                sha256: B.into()
+                sha256: B.into(),
+                ..Build::default()
             })
         );
         assert_eq!(
@@ -578,6 +521,7 @@ mod tests {
         state.failed = Some(Build {
             tag: "v0.0.3".into(),
             sha256: A.into(),
+            store_format: Some(15),
         });
         state.save(&home).unwrap();
         assert_eq!(UpdateState::load(&home), state);

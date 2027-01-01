@@ -14,7 +14,7 @@
 use super::autoupdate::Build;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// The file in a store's folder that names its build.
 const LABEL: &str = "pickaxe-build.json";
@@ -135,18 +135,21 @@ fn drop_store(store: &Path, folder: &Path) -> Result<(), String> {
 ///
 /// What: when the store of `to` lies aside, the two change places. Otherwise
 /// the store that is there goes aside first: a copy, and `to` runs on with the
-/// store, or with `empty` the store itself, and `to` starts with an empty one.
-/// Why: a copy also when both builds name the same store format. The number
-/// does not cover everything: the P2Pool of 31 December 2026 kept format 15
-/// and added a table, and the program before it does not open a store that has
-/// one table more.
+/// store, or, when its label names another store format than `to`, the store
+/// itself, and `to` starts with an empty one. `fresh` says whether it does so
+/// too when one of the two formats is unknown.
+/// Why: P2Pool refuses a store of another format. It is a copy also when both
+/// name the same one, because the number does not cover everything: the P2Pool
+/// of 31 December 2026 kept format 15 and added a table, and the program before
+/// it does not open a store that has one table more.
 /// Look here if: after an update, a rollback or a power cut P2Pool ends with
 /// "Column families not opened", or shares are missing.
 ///
 /// `from` is the build that ran last; a store without a label is taken as its
 /// own. When this fails, the store is the one it was, and `from` can go on
 /// with it.
-pub fn hand_over(store: &Path, from: &Build, to: &Build, empty: bool) -> Result<(), String> {
+pub fn hand_over(store: &Path, from: &Build, to: &Build, fresh: bool) -> Result<(), String> {
+    wait_until_closed(store, to)?;
     let (aside, partial) = (aside_path(store), partial_path(store));
     let whole = put_back(store, from);
     if belongs(store, to) {
@@ -163,6 +166,11 @@ pub fn hand_over(store: &Path, from: &Build, to: &Build, empty: bool) -> Result<
             return Ok(());
         }
     }
+    let format = label(store).and_then(|label| label.build.store_format);
+    let empty = match (format, to.store_format) {
+        (Some(format), Some(next)) => format != next,
+        _ => fresh,
+    };
     let copied = had && !empty;
     clear(&partial)?;
     let made = if copied {
@@ -274,20 +282,51 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// For a store and one aside that Pickaxe v0.0.9 left, which knew no labels:
-/// `newer` ran on the store last, and the one aside is `older`'s.
-pub fn label_both(store: &Path, newer: &Build, older: &Build) -> Result<(), String> {
+/// Labels what Pickaxe v0.0.9 left, which knew no labels.
+///
+/// What: `newer` is the build that was installed last, at `installed_at`,
+/// `older` the one before it, and `next` the one of the two that starts now.
+/// With a store aside, `newer` ran on the store and the one aside is `older`'s.
+/// A single store that nobody has opened since `newer` came is `older`'s.
+/// Otherwise nothing tells whose it is, and `next` goes on with it.
+/// Why: after an update by hand before the first start with this version,
+/// `newer` would take the store for its own and leave no way back.
+/// Look here if: a rollback right after an update of Pickaxe fails.
+pub fn label_old(
+    store: &Path,
+    older: &Build,
+    newer: &Build,
+    installed_at: u64,
+    next: &Build,
+) -> Result<(), String> {
     let aside = aside_path(store);
-    if !exists(&aside) || label(&aside).is_some() {
+    if label(&aside).is_some() || exists(&moving_path(store)) {
         return Ok(());
     }
+    let ran = if exists(&aside) {
+        newer
+    } else if opened_after(store, installed_at) {
+        next
+    } else {
+        older
+    };
     // The one aside last: until it has its label, this is done again.
-    for (folder, build) in [(store, newer), (&aside, older)] {
+    for (folder, build) in [(store, ran), (&aside, older)] {
         if exists(folder) && label(folder).is_none() {
             write_label(folder, &Label::of(build))?;
         }
     }
     Ok(())
+}
+
+/// Whether a P2Pool opened the store after `time` (Unix seconds): RocksDB
+/// writes `CURRENT` anew each time it opens one.
+fn opened_after(store: &Path, time: u64) -> bool {
+    std::fs::metadata(store.join("CURRENT"))
+        .and_then(|current| current.modified())
+        .ok()
+        .and_then(|opened| opened.duration_since(UNIX_EPOCH).ok())
+        .is_some_and(|opened| opened.as_secs() > time)
 }
 
 /// Deletes the store aside once a build has answered for a day without it.
@@ -317,7 +356,7 @@ pub fn tidy(store: &Path, now: u64) -> Result<(), String> {
 /// Why: a Pickaxe killed by force leaves its P2Pool behind for some seconds,
 /// on macOS for good, and a store that is written to cannot be copied.
 /// Look here if: P2Pool does not start after Pickaxe was killed.
-pub fn wait_until_closed(store: &Path, build: &Build) -> Result<(), String> {
+fn wait_until_closed(store: &Path, build: &Build) -> Result<(), String> {
     if belongs(store, build) {
         return Ok(());
     }
@@ -418,6 +457,7 @@ pub(super) mod tests {
         Build {
             tag: "v0.0.1".into(),
             sha256: name.repeat(64),
+            store_format: None,
         }
     }
 
@@ -562,6 +602,38 @@ pub(super) mod tests {
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 
+    // What: two builds whose releases name their store formats, or do not.
+    // Why: P2Pool refuses a store of another format, and a build that comes in
+    // by hand may name none.
+    // Look here if: P2Pool stays down after an update to a new store format.
+    #[test]
+    fn a_build_with_another_store_format_starts_with_an_empty_store() {
+        let named = |name: &str, store_format| Build {
+            store_format,
+            ..build(name)
+        };
+        for (old, new, fresh, shares) in [
+            (Some(14), Some(14), true, "ab"),
+            (Some(14), Some(15), false, "b"),
+            (Some(14), None, false, "ab"),
+            (Some(14), None, true, "b"),
+            (None, Some(14), false, "ab"),
+            (None, Some(14), true, "b"),
+        ] {
+            let home = test_dir("store-formats");
+            let store = home.join("store-chipnet-mini.db");
+            let (a, b) = (named("a", old), named("b", new));
+            hand_over(&store, &a, &a, false).unwrap();
+            run("a", &store).unwrap();
+            // The label of the store says its format, not who ran last.
+            hand_over(&store, &build("c"), &b, fresh).unwrap();
+            assert_eq!(run("b", &store).as_deref(), Ok(shares), "{old:?} {new:?}");
+            hand_over(&store, &b, &a, false).unwrap();
+            assert_eq!(run("a", &store).as_deref(), Ok("aa"), "{old:?} {new:?}");
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
     // What: what a copy holds, and what the next build does to the store.
     // Why: RocksDB writes new files and removes old ones, but goes on writing
     // in MANIFEST and the write-ahead log; a link to one of those would change
@@ -688,18 +760,30 @@ pub(super) mod tests {
         let aside = aside_path(&store);
         run("a", &aside).unwrap();
         run("b", &store).unwrap();
-        label_both(&store, &build("b"), &build("a")).unwrap();
+        label_old(&store, &build("a"), &build("b"), 0, &build("b")).unwrap();
         give(&store, "b", "a", false).unwrap();
         assert_eq!(run("a", &store).as_deref(), Ok("aa"));
         assert_eq!(run("b", &aside).as_deref(), Ok("bb"));
         // Labels that are there stay.
-        label_both(&store, &build("c"), &build("c")).unwrap();
+        label_old(&store, &build("c"), &build("d"), 0, &build("d")).unwrap();
         assert!(belongs(&store, &build("a")) && belongs(&aside, &build("b")));
-        // A single store without one is that of the build that ran last.
-        std::fs::remove_dir_all(&aside).unwrap();
-        std::fs::remove_file(store.join(LABEL)).unwrap();
-        give(&store, "a", "b", false).unwrap();
-        assert!(belongs(&store, &build("b")) && belongs(&aside, &build("a")));
+        // A single one is the older build's when nobody has opened it since the
+        // newer one came. Otherwise the one that starts goes on with it.
+        let opened = std::fs::metadata(store.join("CURRENT")).unwrap();
+        let opened = opened.modified().unwrap().duration_since(UNIX_EPOCH);
+        let opened = opened.unwrap().as_secs();
+        for (came, next, owner) in [
+            (opened, "b", "a"),
+            (opened, "a", "a"),
+            (opened - 1, "b", "b"),
+            (opened - 1, "a", "a"),
+        ] {
+            let _ = std::fs::remove_dir_all(&aside);
+            std::fs::remove_file(store.join(LABEL)).unwrap();
+            label_old(&store, &build("a"), &build("b"), came, &build(next)).unwrap();
+            assert!(belongs(&store, &build(owner)), "{came} {next}");
+            assert!(!aside.exists());
+        }
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -730,9 +814,9 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_store_that_is_open_is_waited_for() {
-        let home = test_dir("store-open");
-        let (lock, held) = (home.join("LOCK"), home.join("LOCK.held"));
-        assert!(!is_open(&lock), "no store yet");
+        let (store, _) = begin(false, false);
+        let (lock, held) = (store.join("LOCK"), store.join("LOCK.held"));
+        assert!(!is_open(&lock), "nobody has it open");
         let name = "p2pool::store::tests::holds_the_lock_it_is_given";
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name])
@@ -745,14 +829,16 @@ pub(super) mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(is_open(&lock));
-        let store = home.clone();
-        let waits = std::thread::spawn(move || wait_until_closed(&store, &build("b")));
+        // The build that has it needs no other one.
+        give(&store, "a", "a", false).unwrap();
+        let waiting = store.clone();
+        let waits = std::thread::spawn(move || give(&waiting, "a", "b", false));
         std::thread::sleep(Duration::from_millis(300));
-        assert!(!waits.is_finished());
+        assert!(!waits.is_finished() && !aside_path(&store).exists());
         child.kill().unwrap();
         child.wait().unwrap();
         waits.join().unwrap().unwrap();
-        assert!(!is_open(&lock));
-        std::fs::remove_dir_all(home).unwrap();
+        assert!(belongs(&store, &build("b")) && belongs(&aside_path(&store), &build("a")));
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 }

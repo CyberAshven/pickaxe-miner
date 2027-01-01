@@ -202,10 +202,14 @@ impl Installed {
     }
 
     /// Whether `release` is the build that somebody, or the update worker, went
-    /// back from. It is not put in again by itself.
+    /// back from: the other one of the two, installed later. It is not put in
+    /// again by itself. The one from before an update is, when it is the newest
+    /// again because its successor was withdrawn.
     pub fn went_back_from(&self, release: &Release) -> bool {
         let previous = self.previous.as_ref();
-        previous.is_some_and(|previous| previous.is(release))
+        previous.is_some_and(|previous| {
+            previous.installed_at >= self.installed_at && previous.is(release)
+        })
     }
 }
 
