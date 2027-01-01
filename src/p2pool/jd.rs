@@ -56,6 +56,8 @@ impl Eq for Plan {}
 #[derive(Debug, Clone)]
 pub struct Prepared {
     pub token: Vec<u8>,
+    /// The coinbase length the token was asked for with, if any.
+    pub length: Option<u32>,
     pub coinbase: CoinbaseShape,
 }
 
@@ -115,7 +117,7 @@ fn refusal_reason(body: &[u8]) -> String {
 impl Plan {
     /// The next token to send; every token taken or dropped is counted in
     /// `consumed`, so the session asks for as many new ones.
-    fn take_token(&self) -> Result<Vec<u8>, String> {
+    fn take_token(&self) -> Result<Token, String> {
         let start = Instant::now();
         loop {
             {
@@ -128,7 +130,7 @@ impl Plan {
                     // preparation failures would permanently empty the queue.
                     self.consumed.fetch_add(1, Ordering::Relaxed);
                     if is_fresh(token.came, Instant::now()) && self.devices.read(token.length) {
-                        return Ok(token.bytes);
+                        return Ok(token);
                     }
                 }
             }
@@ -163,7 +165,7 @@ impl Plan {
         let aux = auxiliary.unwrap_or(AuxCommitment::EMPTY);
         // The names as 0x5052 carries them (STR0_255).
         let body = serde_json::to_vec(&serde_json::json!({
-            "version":2,"token":hex::encode(&token),"payout":self.payout,
+            "version":2,"token":hex::encode(&token.bytes),"payout":self.payout,
             "share_owner":self.share_owner,"height":height,"nbits":bits,"coinbase_value":value,
             "previous_hash":hex::encode(previous_hash.iter().rev().copied().collect::<Vec<_>>()),
             "script_head":hex::encode(head),"operator_name":str0_255(&self.operator_name),
@@ -182,7 +184,11 @@ impl Plan {
         })?;
         let reply: Reply =
             serde_json::from_slice(&response).map_err(|_| "invalid P2Pool preparation response")?;
-        validate(reply, &token, height, value, head, &aux)
+        let prepared = validate(reply, &token.bytes, height, value, head, &aux)?;
+        Ok(Prepared {
+            length: token.length,
+            ..prepared
+        })
     }
 }
 
@@ -251,6 +257,7 @@ fn validate(
     // P2Pool job only once its own session acknowledged it.
     Ok(Prepared {
         token: token.to_vec(),
+        length: None,
         coinbase,
     })
 }
@@ -408,7 +415,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push_back(token(Instant::now(), length, 7));
-            assert_eq!(plan.take_token(), Ok(vec![7; 76]), "{length:?}");
+            assert_eq!(plan.take_token().unwrap().bytes, [7; 76], "{length:?}");
         }
     }
 

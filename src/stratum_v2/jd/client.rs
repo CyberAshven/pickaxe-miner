@@ -1839,6 +1839,7 @@ impl PayoutWork {
                         answer: success,
                         prepared: Prepared {
                             token: inflight.token,
+                            length: None,
                             coinbase,
                         },
                         epoch: inflight.epoch,
@@ -1849,6 +1850,7 @@ impl PayoutWork {
                 Ok(coinbase) => {
                     self.answer(Ok(Prepared {
                         token: inflight.token,
+                        length: None,
                         coinbase,
                     }));
                     Ok(Some(true))

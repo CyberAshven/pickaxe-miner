@@ -2933,7 +2933,8 @@ impl Bridge {
     }
 
     // Immediate same-parent jobs preserve in-flight shares and use clean=false
-    // on SV1. Only SetNewPrevHash flushes old jobs; each share keeps its version.
+    // on SV1, except while `Reads` holds long jobs back. Only SetNewPrevHash
+    // flushes old jobs; each share keeps its version.
     fn activate(
         &mut self,
         donation: bool,
