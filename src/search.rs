@@ -2929,8 +2929,18 @@ mod tests {
     #[cfg(feature = "portable-wgpu")]
     #[test]
     fn several_gpus_share_job_changes_pauses_and_stop_if_wgpu_present() {
-        let devices: Vec<(BackendKind, usize)> = std::env::var("PICKAXE_TEST_MULTI_GPU")
-            .unwrap_or_else(|_| "wgpu:0,wgpu:1".into())
+        // Counted before the start: a search begins with the GPUs that are
+        // there, and the test would wait for the others.
+        let two = || crate::backend::list_devices(BackendKind::Wgpu).is_ok_and(|all| all.len() > 1);
+        let named = match std::env::var("PICKAXE_TEST_MULTI_GPU") {
+            Ok(named) => named,
+            Err(_) if two() => "wgpu:0,wgpu:1".into(),
+            Err(_) => {
+                eprintln!("skip multi-GPU search test: this computer has fewer than two GPUs");
+                return;
+            }
+        };
+        let devices: Vec<(BackendKind, usize)> = named
             .split(',')
             .map(|entry| {
                 let (backend, ordinal) = entry.trim().split_once(':').expect("backend:ordinal");
@@ -2940,17 +2950,8 @@ mod tests {
                 )
             })
             .collect();
-        let handle = match SearchHandle::start_inner(&devices, 100, control_job(1), false, None) {
-            Ok(handle) => handle,
-            Err(error)
-                if error.contains("no hardware WGPU adapter")
-                    || crate::cuda_photon::cuda_unavailable_for_tests(&error) =>
-            {
-                eprintln!("skip multi-GPU search test: {error}");
-                return;
-            }
-            Err(error) => panic!("multi-GPU search start failed: {error}"),
-        };
+        let handle = SearchHandle::start_inner(&devices, 100, control_job(1), false, None)
+            .unwrap_or_else(|error| panic!("multi-GPU search start failed: {error}"));
         let every_gpu = |stats: &SearchStats, test: fn(&GpuSearchStats) -> bool| {
             stats.gpus.len() == devices.len() && stats.gpus.iter().all(test)
         };

@@ -386,6 +386,11 @@ mod tests {
         }
     }
 
+    /// `identity` as a Stratum V1 device of an unknown make opens it.
+    fn unknown_device(identity: &str) -> String {
+        format!("{identity},max-coinbase=750")
+    }
+
     /// The merkle root of the stand-in P2Pool's standard channel `channel`
     /// (extranonce prefix `[channel; 8]`): its coinbase alone.
     fn standard_root(channel: u32) -> [u8; 32] {
@@ -419,12 +424,15 @@ mod tests {
         closes_on_request: bool,
         /// Its merkle path's depth.
         depth: u8,
+        /// How many extended channel requests of a connection it answers.
+        answers: u32,
     }
 
     const SCRIPT: Script = Script {
         suffix: 32,
         closes_on_request: false,
         depth: 0,
+        answers: u32::MAX,
     };
 
     /// The stand-in's coinbase suffix of `size` bytes.
@@ -576,6 +584,9 @@ mod tests {
                             .lock()
                             .unwrap()
                             .push(open.user_identity.as_utf8_or_hex());
+                        if channels == script.answers {
+                            continue;
+                        }
                         channels += 1;
                         let channel_id = channels;
                         send.send(encoded(
@@ -851,6 +862,16 @@ mod tests {
         fn receive(&mut self) -> Value {
             crate::stratum_v2::server_tests::read_json(&mut self.read)
                 .expect("the adapter closed the connection")
+        }
+
+        /// Its next job.
+        fn job(&mut self) -> Value {
+            loop {
+                let message = self.receive();
+                if message["method"] == "mining.notify" {
+                    return message;
+                }
+            }
         }
 
         /// Waits until the adapter ends this connection.
@@ -1174,7 +1195,10 @@ mod tests {
         let (mut device, answer) = Device::authorize(&adapter, "rig");
         assert_eq!(answer["result"], true);
         while device.receive()["method"] != "mining.notify" {}
-        assert_eq!(pool.wait_for(1), vec![owner]);
+        assert_eq!(
+            pool.wait_for(2),
+            vec![owner.clone(), unknown_device(&owner)]
+        );
         drop(adapter);
     }
 
@@ -1184,7 +1208,7 @@ mod tests {
     // `<payout>[.worker],p2p=<share address>`; the owner's identity and the
     // miners' `,donation=` (the Pickaxe donation) never reach it; a P2SH
     // payout is refused at authorize (SV1) or at the channel (SV2) with
-    // the reason.
+    // the reason. Only the SV1 devices' channels name a coinbase length.
     // Look here if: `miner_login`, `Bridge::miners` or the door change.
     #[test]
     fn two_miners_reach_p2pool_each_under_their_own_identity() {
@@ -1225,8 +1249,8 @@ mod tests {
         assert_eq!(
             identities,
             vec![
-                p2pool_identity(&alice, Some("rig1")),
-                p2pool_identity(&bob, None),
+                unknown_device(&p2pool_identity(&alice, Some("rig1"))),
+                unknown_device(&p2pool_identity(&bob, None)),
                 p2pool_identity(&carol, Some("bitaxe")),
                 p2pool_identity(&carol, None),
             ]
@@ -1238,20 +1262,95 @@ mod tests {
         drop((door, adapter));
     }
 
+    // A pool that says nothing to the second channel request
+    // What: the device waits `sv1::LIMIT_WAIT` for it, then mines on its
+    // first channel, and its row says why.
+    // Look here if: devices behind the SV1 port connect and get no job.
+    #[test]
+    fn a_pool_silent_on_the_second_channel_leaves_the_device_on_its_first() {
+        let pool = ScriptedP2Pool::start_with(Script {
+            answers: 1,
+            ..SCRIPT
+        });
+        let owner = p2pool_identity(&chipnet(0, 1), None);
+        let adapter = Listening::sv1(vec![pool.upstream(None, &owner)]);
+        let (mut device, answer) = Device::authorize(&adapter, "rig");
+        assert_eq!(answer["result"], true);
+        let job = device.job();
+        let coinbase = job["params"][2].as_str().unwrap();
+        assert!(coinbase.ends_with("01010101"), "channel 1's: {coinbase}");
+        assert_eq!(pool.identities(), [owner.clone(), unknown_device(&owner)]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let note = "the pool did not answer for the device's coinbase length";
+        while !adapter
+            .stats
+            .lock()
+            .unwrap()
+            .device_stats
+            .snapshots(Instant::now())
+            .iter()
+            .any(|row| row.adapter_error == Some(note))
+        {
+            assert!(Instant::now() < deadline, "no note on the device's row");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(adapter);
+    }
+
+    // What: a login without a share address is another pool's, which reads
+    // the whole of it as the account, or that of a P2Pool node with an
+    // address of its own: one channel, and no length added. A length the
+    // login names is on the donation's channel too.
+    #[test]
+    fn a_login_without_a_share_address_gets_no_length_and_one_channel() {
+        for (login, donation) in [
+            ("account.rig", "donation"),
+            ("account,max-coinbase=900", "donation,max-coinbase=900"),
+        ] {
+            let pool = ScriptedP2Pool::start();
+            let upstream = Upstream {
+                donation: Some(DonationRoute {
+                    identity: "donation".into(),
+                    rate: Arc::new(RwLock::new("2".parse().unwrap())),
+                    fallback: None,
+                }),
+                ..pool.upstream(None, login)
+            };
+            let adapter = Listening::sv1(vec![upstream]);
+            let (mut device, answer) = Device::authorize(&adapter, "rig");
+            assert_eq!(answer["result"], true);
+            device.job();
+            // The adapter donates by itself, so the login asks for none.
+            let own = format!("{login},pickaxe-donation=0");
+            assert_eq!(pool.wait_for(2), [own.as_str(), donation]);
+            drop(adapter);
+        }
+    }
+
     // Your own P2Pool for your own devices
     // What: without --public every device mines at P2Pool under the one
-    // owner identity, whatever its username.
-    // Look here if: owner-only --own-p2pool upstreams change.
+    // owner identity, whatever its username. Its channel opens once more
+    // naming the coinbase length the device reads, the device mines there,
+    // and the first channel closes.
+    // Look here if: owner-only --own-p2pool upstreams or `sv1::Limit` change.
     #[test]
     fn an_owner_only_p2pool_keeps_one_identity() {
         let p2pool = ScriptedP2Pool::start();
         let owner = p2pool_identity(&chipnet(0, 1), None);
         let adapter = Listening::sv1(vec![p2pool.upstream(None, &owner)]);
-        let (_first, answer) = Device::authorize(&adapter, &chipnet(0, 2));
+        let (mut first, answer) = Device::authorize(&adapter, &chipnet(0, 2));
         assert_eq!(answer["result"], true);
+        let job = first.job();
+        let coinbase = job["params"][2].as_str().unwrap();
+        assert!(coinbase.ends_with("02020202"), "channel 2's: {coinbase}");
+        p2pool.received_until(|received| received.contains(&(MESSAGE_TYPE_CLOSE_CHANNEL, 1)));
         let (_second, answer) = Device::authorize(&adapter, "rig-in-the-shed");
         assert_eq!(answer["result"], true);
-        assert_eq!(p2pool.wait_for(2), vec![owner.clone(), owner]);
+        let limited = unknown_device(&owner);
+        assert_eq!(
+            p2pool.wait_for(4),
+            vec![owner.clone(), limited.clone(), owner, limited]
+        );
         drop(adapter);
     }
 
@@ -1341,12 +1440,13 @@ mod tests {
         let adapter = Listening::sv1(upstreams);
         let (device, answer) = Device::authorize(&adapter, "rig");
         assert_eq!(answer["result"], true);
-        assert_eq!(backup.wait_for(1).len(), 1);
+        // The device's first channel, and the one that names what it reads.
+        assert_eq!(backup.wait_for(2).len(), 2);
         // The first is still down: the device stays at the backup.
         thread::sleep(Duration::from_millis(900));
         assert_eq!(
             backup.identities().len(),
-            1,
+            2,
             "no bounce while the first is down"
         );
         // The first answers again: the session at the backup ends.
@@ -1359,8 +1459,8 @@ mod tests {
         );
         let (_device, answer) = Device::authorize(&adapter, "rig");
         assert_eq!(answer["result"], true);
-        assert_eq!(first.wait_for(1).len(), 1);
-        assert_eq!(backup.identities().len(), 1);
+        assert_eq!(first.wait_for(2).len(), 2);
+        assert_eq!(backup.identities().len(), 2);
         drop(adapter);
         stop.store(true, Ordering::Relaxed);
         watch.join().unwrap();
@@ -1394,7 +1494,7 @@ mod tests {
         let adapter = Listening::sv1(upstreams);
         let (_device, answer) = Device::authorize(&adapter, "rig");
         assert_eq!(answer["result"], true);
-        assert_eq!(backup.wait_for(1).len(), 1);
+        assert_eq!(backup.wait_for(2).len(), 2);
         assert!(!primary.should_return(Instant::now()));
         drop(adapter);
     }

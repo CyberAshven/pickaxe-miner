@@ -426,7 +426,10 @@ pickaxe stratum-v2 serve --config pool.json --network chipnet \
   each channel under its miner's identity. P2Pool pays shares to a key, so a
   payout that is not P2PKH (`q…`) is refused when the device authorizes, or
   opens its SV2 channel (`p2pkh-payout-required`), with the reason. A `p2p=`
-  in the login must be the payout's own share address.
+  in the login must be the payout's own share address. An SV1 device's channel
+  also names how long a coinbase it reads (`,max-coinbase=`,
+  [older ASICs](stratum-v2.md#older-asics-and-long-coinbases)); a miner can
+  name it in the login instead.
 - **Four cuts, never mixed:** the Pickaxe donation (yours to pay, as the one
   running Pickaxe: your donation setting, or a miner's `,donation=` when
   higher, never both and never lower, a typed `,pickaxe-donation=0`
