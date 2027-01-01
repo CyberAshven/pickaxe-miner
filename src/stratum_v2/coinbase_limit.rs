@@ -8,7 +8,7 @@
 /// The login option P2Pool reads.
 const OPTION: &str = "max-coinbase";
 /// What P2Pool takes as the end of a login option (its `OPTION_SEPARATORS`).
-const SEPARATORS: [char; 4] = [',', ' ', '\t', ';'];
+pub(super) const SEPARATORS: [char; 4] = [',', ' ', '\t', ';'];
 /// The shortest limit P2Pool takes: every device reads it.
 pub(super) const SHORTEST: u32 = 500;
 /// The longest identity an SV2 channel opens with (STR0_255).

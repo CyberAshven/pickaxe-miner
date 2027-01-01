@@ -450,10 +450,10 @@ pool's key, and an extended channel opened with `--upstream-user`: an account
 or worker name, or for a solo pool your payout address with an optional
 `.worker` suffix. Without `--upstream-user` it is the configured payout
 address, and a device's typed username is never used at the pool, whether the
-device arrives at `--sv1-listen` or at the door; only a coinbase length typed
-in it can be ([older ASICs](#older-asics-and-long-coinbases)). The identity is
-never printed or saved in the status file. The channel declares the hashrate a
-start difficulty means
+device arrives at `--sv1-listen` or at the door; only a coinbase length in an
+SV1 device's username can be ([older ASICs](#older-asics-and-long-coinbases)).
+The identity is never printed or saved in the status file. The channel
+declares the hashrate a start difficulty means
 (`--start-difficulty`, in whole hashes a second, rounded up so the pool's own
 rounding lands on at least that difficulty), or 1 TH/s without one, and pools set
 their first difficulty from that. With a start difficulty the granted target is
@@ -522,11 +522,14 @@ measured here. An Avalon Nano 3 reads 6144 (measured), but calls itself
 `cgminer` as old stock firmware does, so it gets 750. A length that is too
 short costs no shares: a block the device finds pays more of the miners
 through P2Pool's payout tree. For the whole length put `,max-coinbase=6144`
-after its username.
+after its username. Where each miner has their own channel (`--own-p2pool
+--public`), it opens at the login, so a device that logs in before it gives its
+name gets 500.
 
 To set the length yourself, put `,max-coinbase=<bytes>` (500 or more) after
 the device's username, or after `--upstream-user` for every device. The
-device's own comes first.
+device's own comes first. Together with `--p2pool-prepare-api` it cannot go
+into `--upstream-user`: the server does not start.
 
 The option works at P2Pool from share version 3 on; an older node ignores it.
 Where every device mines under one identity, the adapter opens the device's
@@ -536,14 +539,15 @@ channel, and the workers page says so. While a node does not answer, the
 device mines on its first channel after 3 seconds, and nothing goes to the
 donation's channel.
 
-The adapter knows a P2Pool node by the share address in the login (`,p2p=`),
-which has two sides. A login without one gets no length by itself, and a
-length in a device's username does nothing there: at a node with a share
-address of its own, or at another Pickaxe that runs `--own-p2pool --public`,
-put `,max-coinbase=` in `--upstream-user`. Without `--public` the other
-Pickaxe opens every channel under its own login, and the length is lost there.
-A login with options is used as it is: where the node needs a share address,
-name `,p2p=` beside the length.
+The adapter knows a P2Pool node by the share address (`,p2p=`) in the login
+the device's channel opened with. A plain payout address gets one from the
+adapter where the node asks for it. A channel that opened without one gets no
+length by itself, and a length in a device's username does nothing there: at a
+node with a share address of its own, or at another Pickaxe that runs
+`--own-p2pool --public`, put `,max-coinbase=` in `--upstream-user`. Without
+`--public` the other Pickaxe opens every channel under its own login, and the
+length is lost there. A login with options is used as it is: where the node
+needs a share address, name `,p2p=` beside the length.
 
 Every pool of the list gets the same login, so a backup that is not P2Pool is
 asked for the length too when the login has `,p2p=`. Refused or not answered,
@@ -553,7 +557,8 @@ same list.
 
 Nothing is added for SV2 devices. On a standard channel they never see the
 coinbase. One on an extended channel can name a length in its login where each
-miner has their own (`--own-p2pool --public`), else in `--upstream-user`. The
+miner has their own (`--own-p2pool --public`), and with `--upstream` in
+`--upstream-user`. With `--own-p2pool` alone there is no place for it. The
 local server's own jobs under Job Declaration do not follow the table yet.
 
 #### `--own-p2pool` (with `--sv1-listen`, instead of `--upstream`)
