@@ -3670,7 +3670,8 @@ mod tests {
             }
         };
         thread::spawn(move || {
-            for stream in listener.incoming().take(2) {
+            // Two connections for a session, and as many for the donation's.
+            for stream in listener.incoming().take(4) {
                 let (report, token, stream) = (report.clone(), token.clone(), stream.unwrap());
                 thread::spawn(move || serve(stream, report, token));
             }
@@ -3777,6 +3778,36 @@ mod tests {
             .collect();
         let named = format!("{login},max-coinbase=750");
         assert!(asked == [&login, &login, &named, &named, &named].map(String::as_str));
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn the_donations_tokens_name_the_length_too() {
+        let (mut target, seen) =
+            scripted_pool(JdMode::FullTemplate, vec![5; 93], [0xff; 32], [0xff; 32]);
+        target.p2pool_prepare_api = Some("http://127.0.0.1:1/jd_prepare".into());
+        let logins = [",p2p=owner", ",p2p=donation"].map(|share| payout() + share);
+        target.identity.clone_from(&logins[0]);
+        let _device = target.devices.connect(750);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (_handle, worker) = spawn_p2pool(
+            vec![target],
+            logins[1].clone(),
+            Arc::new(RwLock::new(crate::donation::bch::BchDonation::default())),
+            stop.clone(),
+        );
+        let mut expected = logins.map(|login| login + ",max-coinbase=750").to_vec();
+        let all = expected.clone();
+        while !expected.is_empty() {
+            match seen.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Seen::Asked(_, login) => {
+                    assert!(all.contains(&login), "{login}");
+                    expected.retain(|one| *one != login);
+                }
+                Seen::Share(..) => panic!("no share was sent"),
+            }
+        }
         stop.store(true, Ordering::Relaxed);
         worker.join().unwrap();
     }

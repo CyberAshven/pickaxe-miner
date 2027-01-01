@@ -1876,8 +1876,9 @@ fn shortest_length(uplink: &UplinkHandle) -> Option<u32> {
 // A device that reads less than the job has
 // What: when a Stratum V1 device comes that cannot read the coinbase of the
 // published P2Pool job, its own or the donation's, the current template is
-// offered again at once, and its new tokens name the shorter length. Once for
-// each length: a node that ignores the option is not asked again and again.
+// offered again at once, and its new tokens name the shorter length. Between
+// two regular offers that is once for each length, so a node that ignores the
+// option is not asked again and again.
 // Why: the next offer is up to 15 seconds away, and until then the device
 // would wait or mine for nothing (see `sv1::Reads`).
 // Look here if: an older ASIC behind Job Declaration gets no job, or a pool
@@ -4097,6 +4098,18 @@ mod p2pool_tests {
         assert_eq!(offers(&mut offered), 4);
         let _again = p2pool.devices.connect(size - 1);
         assert!(due(&mut offered));
+        // The tokens of a preparation under way do not name the length of a
+        // device that comes now.
+        let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+        offer(&shared, Some(&uplink), &mut offered, 1, 0, template, true);
+        assert!(offered.preparing.is_some());
+        let _meanwhile = p2pool.devices.connect(size - 2);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !due(&mut offered) {
+            assert!(Instant::now() < deadline, "the device waits for its job");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(requests.lock().unwrap().len(), 5);
     }
 
     #[test]

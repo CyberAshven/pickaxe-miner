@@ -120,9 +120,9 @@ const DONATION_REQUEST: u32 = 2;
 /// The request ID that opens the device's channel once more, naming how long
 /// a coinbase the device reads.
 const LIMIT_REQUEST: u32 = 3;
-/// What the workers page says when this server's own jobs stay longer than the
-/// device is known to read.
-const LONG_JOBS: &str = "the P2Pool node's jobs are longer than the device may read";
+/// What the workers page says once the device was given one of this server's
+/// own jobs that is longer than it is known to read.
+const LONG_JOBS: &str = "the P2Pool node sent a job longer than the device may read";
 /// What the workers page says when the pool refuses that channel, or opens
 /// one that cannot carry a device.
 const LIMIT_UNUSABLE: &str = "the pool did not take the device's coinbase length";
@@ -1472,8 +1472,9 @@ enum Donation {
 // among the connected devices' (`coinbase_limit::Devices`), to which the
 // server keeps its declared jobs. A job longer than that, which was on its
 // way or already there, is not given to the device for `LIMIT_WAIT`; the one
-// that fits comes in a fraction of it. After that it gets every job, and the
-// workers page says so.
+// that fits comes in a fraction of it. Until then every job tells the device
+// to drop its old work, because the one held back may have been on a new
+// block. After that it gets every job, and the workers page says so.
 // Why: the same job goes to every device, so the channel cannot name a length
 // as at a pool. A node from before the option sends long jobs as before, and
 // most devices read more than the table says.
@@ -2941,6 +2942,7 @@ impl Bridge {
         clean: bool,
     ) -> Result<Vec<Value>, String> {
         let Work { job, ahead } = work;
+        let clean = clean || self.reads.as_ref().is_some_and(|reads| reads.waiting);
         let owned = self.owned;
         let lane = self.lane_mut(donation).ok_or("unknown mining channel")?;
         // Keep active targets for delayed shares and lane switches.
@@ -5242,6 +5244,50 @@ mod tests {
         assert_eq!(sent[2]["params"][0], "1");
     }
 
+    /// A new job of `size` bytes on the parent that is there already.
+    fn next_job(bridge: &mut Bridge, job_id: u32, size: usize) -> Vec<Value> {
+        let mut sent = Vec::new();
+        for mut frame in large_job(3, job_id, &vec![2; size - 56], 0) {
+            if frame.header().msg_type() == MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB {
+                let mut job: NewExtendedMiningJob =
+                    binary_sv2::from_bytes(frame.payload()).unwrap();
+                job.ntime_start = binary_sv2::Sv2Option::new(Some(1_700_000_001));
+                frame = encoded(job, MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB, true).unwrap();
+            }
+            sent.extend(bridge.upstream(frame).unwrap().0);
+        }
+        sent
+    }
+
+    // What: a job on a new block is held back; the next job the device gets,
+    // on the same block, tells it to drop the old work, also when that one
+    // comes only because the time is up. Later ones on that block do not.
+    // Why: the held job was the one that said so, and the device would mine
+    // on for the old block.
+    // Look here if: a device hands in stale shares right after it connected.
+    #[test]
+    fn a_job_after_one_held_back_on_a_new_block_ends_the_old_work() {
+        for fits in [true, false] {
+            let mut bridge = declared_bridge(&Devices::default());
+            declared_job(&mut bridge, 1, 750);
+            log_in(&mut bridge, "cgminer/4.11.1", "rig1");
+            assert!(declared_job(&mut bridge, 2, 751).is_empty());
+            let over = bridge.reads.as_ref().unwrap().since + LIMIT_WAIT;
+            let sent = if fits {
+                next_job(&mut bridge, 3, 750)
+            } else {
+                assert!(next_job(&mut bridge, 3, 751).is_empty());
+                bridge.limit_overdue(over).unwrap()
+            };
+            assert_eq!(sent[1]["params"][0], "3");
+            assert_eq!(sent[1]["params"][8], true);
+            bridge.limit_overdue(over).unwrap();
+            let sent = next_job(&mut bridge, 4, 750);
+            assert_eq!(sent[1]["params"][0], "4");
+            assert_eq!(sent[1]["params"][8], false);
+        }
+    }
+
     // What: at a node that ignores the length the device gets the long job
     // once `LIMIT_WAIT` is over, every later one at once, and the workers page
     // is told once.
@@ -5293,6 +5339,13 @@ mod tests {
         let name = json!({"id":2,"method":"mining.subscribe","params":["cgminer/4.11.1"]});
         bridge.request(name).unwrap();
         assert_eq!(devices.shortest(), Some(750));
+        // Another name or login on the same connection changes nothing.
+        for login in ["rig2,max-coinbase=900", "rig1", "rig1,max-coinbase=1"] {
+            log_in(&mut bridge, "NiceHash/1.0.0", login);
+            assert_eq!(devices.shortest(), Some(750), "{login}");
+        }
+        drop(bridge);
+        assert_eq!(devices.shortest(), None);
     }
 
     #[test]
