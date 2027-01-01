@@ -12,13 +12,14 @@ pub trait Target: Send + Sync {
     /// True once the P2Pool API answered since the last start.
     fn api_answered(&self) -> bool;
     fn state(&self) -> State;
-    /// Stops the current child gracefully, runs `between` (which readies the
-    /// store), then starts `installed`. When `between` or writing the new
-    /// configuration fails, the previous version is started again and the
-    /// error returned. A new binary that cannot run is not caught here: the
-    /// supervisor keeps retrying it, and the caller's health check
-    /// (`api_answered`) decides whether to roll back. After `Slot::stop` it
-    /// returns an error and runs nothing.
+    /// Stops the current child gracefully, writes the configuration of
+    /// `installed`, runs `between` (which readies the store) and starts
+    /// `installed`. Nothing can fail after `between`, so an error means that
+    /// it did not run or failed itself; the previous version is then started
+    /// again. A new binary that cannot run is not caught here: the supervisor
+    /// keeps retrying it, and the caller's health check (`api_answered`)
+    /// decides whether to roll back. After `Slot::stop` it returns an error
+    /// and runs nothing.
     fn replace(
         &self,
         installed: Installed,
@@ -148,14 +149,12 @@ impl Target for Slot {
         if *lock(&self.stopped) {
             return Err("P2Pool is stopping".into());
         }
-        let started = between().and_then(|()| {
-            let mut next = old.clone();
-            next.binary = installed.binary.clone();
-            next.tag = installed.tag.clone();
-            self.start_with(&next).map(|()| next)
-        });
-        match started {
-            Ok(next) => {
+        let mut next = old.clone();
+        next.binary = installed.binary.clone();
+        next.tag = installed.tag.clone();
+        match next.command().and_then(|ready| between().map(|()| ready)) {
+            Ok(command) => {
+                *lock(&self.supervisor) = Some(Supervisor::start(command, Some(self.api_port)));
                 *lock(&self.plan) = next;
                 *lock(&self.installed) = installed;
                 Ok(())
@@ -366,9 +365,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // What: when `between` fails, the old version starts again.
-    // Why: the running version must not stay down after a failed move.
-    // Look here if: the slot is empty or reports the new version.
     // What: after stop, replace fails and runs neither `between` nor a start.
     // Why: shutdown must not move the store or start P2Pool again.
     // Look here if: `between` ran or the new marker file exists.
@@ -396,6 +392,34 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // What: the configuration of the new version cannot be written.
+    // Why: `between` gives the store away. Done first, the previous version
+    // ran on a store that was not its own any more.
+    // Look here if: `between` was called.
+    #[test]
+    fn the_store_stays_where_it_is_when_the_configuration_cannot_be_written() {
+        let dir = test_dir("slot-no-config");
+        let old = well_behaved(&dir, "old");
+        let plan = plan(&dir, old.clone());
+        let config = dir.join("chipnet.toml");
+        let slot = Slot::start(plan, installed("v1", old.clone()), 1).unwrap();
+        wait_for(&dir.join("old.start"));
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir_all(config.join("in the way")).unwrap();
+        let mut called = false;
+        let replaced = slot.replace(installed("v2", old), &mut || {
+            called = true;
+            Ok(())
+        });
+        assert!(replaced.is_err() && !called, "{replaced:?} {called}");
+        assert_eq!(slot.installed().tag, "v1");
+        slot.stop();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // What: when `between` fails, the old version starts again.
+    // Why: the running version must not stay down after a failed move.
+    // Look here if: the slot is empty or reports the new version.
     #[test]
     fn a_failed_between_starts_the_previous_version_again() {
         let dir = test_dir("slot-between-fails");

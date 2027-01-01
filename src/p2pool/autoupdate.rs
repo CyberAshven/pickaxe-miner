@@ -213,6 +213,8 @@ pub fn health(state: &UpdateState, answered: bool, now: u64) -> (UpdateState, Ve
     };
     if answered {
         next.swap = None;
+        // It came late, after going back from it had failed.
+        next.failed = next.failed.filter(|failed| !failed.same(&swap.to));
         next.last_update = Some(format!(
             "Updated P2Pool {} to {}",
             swap.from.tag, swap.to.tag

@@ -284,34 +284,35 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
 
 /// Labels what Pickaxe v0.0.9 left, which knew no labels.
 ///
-/// What: `newer` is the build that was installed last, at `installed_at`,
-/// `older` the one before it, and `next` the one of the two that starts now.
-/// With a store aside, `newer` ran on the store and the one aside is `older`'s.
-/// A single store that nobody has opened since `newer` came is `older`'s.
-/// Otherwise nothing tells whose it is, and `next` goes on with it.
-/// Why: after an update by hand before the first start with this version,
-/// `newer` would take the store for its own and leave no way back.
+/// What: the last build was installed at `last`, and `ran` is the one that ran
+/// since; `older` is the one before it, installed at `first`. A store that
+/// nobody has opened since `last` is `older`'s, any other one is `ran`'s. The
+/// one aside is `older`'s too, unless it has the other one already or never
+/// opened this one; then nobody knows whose it is, and no build gets it.
+/// Why: after an update by hand before the first start with this version, the
+/// new build would take the store for its own and leave no way back. And
+/// v0.0.9 left the store of the build before last aside when two updates came
+/// within a day.
 /// Look here if: a rollback right after an update of Pickaxe fails.
 pub fn label_old(
     store: &Path,
-    older: &Build,
-    newer: &Build,
-    installed_at: u64,
-    next: &Build,
+    (older, first): (&Build, u64),
+    (ran, last): (&Build, u64),
 ) -> Result<(), String> {
     let aside = aside_path(store);
-    if label(&aside).is_some() || exists(&moving_path(store)) {
+    if label(&aside).is_some() {
         return Ok(());
     }
-    let ran = if exists(&aside) {
-        newer
-    } else if opened_after(store, installed_at) {
-        next
+    let unknown = Build::default();
+    let (here, beside) = if exists(store) && !opened_since(store, last) {
+        (older, &unknown)
+    } else if opened_since(&aside, first) {
+        (ran, older)
     } else {
-        older
+        (ran, &unknown)
     };
     // The one aside last: until it has its label, this is done again.
-    for (folder, build) in [(store, ran), (&aside, older)] {
+    for (folder, build) in [(store, here), (&aside, beside)] {
         if exists(folder) && label(folder).is_none() {
             write_label(folder, &Label::of(build))?;
         }
@@ -319,14 +320,14 @@ pub fn label_old(
     Ok(())
 }
 
-/// Whether a P2Pool opened the store after `time` (Unix seconds): RocksDB
+/// Whether a P2Pool has opened the store since `time` (Unix seconds): RocksDB
 /// writes `CURRENT` anew each time it opens one.
-fn opened_after(store: &Path, time: u64) -> bool {
+fn opened_since(store: &Path, time: u64) -> bool {
     std::fs::metadata(store.join("CURRENT"))
         .and_then(|current| current.modified())
         .ok()
         .and_then(|opened| opened.duration_since(UNIX_EPOCH).ok())
-        .is_some_and(|opened| opened.as_secs() > time)
+        .is_some_and(|opened| opened.as_secs() >= time)
 }
 
 /// Deletes the store aside once a build has answered for a day without it.
@@ -749,40 +750,60 @@ pub(super) mod tests {
         assert!(whole > 0 && gone > 1, "{whole} whole, {gone} gone");
     }
 
-    // What: stores that Pickaxe v0.0.9 left, which wrote no labels.
-    // Why: the first start with this version must not take the store aside for
-    // one that nobody needs.
+    /// Makes the store look as if P2Pool opened it at `time` the last time.
+    pub(in super::super) fn opened_at(store: &Path, time: u64) {
+        let mut options = std::fs::File::options();
+        let current = options.write(true).open(store.join("CURRENT")).unwrap();
+        let time = UNIX_EPOCH + Duration::from_secs(time);
+        current.set_modified(time).unwrap();
+    }
+
+    // What: stores that Pickaxe v0.0.9 left, which wrote no labels. "b" was
+    // installed at 100 and "c" after it at 200.
+    // Why: no build may get one that it cannot open, and the first start with
+    // this version must not take the store aside for one that nobody needs.
     // Look here if: a rollback right after an update of Pickaxe fails.
     #[test]
     fn stores_without_a_label_go_to_the_builds_that_left_them() {
         let home = test_dir("store-unlabelled");
         let store = home.join("store-chipnet-mini.db");
         let aside = aside_path(&store);
-        run("a", &aside).unwrap();
-        run("b", &store).unwrap();
-        label_old(&store, &build("a"), &build("b"), 0, &build("b")).unwrap();
-        give(&store, "b", "a", false).unwrap();
-        assert_eq!(run("a", &store).as_deref(), Ok("aa"));
-        assert_eq!(run("b", &aside).as_deref(), Ok("bb"));
-        // Labels that are there stay.
-        label_old(&store, &build("c"), &build("d"), 0, &build("d")).unwrap();
-        assert!(belongs(&store, &build("a")) && belongs(&aside, &build("b")));
-        // A single one is the older build's when nobody has opened it since the
-        // newer one came. Otherwise the one that starts goes on with it.
-        let opened = std::fs::metadata(store.join("CURRENT")).unwrap();
-        let opened = opened.modified().unwrap().duration_since(UNIX_EPOCH);
-        let opened = opened.unwrap().as_secs();
-        for (came, next, owner) in [
-            (opened, "b", "a"),
-            (opened, "a", "a"),
-            (opened - 1, "b", "b"),
-            (opened - 1, "a", "a"),
+        let (first, last) = (100, 200);
+        // When each was opened last, and whose the two are. 0: not there.
+        for (here, beside, owners) in [
+            // "c" was swapped in and took the store of "b" aside.
+            (200, 100, (Some("c"), Some("b"))),
+            (210, 199, (Some("c"), Some("b"))),
+            // "c" was swapped in and left the one aside, which is older.
+            (210, 99, (Some("c"), None)),
+            // "c" came by hand and never ran: the store is that of "b".
+            (199, 99, (Some("b"), None)),
+            (199, 150, (Some("b"), None)),
+            // Pickaxe was stopped before "c" made its store.
+            (0, 150, (None, Some("b"))),
+            // Only one store.
+            (199, 0, (Some("b"), None)),
+            (200, 0, (Some("c"), None)),
         ] {
-            let _ = std::fs::remove_dir_all(&aside);
-            std::fs::remove_file(store.join(LABEL)).unwrap();
-            label_old(&store, &build("a"), &build("b"), came, &build(next)).unwrap();
-            assert!(belongs(&store, &build(owner)), "{came} {next}");
-            assert!(!aside.exists());
+            for (folder, opened) in [(&store, here), (&aside, beside)] {
+                let _ = std::fs::remove_dir_all(folder);
+                if opened > 0 {
+                    run("a", folder).unwrap();
+                    opened_at(folder, opened);
+                }
+            }
+            label_old(&store, (&build("b"), first), (&build("c"), last)).unwrap();
+            let owner = |folder: &Path| {
+                let known = label(folder)?.build;
+                ["b", "c"].into_iter().find(|name| known.same(&build(name)))
+            };
+            assert_eq!((owner(&store), owner(&aside)), owners, "{here} {beside}");
+            // Whatever has a label now keeps it.
+            assert_eq!(label(&aside).is_some(), beside > 0);
+            if beside > 0 {
+                label_old(&store, (&build("x"), 0), (&build("y"), 0)).unwrap();
+                assert_eq!((owner(&store), owner(&aside)), owners);
+            }
         }
         std::fs::remove_dir_all(home).unwrap();
     }

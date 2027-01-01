@@ -51,21 +51,20 @@ so the build before it stays to roll back to. Status lines name a build by
 its tag and the first 8 hex digits of its SHA-256 (`v0.0.1-alpha build
 1a2b3c4d`).
 
-**Automatic updates are on by default**, as Claude updates itself: `pickaxe
-p2pool run` installs a newer signed release before starting P2Pool, and keeps
-the installed one if the update fails. While P2Pool runs, newer signed
-releases are swapped in too (see "Live updates"). With them off (`pickaxe
-p2pool set --auto-update off`, or `a` on the screen), the screen says a newer
-release is available and `u` (or `pickaxe p2pool update`) installs it; P2Pool
-restarts on it.
+**Automatic updates are on by default**, as Claude updates itself: while
+P2Pool runs, newer signed releases are swapped in (see "Live updates"). A
+start installs one only when no P2Pool is installed yet. With automatic
+updates off (`pickaxe p2pool set --auto-update off`, or `a` on the screen),
+the screen says a newer release is available and `u` (or `pickaxe p2pool
+update`) installs it; P2Pool restarts on it.
 
 ### Signed releases
 
-Only a signed release installs by itself: a first install, an update at
-start, and turning auto-update on with a release waiting. A release is signed
-when it carries `SHA256SUMS.txt` and its Sigstore bundle
-(`SHA256SUMS.txt.sigstore.json`), the bundle verifies against P2Pool's
-release workflow (`.github/workflows/release-sign.yml` of
+Only a signed release installs by itself: a first install, an update while
+P2Pool runs, and turning auto-update on with a release waiting. A release is
+signed when it carries `SHA256SUMS.txt` and its Sigstore bundle
+(`SHA256SUMS.txt.sigstore.json`), the bundle verifies against P2Pool's release
+workflow (`.github/workflows/release-sign.yml` of
 CyberAshven/BitcoinCash-p2poolv2, run on `refs/heads/main` through GitHub
 Actions), and the archive's SHA-256 is the entry in the signed sums. A signed
 set may also carry `release.json` (store format, minimum Pickaxe), read from
@@ -147,15 +146,17 @@ update worker beside P2Pool; `pickaxe p2pool run --no-update` runs none.
 - **Going back by hand:** `pickaxe p2pool rollback` takes effect at the next
   start of P2Pool. While the older version's store still lies aside, it gets
   that one, and then the shares since then from its peers; a standalone node
-  goes on from where that version stopped. Later than that it runs on the
-  newer one's store, which it may not be able to open, and a copy of that goes
-  aside. The update worker does not install the version you went back from again;
-  `pickaxe p2pool update`, a second `pickaxe p2pool rollback`, or a newer or
-  rebuilt release does. When the newer version is withdrawn and the older one
-  is the newest release again, the update worker does go back to it. `pickaxe
-  p2pool update` keeps the store in the same way at the next start. There is
-  one place aside: whoever goes through three versions by hand keeps the stores
-  of the last two that ran.
+  goes on from where that version stopped. Its day does not end while the
+  rollback waits for that start. Once the store is gone, the older version
+  runs on the newer one's store, which it may not be able to open, and a copy
+  of that goes aside; with another store format it starts with an empty one
+  instead. The update worker does not install the version you went back from
+  again; `pickaxe p2pool update`, a second `pickaxe p2pool rollback`, or a
+  newer or rebuilt release does. When the newer version is withdrawn and the
+  older one is the newest release again, the update worker does go back to it.
+  `pickaxe p2pool update` keeps the store in the same way at the next start.
+  There is one place aside: whoever goes through three versions by hand keeps
+  the stores of the last two that ran.
 - **Pickaxe first:** a release whose `release.json` asks for a newer Pickaxe
   (`min_pickaxe`) does not install; Pickaxe's own updater is asked to check
   now instead.
