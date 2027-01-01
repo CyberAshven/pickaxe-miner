@@ -5,6 +5,11 @@
 //! and mines on for nothing. P2Pool keeps a miner's jobs within the length its
 //! login names, `max-coinbase=<bytes>`.
 
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
 /// The login option P2Pool reads.
 const OPTION: &str = "max-coinbase";
 /// What P2Pool takes as the end of a login option (its `OPTION_SEPARATORS`).
@@ -93,9 +98,86 @@ pub(super) fn naming(identity: &str, bytes: u32) -> Option<String> {
     (named.len() <= MAX_IDENTITY).then_some(named)
 }
 
+// One length for the jobs of Job Declaration
+// What: the lengths of the Stratum V1 devices that mine this server's own
+// jobs at P2Pool. Each job token names the shortest of them, for the miner's
+// own session and the donation's, and a token that names none or a longer one
+// is not used any more.
+// Why: such a job is one for all devices, unlike a channel at the pool, and a
+// device that cannot read it mines on for nothing. The others lose nothing:
+// more miners are paid through P2Pool's payout tree instead.
+// Look here if: a device behind Job Declaration at P2Pool finds no shares, or
+// the coinbase stays short after the last older device is gone.
+/// The lengths the connected devices can read.
+#[derive(Clone, Debug, Default)]
+pub struct Devices(Arc<Mutex<BTreeMap<u32, usize>>>);
+
+impl Devices {
+    /// A device that reads `bytes` is there until the answer is dropped.
+    pub(crate) fn connect(&self, bytes: u32) -> Device {
+        *self.lengths().entry(bytes).or_default() += 1;
+        Device {
+            devices: self.clone(),
+            bytes,
+        }
+    }
+
+    /// What every connected device can read; `None` without any.
+    pub(crate) fn shortest(&self) -> Option<u32> {
+        self.lengths().keys().next().copied()
+    }
+
+    /// Whether every connected device can read a job asked for with `named`.
+    pub(crate) fn read(&self, named: Option<u32>) -> bool {
+        self.shortest()
+            .is_none_or(|shortest| named.is_some_and(|named| named <= shortest))
+    }
+
+    fn lengths(&self) -> MutexGuard<'_, BTreeMap<u32, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One connected device.
+#[derive(Debug)]
+pub(crate) struct Device {
+    devices: Devices,
+    pub(super) bytes: u32,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        let mut lengths = self.devices.lengths();
+        if let Some(count) = lengths.get_mut(&self.bytes) {
+            *count -= 1;
+            if *count == 0 {
+                lengths.remove(&self.bytes);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shortest_length_is_that_of_the_devices_that_are_there() {
+        let devices = Devices::default();
+        assert_eq!(devices.shortest(), None);
+        assert!(devices.read(None) && devices.read(Some(6_500)));
+        let whatsminer = devices.connect(6_500);
+        let [one, other] = [750, 750].map(|bytes| devices.clone().connect(bytes));
+        assert_eq!(devices.shortest(), Some(750));
+        assert!(devices.read(Some(749)) && devices.read(Some(750)));
+        assert!(!devices.read(Some(751)) && !devices.read(None));
+        drop(one);
+        assert_eq!(devices.shortest(), Some(750));
+        drop(other);
+        assert_eq!(devices.shortest(), Some(6_500));
+        drop(whatsminer);
+        assert_eq!(devices.shortest(), None);
+    }
 
     #[test]
     fn each_name_gets_the_length_its_device_reads() {

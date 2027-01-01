@@ -756,6 +756,11 @@ impl BchTemplate {
         self.p2pool.as_ref().map(|prepared| &prepared.coinbase)
     }
 
+    /// The coinbase length P2Pool was asked for with this job's token, if any.
+    pub fn prepared_length(&self) -> Option<u32> {
+        self.p2pool.as_ref()?.length
+    }
+
     pub fn p2pool_token(&self) -> Option<&[u8]> {
         self.p2pool
             .as_ref()

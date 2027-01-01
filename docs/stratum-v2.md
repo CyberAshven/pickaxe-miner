@@ -558,8 +558,17 @@ same list.
 Nothing is added for SV2 devices. On a standard channel they never see the
 coinbase. One on an extended channel can name a length in its login where each
 miner has their own (`--own-p2pool --public`), and with `--upstream` in
-`--upstream-user`. With `--own-p2pool` alone there is no place for it. The
-local server's own jobs under Job Declaration do not follow the table yet.
+`--upstream-user`. With `--own-p2pool` alone there is no place for it.
+
+The local server's own jobs under Job Declaration at P2Pool
+(`--p2pool-prepare-api`) follow the same table. One job goes to every device,
+so it is kept to the shortest length among the SV1 devices connected at that
+time; the other devices lose no shares by it. A length after a device's own
+username counts there too. When a device comes that reads less than the current
+job, the server asks P2Pool for a shorter one at once, and the device gets its
+first job when that is there, or after 3 seconds any job. At a node that
+ignores the option the jobs stay long, and the workers page says so. SV2
+devices do not count.
 
 #### `--own-p2pool` (with `--sv1-listen`, instead of `--upstream`)
 mines at your own BCH P2Pool node: the server installs, updates and starts

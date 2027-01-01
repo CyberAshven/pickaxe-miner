@@ -435,6 +435,7 @@ impl Running {
                 pickaxe_donation: donation.map(|rate| Arc::new(std::sync::RwLock::new(rate))),
                 operator_name: String::new(),
                 verify: None,
+                devices: Default::default(),
             }),
             Vec::new(),
         )
@@ -481,6 +482,7 @@ impl Running {
                 pickaxe_donation: None,
                 operator_name: String::new(),
                 verify: None,
+                devices: Default::default(),
             }),
             Vec::new(),
         )
@@ -2260,6 +2262,39 @@ fn sv1_cpu_firmware_mines_through_noise_and_receives_successor_jobs() {
     }
 }
 
+// What: each connected device counts with the length of its login, and no
+// longer once it is gone.
+// Look here if: the coinbase under Job Declaration at P2Pool stays short after
+// the last older ASIC is gone, or never gets short.
+#[test]
+fn sv1_devices_count_with_their_length_while_they_are_connected() {
+    let server = Running::new(false);
+    let devices = super::coinbase_limit::Devices::default();
+    let adapter = FirmwareAdapter::with(
+        &server,
+        super::sv1::Upstream::local(server.address, server.authority)
+            .with_devices(Some(devices.clone())),
+    );
+    let connect = |length: &str| {
+        FirmwareDevice::connect_named(&adapter, false, false, &format!("{}{length}", payout()))
+    };
+    let longer = connect(",max-coinbase=6144");
+    assert_eq!(devices.shortest(), Some(6_144));
+    let shorter = connect("");
+    assert_eq!(devices.shortest(), Some(750));
+    let left = |expected: Option<u32>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while devices.shortest() != expected {
+            assert!(Instant::now() < deadline, "{:?}", devices.shortest());
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    shorter.write.shutdown(std::net::Shutdown::Both).unwrap();
+    left(Some(6_144));
+    longer.write.shutdown(std::net::Shutdown::Both).unwrap();
+    left(None);
+}
+
 #[test]
 fn sv1_firmware_mines_at_a_remote_sv2_pool_and_the_adapter_counts_its_verdicts() {
     // Pickaxe's own server stands in for the remote pool; the adapter keeps
@@ -2285,6 +2320,7 @@ fn sv1_firmware_mines_at_a_remote_sv2_pool_and_the_adapter_counts_its_verdicts()
         serving: None,
         primary: None,
         start_difficulty: None,
+        devices: None,
     };
     let upstreams = vec![pool_with([3; 32]), pool_with(pool.authority)];
     let thread = {
@@ -2706,6 +2742,7 @@ fn solo_devices_move_to_the_fallback_pool_when_the_node_stops_and_return_when_it
             serving: None,
             primary: None,
             start_difficulty: None,
+            devices: None,
         },
     ];
     let thread = {
@@ -2762,6 +2799,7 @@ fn at_a_remote_pool_the_donation_mines_on_its_own_channel_and_the_pool_accepts_i
         serving: None,
         primary: None,
         start_difficulty: None,
+        devices: None,
     }];
     let thread = {
         let stop = stop.clone();
@@ -2962,6 +3000,7 @@ fn a_typed_zero_donation_does_not_lower_a_pickaxe_pools_rate() {
         serving: None,
         primary: None,
         start_difficulty: None,
+        devices: None,
     }];
     let thread = {
         let stop = stop.clone();
@@ -3048,6 +3087,7 @@ fn the_adapters_donation_channel_mines_donation_work_at_a_pickaxe_pool() {
         serving: None,
         primary: None,
         start_difficulty: None,
+        devices: None,
     }];
     let thread = {
         let stop = stop.clone();
@@ -3212,6 +3252,7 @@ fn real_sv2_pool_sends_work_to_sv1_firmware() {
         serving: None,
         primary: None,
         start_difficulty: None,
+        devices: None,
     };
     let thread = {
         let stop = stop.clone();
@@ -3299,6 +3340,7 @@ fn a_device_whose_pools_all_fail_still_shows_the_reason() {
             serving: None,
             primary: None,
             start_difficulty: None,
+            devices: None,
         },
         super::sv1::Upstream {
             address: pool.address.to_string(),
@@ -3313,6 +3355,7 @@ fn a_device_whose_pools_all_fail_still_shows_the_reason() {
             serving: None,
             primary: None,
             start_difficulty: None,
+            devices: None,
         },
     ];
     let thread = {
@@ -4063,6 +4106,7 @@ fn a_pool_without_job_declaration_leaves_the_local_server_without_work() {
             pickaxe_donation: None,
             operator_name: String::new(),
             verify: None,
+            devices: Default::default(),
         }],
         stop.clone(),
     );

@@ -1519,6 +1519,9 @@ struct Offered {
     /// never reports (a failed spawn or a panic) fails like any other.
     in_flight: Option<(BchTemplate, u64, Instant)>,
     waiting: Option<Preparation>,
+    /// The shortest coinbase length among the connected Stratum V1 devices
+    /// when the preparation started that runs, or failed last.
+    length: Option<u32>,
     /// Failed P2Pool preparations in a row, the parent and bits they failed
     /// on, when the next try is due, and until when devices wait for one to
     /// succeed (the first failed offer's lease).
@@ -1834,6 +1837,7 @@ fn start_preparation(shared: &Shared, uplink: &UplinkHandle, offered: &mut Offer
     let Some(preparation) = offered.waiting.take() else {
         return;
     };
+    offered.length = shortest_length(uplink);
     let key = (
         preparation.personal.clone(),
         preparation.plan,
@@ -1863,9 +1867,50 @@ fn start_preparation(shared: &Shared, uplink: &UplinkHandle, offered: &mut Offer
     }
 }
 
+/// The shortest coinbase length among the Stratum V1 devices that mine the
+/// uplink's P2Pool jobs.
+fn shortest_length(uplink: &UplinkHandle) -> Option<u32> {
+    current_plan(uplink)?.p2pool.as_ref()?.devices.shortest()
+}
+
+// A device that reads less than the job has
+// What: when a Stratum V1 device comes that cannot read the coinbase of the
+// published P2Pool job, its own or the donation's, the current template is
+// offered again at once, and its new tokens name the shorter length. That is
+// once for each length a job was asked for with, so a node that ignores the
+// option is not asked again and again: the job keeps the length of its token,
+// and a preparation that fails keeps its own times.
+// Why: the next offer is up to 15 seconds away, and until then the device
+// would wait or mine for nothing (see `sv1::Reads`).
+// Look here if: an older ASIC behind Job Declaration gets no job, or a pool
+// refuses declarations for their rate.
+/// Whether the published job is too long for a connected device and none that
+/// it can read has been asked for.
+fn too_long(shared: &Shared, uplink: &UplinkHandle, offered: &Offered) -> bool {
+    let Some(shortest) = shortest_length(uplink) else {
+        return false;
+    };
+    if offered.length.is_some_and(|length| length <= shortest) {
+        return false;
+    }
+    let job = shared.job.read().ok().and_then(|job| job.clone());
+    job.is_some_and(|job| {
+        [Some(&job.template), job.template.p2pool_donation()]
+            .into_iter()
+            .flatten()
+            .filter(|template| {
+                template
+                    .prepared_length()
+                    .is_none_or(|named| named > shortest)
+            })
+            .filter_map(|template| template.prepared_coinbase())
+            .any(|coinbase| coinbase.size() > shortest as usize)
+    })
+}
+
 /// Finishes the preparation that is done and starts the waiting one; true
-/// when a failed one is due to be offered again (the caller offers the
-/// current template).
+/// when a failed one is due to be offered again, or the published job is too
+/// long for a new device (the caller offers the current template).
 fn finish_preparations(
     shared: &Shared,
     uplink: &UplinkHandle,
@@ -1901,14 +1946,15 @@ fn finish_preparations(
     start_preparation(shared, uplink, offered);
     let due = offered.preparing.is_none()
         && offered.waiting.is_none()
-        && [
+        && ([
             offered.retry,
             offered.personal_stale.retry,
             offered.donation_stale.retry,
         ]
         .into_iter()
         .flatten()
-        .any(|at| now >= at);
+        .any(|at| now >= at)
+            || too_long(shared, uplink, offered));
     if due {
         offered.retry = None;
         offered.last = None; // A retry must not be coalesced.
@@ -1988,6 +2034,7 @@ fn finish_offer(shared: &Shared, uplink: &UplinkHandle, offered: &mut Offered, p
         }
     };
     offered.issued = issued;
+    offered.length = None;
     offered.failures = 0;
     offered.failed_on = None;
     offered.retry = None;
@@ -3478,6 +3525,7 @@ mod retry_tests {
                 operator_name: String::new(),
                 tokens: Mutex::new(VecDeque::new()),
                 consumed: std::sync::atomic::AtomicUsize::new(0),
+                devices: Default::default(),
             })),
             payouts: None,
             full_template: true,
@@ -4005,6 +4053,216 @@ mod p2pool_tests {
         );
     }
 
+    /// A token that the session asked for with `length`, new for an hour.
+    fn token(length: Option<u32>) -> crate::p2pool::jd::Token {
+        crate::p2pool::jd::Token {
+            came: Instant::now() + Duration::from_secs(3_600),
+            length,
+            bytes: vec![1; 76],
+        }
+    }
+
+    /// A session at a helper that gives `answers`, and its offers.
+    struct Offers {
+        _dir: TestDirectory,
+        _events: mpsc::Receiver<UplinkEvent>,
+        _woken: mpsc::Receiver<()>,
+        plan: Arc<JdPlan>,
+        requests: crate::p2pool::jd::fake::Requests,
+        uplink: UplinkHandle,
+        shared: Shared,
+        offered: Offered,
+    }
+
+    impl Offers {
+        fn new(answers: Vec<Answer>) -> Self {
+            let dir = TestDirectory::new();
+            let (url, requests) = serve(answers);
+            let plan = p2pool_plan(1, &url, "owner", 0);
+            let (uplink, _events) = handle(Some(plan.clone()));
+            let (shared, _woken) = shared(&dir);
+            Self {
+                _dir: dir,
+                _events,
+                _woken,
+                plan,
+                requests,
+                uplink,
+                shared,
+                offered: Offered::default(),
+            }
+        }
+
+        fn p2pool(&self) -> &crate::p2pool::jd::Plan {
+            self.plan.p2pool.as_ref().unwrap()
+        }
+
+        fn connect(&self, bytes: u32) -> super::super::coinbase_limit::Device {
+            self.p2pool().devices.connect(bytes)
+        }
+
+        /// The session brings a token that it asked for with `length`.
+        fn token(&self, length: Option<u32>) {
+            let mut tokens = self.p2pool().tokens.lock().unwrap();
+            tokens.push_back(token(length));
+        }
+
+        fn start(&mut self) {
+            let template = BchTemplate::from_rpc(&rpc_template()).unwrap();
+            let Self {
+                shared,
+                uplink,
+                offered,
+                ..
+            } = self;
+            offer(shared, Some(uplink), offered, 1, 0, template, true);
+            assert!(offered.preparing.is_some());
+        }
+
+        /// The requests the helper has had once the offer that runs is done.
+        fn done(&mut self) -> usize {
+            settle(&self.shared, &self.uplink, &mut self.offered);
+            self.requests.lock().unwrap().len()
+        }
+
+        /// An offer with a token asked for with `length`.
+        fn offer(&mut self, length: Option<u32>) -> usize {
+            self.token(length);
+            self.start();
+            self.done()
+        }
+
+        fn due_at(&mut self, now: Instant) -> bool {
+            finish_preparations(&self.shared, &self.uplink, &mut self.offered, now)
+        }
+
+        fn due(&mut self) -> bool {
+            self.due_at(Instant::now())
+        }
+
+        /// The length of the published job's coinbase.
+        fn size(&self) -> u32 {
+            let job = self.shared.job.read().unwrap().clone().unwrap();
+            job.template.prepared_coinbase().unwrap().size() as u32
+        }
+    }
+
+    // What: the current template is offered again when a device comes that
+    // reads one byte less than the published coinbase, and not when it reads
+    // all of it. Each length does so once, also at a node whose coinbase
+    // stays as long as it was.
+    // Look here if: `too_long` or `start_preparation` changes.
+    #[test]
+    fn a_device_that_reads_less_than_the_job_gets_a_new_offer_once() {
+        let mut offers = Offers::new(vec![Answer::Valid]);
+        assert_eq!(offers.offer(None), 1);
+        assert!(!offers.due(), "no device");
+        let size = offers.size();
+        let _reads_it = offers.connect(size);
+        assert!(!offers.due(), "it reads all of the job");
+        let less = offers.connect(size - 1);
+        assert!(offers.due());
+        assert_eq!(offers.offer(Some(size - 1)), 2);
+        assert!(!offers.due(), "asked for it already");
+        let still_less = offers.connect(size - 2);
+        assert!(offers.due());
+        assert_eq!(offers.offer(Some(size - 2)), 3);
+        // The next offer without them is for the longer length again.
+        drop((less, still_less));
+        assert!(!offers.due());
+        offers.offered.last = None;
+        assert_eq!(offers.offer(Some(size)), 4);
+        let _again = offers.connect(size - 1);
+        assert!(offers.due());
+        // A preparation that has its token does not name the length of a
+        // device that comes now.
+        offers.token(Some(size - 1));
+        offers.start();
+        while !offers.p2pool().tokens.lock().unwrap().is_empty() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _meanwhile = offers.connect(size - 2);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !offers.due() {
+            assert!(Instant::now() < deadline, "the device waits for its job");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(offers.done(), 5);
+    }
+
+    // What: a device leaves after a preparation started and before its token
+    // is asked for, so the job is for a longer length. The template is
+    // offered again when that device, or one that reads a little more, comes.
+    // Why: the length noted at the start hid it until the next regular offer.
+    // Look here if: an ASIC that reconnects waits up to 15 seconds for a job.
+    #[test]
+    fn a_device_that_comes_back_to_a_job_for_a_longer_length_gets_a_new_offer() {
+        for more in [None, Some(u32::MAX)] {
+            let mut offers = Offers::new(vec![Answer::Valid]);
+            offers.offer(None);
+            let size = offers.size();
+            let device = offers.connect(size - 2);
+            offers.offered.last = None;
+            let plan = offers.plan.clone();
+            let mut tokens = plan.p2pool.as_ref().unwrap().tokens.lock().unwrap();
+            offers.start();
+            drop(device);
+            tokens.push_back(token(more));
+            drop(tokens);
+            assert_eq!(offers.done(), 2);
+            assert!(!offers.due(), "no device");
+            let _back = offers.connect(size - 1);
+            assert!(offers.due(), "{more:?}");
+        }
+    }
+
+    // What: while the preparation for a shorter length fails, the next try
+    // comes at its own time and not at once.
+    // Why: the published job stays too long for the device all the while.
+    // Look here if: P2Pool is asked many times a second.
+    #[test]
+    fn a_preparation_for_a_shorter_length_that_fails_waits_for_its_retry() {
+        let mut offers = Offers::new(vec![Answer::Valid, Answer::Refuse]);
+        offers.offer(None);
+        let _device = offers.connect(offers.size() - 1);
+        assert!(offers.due());
+        let before = Instant::now();
+        assert_eq!(offers.offer(Some(1)), 2);
+        assert!(!offers.due_at(before));
+        assert!(offers.due_at(Instant::now() + Duration::from_secs(1)));
+    }
+
+    // What: the donation's job is too long for a device that reads the
+    // miner's, also when only the miner's token named a length.
+    // Look here if: a device gets no work in the donation's share of the time.
+    #[test]
+    fn a_device_that_reads_less_than_the_donations_job_gets_a_new_offer() {
+        for named in [None, Some(1)] {
+            let dir = TestDirectory::new();
+            let (url, _requests) = serve(vec![Answer::Valid]);
+            let plan = p2pool_plan(1, &url, "owner", 0);
+            let p2pool = plan.p2pool.as_ref().unwrap();
+            p2pool.tokens.lock().unwrap().push_back(token(named));
+            let own = p2pool_plan(2, &url, "the donation's owner", 1);
+            let job = p2pool_job(&plan, Some(&own), 1, 1, Instant::now() + JOB_LEASE);
+            let size = |template: &BchTemplate| template.prepared_coinbase().unwrap().size() as u32;
+            let (personal, donation) = (
+                size(&job.template),
+                size(job.template.p2pool_donation().unwrap()),
+            );
+            assert!(personal < donation);
+            let (uplink, _events) = handle(Some(plan.clone()));
+            let (shared, _woken) = shared(&dir);
+            *shared.job.write().unwrap() = Some(job);
+            let due =
+                || finish_preparations(&shared, &uplink, &mut Offered::default(), Instant::now());
+            let _reads_both = p2pool.devices.connect(donation);
+            assert!(!due());
+            let _reads_one = p2pool.devices.connect(personal);
+            assert!(due(), "{named:?}");
+        }
+    }
+
     // What: after many failures, a pool that takes longer than a second to
     // give a token still gets its token used: the offer goes out again while
     // the token is new, and the wait for it counts as no failure.
@@ -4045,10 +4303,11 @@ mod p2pool_tests {
             if !given && start.elapsed() > Duration::from_millis(1_150) {
                 assert_eq!(offered.failures, 6);
                 let tokens = &plan.p2pool.as_ref().unwrap().tokens;
-                tokens
-                    .lock()
-                    .unwrap()
-                    .push_back((Instant::now(), vec![1; 76]));
+                tokens.lock().unwrap().push_back(crate::p2pool::jd::Token {
+                    came: Instant::now(),
+                    length: None,
+                    bytes: vec![1; 76],
+                });
                 given = true;
             }
             thread::sleep(Duration::from_millis(10));

@@ -94,6 +94,11 @@ impl CoinbaseShape {
         })
     }
 
+    /// The whole coinbase's length.
+    pub fn size(&self) -> usize {
+        self.prefix.len() + self.extranonce_len() + self.suffix.len()
+    }
+
     /// The whole extranonce's length.
     pub fn extranonce_len(&self) -> usize {
         self.script_len - self.head.len()
@@ -185,8 +190,7 @@ impl DeclaredJob {
     /// Whether the coinbase fits the pool's block size beside the
     /// transactions.
     pub fn fits(&self) -> bool {
-        (self.shape.prefix.len() + self.shape.extranonce_len() + self.shape.suffix.len()) as u64
-            <= self.template.coinbase_budget()
+        self.shape.size() as u64 <= self.template.coinbase_budget()
     }
 
     /// The block the pool's node validates: a zero extranonce, the

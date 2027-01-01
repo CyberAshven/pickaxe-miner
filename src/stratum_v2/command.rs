@@ -437,6 +437,9 @@ fn serve(
             return Err("P2Pool own templates need an upstream, Job Declaration and no pool-template fallback".into());
         }
     }
+    // How long a coinbase the connected Stratum V1 devices read, for the jobs
+    // that P2Pool prepares.
+    let sv1_devices = super::coinbase_limit::Devices::default();
     // The pool's second node, which checks its payout answers
     // (VerifyPayoutOutputs): its address with its key, as a pool's.
     let jd_verify_node = jd_verify_node.as_deref().map(verify_node).transpose()?;
@@ -643,7 +646,8 @@ fn serve(
             // A token that fixes its version slot.
             .with_fixed_version(header_work.as_ref().is_some_and(|work| {
                 work.token().params.version == super::merge::safa::VersionRule::Fixed
-            }))];
+            }))
+            .with_devices(p2pool_prepare_api.is_some().then(|| sv1_devices.clone()))];
             // Under Job Declaration the pools' own jobs follow;
             // in solo mining, the fallback pools.
             if declaring
@@ -771,6 +775,7 @@ fn serve(
                 .then(|| donation.clone()),
                 operator_name: operator_name.clone(),
                 verify: jd_verify_node.clone(),
+                devices: sv1_devices.clone(),
             })
             .collect();
         if p2pool_prepare_api.is_some() {
@@ -1748,6 +1753,7 @@ fn pool_upstreams(
                 serving: None,
                 primary: None,
                 start_difficulty,
+                devices: None,
             })
         })
         .collect()
@@ -1811,6 +1817,7 @@ fn fallback_upstreams(
                 // difficulty, as they did before the start difficulty
                 // could be given.
                 start_difficulty: None,
+                devices: None,
             })
         })
         .collect()
@@ -4193,6 +4200,7 @@ mod tests {
             serving: None,
             primary: None,
             start_difficulty: None,
+            devices: None,
         };
         let share = pool("bchtest:qpayout,p2p=bchtest:qshare");
         let plain = pool("bchtest:qpayout");

@@ -12,7 +12,7 @@
 use super::{
     channel::MAX_ACTIVE_JOBS,
     chunks::Sequences,
-    coinbase_limit,
+    coinbase_limit::{self, Device, Devices},
     extensions::{
         negotiation_wait, ungranted, ExtensionMessage, NewExtendedMiningJobCoinbaseSuffix,
         RequestExtensions, RequestExtensionsError, RequestExtensionsSuccess, LARGE_TEMPLATES,
@@ -120,6 +120,9 @@ const DONATION_REQUEST: u32 = 2;
 /// The request ID that opens the device's channel once more, naming how long
 /// a coinbase the device reads.
 const LIMIT_REQUEST: u32 = 3;
+/// What the workers page says once the device was given one of this server's
+/// own jobs that is longer than it is known to read.
+const LONG_JOBS: &str = "the P2Pool node sent a job longer than the device may read";
 /// What the workers page says when the pool refuses that channel, or opens
 /// one that cannot carry a device.
 const LIMIT_UNUSABLE: &str = "the pool did not take the device's coinbase length";
@@ -301,6 +304,9 @@ pub struct Upstream {
     /// derives from it, and the granted target is clamped to it once, at
     /// the channel's open. `None` keeps the pool's own first difficulty.
     pub start_difficulty: Option<u64>,
+    /// This server's own listener while its jobs are declared at P2Pool:
+    /// where each device says how long a coinbase it reads (`Reads`).
+    pub devices: Option<Devices>,
 }
 
 // One upstream channel per miner identity
@@ -412,7 +418,13 @@ impl Upstream {
             serving: None,
             primary: None,
             start_difficulty: None,
+            devices: None,
         }
+    }
+
+    /// See `devices`.
+    pub fn with_devices(self, devices: Option<Devices>) -> Self {
+        Self { devices, ..self }
     }
 
     /// Whether devices leave this upstream now, or skip
@@ -854,6 +866,7 @@ fn open(upstream: &Upstream) -> Result<Opened, String> {
         .map(|route| donation_route(route, upstream, &identity, zero));
     let mut bridge = Bridge::new(opened, upstream.remote, donation, upstream.start_difficulty)?
         .with_fixed_version(upstream.fixed_version)
+        .with_devices(upstream.devices.clone())
         .with_extensions(extensions);
     if upstream.remote {
         bridge = bridge.opened_under(identity)?;
@@ -1287,6 +1300,8 @@ struct Lane {
     active: BTreeMap<u32, (u32, [u8; 32])>,
     previous_hash: Option<SetNewPrevHashOwned>,
     notify: Option<(Value, [u8; 32])>,
+    /// The length of that job's whole coinbase.
+    coinbase: usize,
     sequence: u32,
     pending: BTreeMap<u32, Pending>,
 }
@@ -1350,6 +1365,7 @@ impl Lane {
             active: BTreeMap::new(),
             previous_hash: None,
             notify: None,
+            coinbase: 0,
             sequence: 0,
             pending: BTreeMap::new(),
         })
@@ -1371,12 +1387,11 @@ impl Lane {
         if self.future.contains_key(&job.job_id) || self.active.contains_key(&job.job_id) {
             return Err("job identifier already in use".into());
         }
-        // The whole coinbase, the chunks and the extranonce included.
-        let coinbase = job.coinbase_tx_prefix.as_ref().len()
-            + self.prefix.len()
-            + self.extra_size
-            + ahead.len()
-            + job.coinbase_tx_suffix.as_ref().len();
+        let coinbase = self.coinbase_size(
+            job.coinbase_tx_prefix.as_ref(),
+            &ahead,
+            job.coinbase_tx_suffix.as_ref(),
+        );
         if coinbase as u64 > MAX_TX_SIZE {
             return Err("the server sent a coinbase over the size limit".into());
         }
@@ -1402,6 +1417,12 @@ impl Lane {
         }
         let job = job.as_owned();
         Ok(Some((prev, Work { job, ahead })))
+    }
+
+    /// The length of a job's whole coinbase, the chunks and the extranonce
+    /// included.
+    fn coinbase_size(&self, prefix: &[u8], ahead: &[u8], suffix: &[u8]) -> usize {
+        prefix.len() + self.prefix.len() + self.extra_size + ahead.len() + suffix.len()
     }
 
     /// A new parent: its future job becomes the only active one.
@@ -1446,6 +1467,29 @@ enum Donation {
 // opens at once, because its refusal is what sends a device to the next pool.
 // Look here if: a device at P2Pool opens two channels, gets its first job
 // late, or shows a hashrate and finds no shares.
+// A device behind Job Declaration at P2Pool
+// What: once the device has given its name and login, its length is counted
+// among the connected devices' (`coinbase_limit::Devices`), to which the
+// server keeps its declared jobs. A job longer than that, which was on its
+// way or already there, is not given to the device for `LIMIT_WAIT`; the one
+// that fits comes in a fraction of it. Until then every job tells the device
+// to drop its old work, because the one held back may have been on a new
+// block. After that it gets every job, and the workers page says so.
+// Why: the same job goes to every device, so the channel cannot name a length
+// as at a pool. A node from before the option sends long jobs as before, and
+// most devices read more than the table says.
+// Look here if: a device behind Job Declaration gets its first job late.
+/// How long a coinbase the device reads of this server's own jobs.
+struct Reads {
+    /// Counted until the session ends.
+    device: Device,
+    since: Instant,
+    /// Whether jobs that are too long are still held back.
+    waiting: bool,
+    /// Whether the workers page has been told of one.
+    told: bool,
+}
+
 /// Whether the device's channel still has to name a length.
 enum Limit {
     /// Named, refused, or not at a P2Pool node.
@@ -1468,6 +1512,9 @@ struct Bridge {
     /// The name the device gave in mining.subscribe.
     name: String,
     limit: Limit,
+    /// See `Upstream::devices`.
+    devices: Option<Devices>,
+    reads: Option<Reads>,
     /// The length the device's open channel names; the donation's names it
     /// too.
     coinbase: Option<u32>,
@@ -1593,6 +1640,8 @@ impl Bridge {
             user,
             name: String::new(),
             limit: Limit::Settled,
+            devices: None,
+            reads: None,
             coinbase: None,
             unused: None,
             subscribed: false,
@@ -1622,6 +1671,12 @@ impl Bridge {
             retry_identity: None,
             start_difficulty,
         })
+    }
+
+    /// See `Upstream::devices`.
+    fn with_devices(mut self, devices: Option<Devices>) -> Self {
+        self.devices = devices;
+        self
     }
 
     /// See `Upstream::fixed_version`.
@@ -1684,14 +1739,60 @@ impl Bridge {
         Ok(())
     }
 
+    /// Once the device has given its name and login, its length counts for the
+    /// server's own jobs (`Reads`).
+    fn count_length(&mut self) -> Result<(), String> {
+        let (Some(devices), None, Some(login), true) = (
+            &self.devices,
+            &self.reads,
+            self.worker.as_deref(),
+            self.subscribed,
+        ) else {
+            return Ok(());
+        };
+        self.reads = Some(Reads {
+            device: devices.connect(self.length_for(login, "")?),
+            since: Instant::now(),
+            waiting: true,
+            told: false,
+        });
+        Ok(())
+    }
+
+    /// Whether the current job is longer than the device reads.
+    fn too_long(&self, reads: &Reads) -> bool {
+        self.lane(self.on_donation)
+            .is_some_and(|lane| lane.coinbase > reads.device.bytes as usize)
+    }
+
     /// Whether the device waits for the channel that names its length.
     fn asks_limit(&self) -> bool {
         matches!(self.limit, Limit::Asking(..) | Limit::Asked(..))
     }
 
     /// A pool that does not answer for the second channel in time: the device
-    /// gets the work of its first one.
+    /// gets the work of its first one. So does one whose own server has had no
+    /// shorter job for it in time.
     fn limit_overdue(&mut self, now: Instant) -> Result<Vec<Value>, String> {
+        let long = self
+            .reads
+            .as_ref()
+            .is_some_and(|reads| self.too_long(reads));
+        if let Some(reads) = &mut self.reads {
+            let held = reads.waiting && long;
+            if now.saturating_duration_since(reads.since) >= LIMIT_WAIT {
+                reads.waiting = false;
+            }
+            if long && !reads.waiting && !reads.told {
+                reads.told = true;
+                self.adapter_issue = Some(LONG_JOBS);
+                return if held {
+                    self.notifications()
+                } else {
+                    Ok(Vec::new())
+                };
+            }
+        }
         match self.limit {
             Limit::Asked(at, bytes) if now.saturating_duration_since(at) >= LIMIT_WAIT => {
                 self.limit = Limit::Late(bytes);
@@ -1809,11 +1910,14 @@ impl Bridge {
                 active: BTreeMap::new(),
                 previous_hash: None,
                 notify: None,
+                coinbase: 0,
                 sequence: 0,
                 pending: BTreeMap::new(),
             },
             name: String::new(),
             limit: Limit::Settled,
+            devices: None,
+            reads: None,
             coinbase: None,
             unused: None,
             subscribed: false,
@@ -2000,7 +2104,8 @@ impl Bridge {
     }
 
     fn notifications(&self) -> Result<Vec<Value>, String> {
-        if !self.ready() {
+        let held = |reads: &Reads| reads.waiting && self.too_long(reads);
+        if !self.ready() || self.reads.as_ref().is_some_and(held) {
             return Ok(Vec::new());
         }
         let Some(lane) = self.lane(self.on_donation) else {
@@ -2276,9 +2381,11 @@ impl Bridge {
                         identity,
                         authorize: id,
                     };
-                } else if let (true, Limit::Waiting(_), Err(reason)) =
-                    (accepted, &self.limit, coinbase_limit::named(&auth.name))
-                {
+                } else if let (true, true, Err(reason)) = (
+                    accepted,
+                    matches!(self.limit, Limit::Waiting(_)) || self.devices.is_some(),
+                    coinbase_limit::named(&auth.name),
+                ) {
                     self.local_rejection = Some(REFUSED_LOGIN);
                     out.push(reject(id, 24, &reason));
                 } else {
@@ -2403,6 +2510,7 @@ impl Bridge {
             _ => out.push(reject(id, 20, "unsupported method")),
         }
         self.choose_limit()?;
+        self.count_length()?;
         if !was_ready && self.ready() {
             out.extend(self.notifications()?);
         }
@@ -2825,7 +2933,8 @@ impl Bridge {
     }
 
     // Immediate same-parent jobs preserve in-flight shares and use clean=false
-    // on SV1. Only SetNewPrevHash flushes old jobs; each share keeps its version.
+    // on SV1, except while `Reads` holds long jobs back. Only SetNewPrevHash
+    // flushes old jobs; each share keeps its version.
     fn activate(
         &mut self,
         donation: bool,
@@ -2834,6 +2943,7 @@ impl Bridge {
         clean: bool,
     ) -> Result<Vec<Value>, String> {
         let Work { job, ahead } = work;
+        let clean = clean || self.reads.as_ref().is_some_and(|reads| reads.waiting);
         let owned = self.owned;
         let lane = self.lane_mut(donation).ok_or("unknown mining channel")?;
         // Keep active targets for delayed shares and lane switches.
@@ -2843,6 +2953,11 @@ impl Bridge {
         while lane.active.len() > MAX_ACTIVE_JOBS {
             lane.active.pop_first();
         }
+        lane.coinbase = lane.coinbase_size(
+            job.coinbase_tx_prefix.as_ref(),
+            &ahead,
+            job.coinbase_tx_suffix.as_ref(),
+        );
         let number = job.job_id;
         let mut notify = sv2_to_sv1::build_sv1_notify_from_sv2(prev, job, clean)
             .map_err(|_| "job translation failed")?;
@@ -5086,6 +5201,167 @@ mod tests {
             .unwrap();
         assert_eq!(replies[0]["result"], true);
         assert!(bridge.limit_request().unwrap().is_some());
+    }
+
+    /// A device's channel at this server's own listener under Job Declaration
+    /// at P2Pool.
+    fn declared_bridge(devices: &Devices) -> Bridge {
+        bridge().with_devices(Some(devices.clone()))
+    }
+
+    /// The SV1 messages of a new job whose whole coinbase has `size` bytes.
+    fn declared_job(bridge: &mut Bridge, job_id: u32, size: usize) -> Vec<Value> {
+        // The job's 32-byte prefix, the channel's 16 and the 8 miner bytes.
+        for frame in large_job(3, job_id, &vec![2; size - 56], 0) {
+            bridge.upstream(frame).unwrap();
+        }
+        bridge.upstream(group_parent(3, job_id)).unwrap().0
+    }
+
+    // What: a device counts with the length of its name once it has given its
+    // name and login, and until it is gone. It gets no job that is a byte
+    // longer, but the next one that fits.
+    // Look here if: `Reads` changes, or an older ASIC behind Job Declaration
+    // finds no shares.
+    #[test]
+    fn a_device_behind_job_declaration_gets_only_jobs_it_reads() {
+        let devices = Devices::default();
+        let mut bridge = declared_bridge(&devices);
+        assert!(declared_job(&mut bridge, 1, 751).is_empty());
+        assert_eq!(devices.shortest(), None);
+        let sent = log_in(&mut bridge, "cgminer/4.11.1", "rig1");
+        assert_eq!(sent.len(), 1, "the login's answer alone: {sent:?}");
+        assert_eq!(devices.shortest(), Some(750));
+        assert!(declared_job(&mut bridge, 2, 751).is_empty());
+        let sent = declared_job(&mut bridge, 3, 750);
+        assert_eq!(sent[1]["params"][0], "3");
+        assert_eq!(bridge.adapter_issue, None);
+        drop(bridge);
+        assert_eq!(devices.shortest(), None);
+        // One that fits is there already.
+        let mut bridge = declared_bridge(&devices);
+        declared_job(&mut bridge, 1, 750);
+        let sent = log_in(&mut bridge, "cgminer/4.11.1", "rig1");
+        assert_eq!(sent[2]["params"][0], "1");
+    }
+
+    /// A new job of `size` bytes on the parent that is there already.
+    fn next_job(bridge: &mut Bridge, job_id: u32, size: usize) -> Vec<Value> {
+        let mut sent = Vec::new();
+        for mut frame in large_job(3, job_id, &vec![2; size - 56], 0) {
+            if frame.header().msg_type() == MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB {
+                let mut job: NewExtendedMiningJob =
+                    binary_sv2::from_bytes(frame.payload()).unwrap();
+                job.ntime_start = binary_sv2::Sv2Option::new(Some(1_700_000_001));
+                frame = encoded(job, MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB, true).unwrap();
+            }
+            sent.extend(bridge.upstream(frame).unwrap().0);
+        }
+        sent
+    }
+
+    // What: a job on a new block is held back; the next job the device gets,
+    // on the same block, tells it to drop the old work, also when that one
+    // comes only because the time is up. Later ones on that block do not.
+    // Why: the held job was the one that said so, and the device would mine
+    // on for the old block.
+    // Look here if: a device hands in stale shares right after it connected.
+    #[test]
+    fn a_job_after_one_held_back_on_a_new_block_ends_the_old_work() {
+        for fits in [true, false] {
+            let mut bridge = declared_bridge(&Devices::default());
+            declared_job(&mut bridge, 1, 750);
+            log_in(&mut bridge, "cgminer/4.11.1", "rig1");
+            assert!(declared_job(&mut bridge, 2, 751).is_empty());
+            let over = bridge.reads.as_ref().unwrap().since + LIMIT_WAIT;
+            let sent = if fits {
+                next_job(&mut bridge, 3, 750)
+            } else {
+                assert!(next_job(&mut bridge, 3, 751).is_empty());
+                bridge.limit_overdue(over).unwrap()
+            };
+            assert_eq!(sent[1]["params"][0], "3");
+            assert_eq!(sent[1]["params"][8], true);
+            bridge.limit_overdue(over).unwrap();
+            let sent = next_job(&mut bridge, 4, 750);
+            assert_eq!(sent[1]["params"][0], "4");
+            assert_eq!(sent[1]["params"][8], false);
+        }
+    }
+
+    // What: at a node that ignores the length the device gets the long job
+    // once `LIMIT_WAIT` is over, every later one at once, and the workers page
+    // is told once.
+    // Why: many devices read more than the table says.
+    // Look here if: devices behind Job Declaration at an older P2Pool node
+    // stay without work.
+    #[test]
+    fn a_node_that_ignores_the_length_keeps_a_declared_device_mining() {
+        let mut bridge = declared_bridge(&Devices::default());
+        declared_job(&mut bridge, 1, 751);
+        log_in(&mut bridge, "cgminer/4.11.1", "rig1");
+        let since = bridge.reads.as_ref().unwrap().since;
+        let just_before = since + LIMIT_WAIT - Duration::from_nanos(1);
+        assert!(bridge.limit_overdue(just_before).unwrap().is_empty());
+        assert_eq!(bridge.adapter_issue, None);
+        let sent = bridge.limit_overdue(since + LIMIT_WAIT).unwrap();
+        assert_eq!(sent[1]["params"][0], "1");
+        assert_eq!(bridge.adapter_issue.take(), Some(LONG_JOBS));
+        let sent = declared_job(&mut bridge, 2, 751);
+        assert_eq!(sent[1]["params"][0], "2");
+        let later = since + 2 * LIMIT_WAIT;
+        assert!(bridge.limit_overdue(later).unwrap().is_empty());
+        assert_eq!(bridge.adapter_issue, None);
+    }
+
+    // What: a job that fits when the device comes is not sent twice, and one
+    // that is too long only later is given at once and noted.
+    #[test]
+    fn a_declared_job_that_grows_past_the_length_later_is_noted() {
+        let mut bridge = declared_bridge(&Devices::default());
+        declared_job(&mut bridge, 1, 750);
+        log_in(&mut bridge, "cgminer/4.11.1", "rig1");
+        let over = bridge.reads.as_ref().unwrap().since + LIMIT_WAIT;
+        assert!(bridge.limit_overdue(over).unwrap().is_empty());
+        assert_eq!(bridge.adapter_issue, None);
+        let sent = declared_job(&mut bridge, 2, 751);
+        assert_eq!(sent[1]["params"][0], "2");
+        assert!(bridge.limit_overdue(over).unwrap().is_empty());
+        assert_eq!(bridge.adapter_issue, Some(LONG_JOBS));
+    }
+
+    #[test]
+    fn a_device_that_logs_in_before_it_names_itself_counts_once_it_has() {
+        let devices = Devices::default();
+        let mut bridge = declared_bridge(&devices);
+        let login = json!({"id":1,"method":"mining.authorize","params":["rig1", "x"]});
+        bridge.request(login).unwrap();
+        assert_eq!(devices.shortest(), None);
+        let name = json!({"id":2,"method":"mining.subscribe","params":["cgminer/4.11.1"]});
+        bridge.request(name).unwrap();
+        assert_eq!(devices.shortest(), Some(750));
+        // Another name or login on the same connection changes nothing.
+        for login in ["rig2,max-coinbase=900", "rig1", "rig1,max-coinbase=1"] {
+            log_in(&mut bridge, "NiceHash/1.0.0", login);
+            assert_eq!(devices.shortest(), Some(750), "{login}");
+        }
+        drop(bridge);
+        assert_eq!(devices.shortest(), None);
+    }
+
+    #[test]
+    fn a_length_in_the_login_counts_for_declared_jobs() {
+        let devices = Devices::default();
+        let mut bridge = declared_bridge(&devices);
+        declared_job(&mut bridge, 1, 900);
+        let replies = log_in(&mut bridge, "cgminer/4.11.1", "rig1,max-coinbase=499");
+        assert_eq!(replies[0]["error"][1], coinbase_limit::OPTION_ERROR);
+        assert_eq!(devices.shortest(), None);
+        let login =
+            json!({"id":3,"method":"mining.authorize","params":["rig1,max-coinbase=900", "x"]});
+        let sent = bridge.request(login).unwrap().0;
+        assert_eq!(sent[2]["params"][0], "1");
+        assert_eq!(devices.shortest(), Some(900));
     }
 
     #[test]

@@ -761,6 +761,7 @@ mod tests {
                 serving: None,
                 primary: None,
                 start_difficulty: None,
+                devices: None,
             }
         }
     }
