@@ -1,14 +1,12 @@
 //! The decisions of a live P2Pool update, as pure functions over a small
 //! saved state. The worker (`worker.rs`) runs them against the P2Pool
-//! child: it asks `decide` what to do with a release it found, `health`
-//! whether the new build came up, and `housekeeping` when to drop the
-//! share-chain store it put aside. Only `load`, `save` and the store
-//! functions touch the disk.
+//! child: it asks `decide` what to do with a release it found, and `health`
+//! whether the new build came up. Only `load` and `save` touch the disk; the
+//! share-chain stores are `store.rs`'s.
 
 use super::release::{Installed, Release, ReleaseInfo, Verified};
 use crate::update::release::Version;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,9 +14,6 @@ use std::time::Duration;
 pub const CHECK_EVERY: Duration = Duration::from_secs(600);
 /// How long a new build has to answer before it is rolled back.
 pub const HEALTH_WINDOW: Duration = Duration::from_secs(120);
-/// Seconds a healthy update keeps the old share-chain store before it is
-/// deleted.
-pub const KEEP_ASIDE: u64 = 86_400;
 
 /// One P2Pool build: its tag and the SHA-256 of its archive in lowercase
 /// hex. P2Pool moves tags, so the tag alone does not name a build.
@@ -56,10 +51,8 @@ impl Build {
 pub struct Swap {
     pub from: Build,
     pub to: Build,
-    /// Unix seconds when the new build was installed.
+    /// Unix seconds when the new build was started.
     pub started_at: u64,
-    /// The share-chain store from before it lies aside, moved or as a copy.
-    pub aside: bool,
 }
 
 impl Swap {
@@ -70,17 +63,6 @@ impl Swap {
     }
 }
 
-/// Which builds a share-chain store and the one that lies aside belong to.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct StoreUse {
-    /// The build that ran on the store last.
-    pub ran: Option<Build>,
-    /// The build whose store lies aside. Going back to it, by hand too, puts
-    /// that store back.
-    pub aside_of: Option<Build>,
-}
-
 /// What the worker keeps between runs, in `update-state.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -89,10 +71,6 @@ pub struct UpdateState {
     /// rebuild on the same tag is.
     pub failed: Option<Build>,
     pub swap: Option<Swap>,
-    /// Unix seconds when a healthy update left an aside store behind.
-    pub aside_since: Option<u64>,
-    /// By the name of the store: each network and share chain has its own.
-    pub stores: BTreeMap<String, StoreUse>,
     /// The sentence the screen and status line show about the last update.
     pub last_update: Option<String>,
 }
@@ -110,26 +88,6 @@ impl UpdateState {
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
-    }
-
-    pub fn store(&mut self, store: &Path) -> &mut StoreUse {
-        let name = store.file_name().unwrap_or(store.as_os_str());
-        let name = name.to_string_lossy().into_owned();
-        self.stores.entry(name).or_default()
-    }
-
-    /// Notes that `swap`'s new build takes the store over, and whether the
-    /// store of the build before it lies aside.
-    pub fn taken_over(&mut self, store: &Path, swap: &Swap, aside: bool) {
-        let used = self.store(store);
-        used.ran = Some(swap.to.clone());
-        if aside {
-            used.aside_of = Some(swap.from.clone());
-            self.aside_since = None;
-        }
-        if let Some(open) = self.swap.as_mut() {
-            open.aside = aside;
-        }
     }
 
     pub fn save(&self, home: &Path) -> Result<(), String> {
@@ -167,10 +125,7 @@ pub enum Action {
         /// The new build starts without the store of the one before.
         set_aside: bool,
     },
-    Rollback {
-        restore_store: bool,
-    },
-    DeleteAside,
+    Rollback,
     AskPickaxeUpdate,
     Wait(Duration),
 }
@@ -236,7 +191,6 @@ pub fn decide(
                 from: Build::of_installed(installed),
                 to,
                 started_at: now,
-                aside: set_aside,
             });
             next.failed = None;
             let action = Action::Install {
@@ -274,9 +228,6 @@ pub fn health(state: &UpdateState, answered: bool, now: u64) -> (UpdateState, Ve
     };
     if answered {
         next.swap = None;
-        if swap.aside {
-            next.aside_since = Some(now);
-        }
         next.last_update = Some(format!(
             "Updated P2Pool {} to {}",
             swap.from.tag, swap.to.tag
@@ -287,24 +238,9 @@ pub fn health(state: &UpdateState, answered: bool, now: u64) -> (UpdateState, Ve
         next.swap = None;
         next.failed = Some(swap.to.clone());
         next.last_update = Some(swap.did_not_start());
-        let action = Action::Rollback {
-            restore_store: swap.aside,
-        };
-        return (next, vec![action]);
+        return (next, vec![Action::Rollback]);
     }
     (next, Vec::new())
-}
-
-/// Drops the aside store once the update has run healthy for a day.
-pub fn housekeeping(state: &UpdateState, now: u64) -> (UpdateState, Vec<Action>) {
-    let mut next = state.clone();
-    match state.aside_since {
-        Some(since) if now.saturating_sub(since) >= KEEP_ASIDE => {
-            next.aside_since = None;
-            (next, vec![Action::DeleteAside])
-        }
-        _ => (next, Vec::new()),
-    }
 }
 
 /// A swap found at start (Pickaxe or the machine stopped during it) gets a
@@ -314,166 +250,6 @@ pub fn resume(mut state: UpdateState, now: u64) -> UpdateState {
         swap.started_at = now;
     }
     state
-}
-
-/// Where the share-chain store goes aside: `<store>.previous`.
-pub fn aside_path(store: &Path) -> PathBuf {
-    beside(store, ".previous")
-}
-
-/// Where a store is while it is copied or changes places.
-fn partial_path(store: &Path) -> PathBuf {
-    beside(store, ".previous.partial")
-}
-
-/// `path` with `ending` after its name.
-fn beside(path: &Path, ending: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(ending);
-    PathBuf::from(name)
-}
-
-pub fn exists(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
-}
-
-fn rename(from: &Path, to: &Path) -> Result<(), String> {
-    std::fs::rename(from, to)
-        .map_err(|error| format!("{} to {}: {error}", from.display(), to.display()))
-}
-
-pub fn remove_any(path: &Path) -> Result<(), String> {
-    let result = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => Err(error),
-    };
-    result.map_err(|error| format!("{}: {error}", path.display()))
-}
-
-/// What `put_aside` left aside.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Aside {
-    /// Nothing: there was no store.
-    Nothing,
-    /// A copy; the next build goes on with the store itself.
-    Copy,
-    /// The store itself; the next build starts without one.
-    Store,
-}
-
-/// Puts the store aside before another build starts, with no P2Pool running:
-/// the store itself when that build needs an empty one, else a copy.
-///
-/// What: a copy also when both builds name the same store format.
-/// Why: the number does not cover everything. The P2Pool of 31 December 2026
-/// kept format 15 and added a table, and the program before it does not open
-/// a store that has one table more.
-/// Look here if: after a failed update the old P2Pool ends with "Column
-/// families not opened".
-pub fn put_aside(store: &Path, needs_empty: bool) -> Result<Aside, String> {
-    if !exists(store) {
-        Ok(Aside::Nothing)
-    } else if needs_empty {
-        store_aside(store).map(|()| Aside::Store)
-    } else {
-        store_copy(store).map(|()| Aside::Copy)
-    }
-}
-
-/// Moves the store aside, replacing an older aside store. No store is
-/// nothing to set aside. The old aside store is removed first, so when the
-/// rename then fails the store stays where it was and no aside store is left.
-pub fn store_aside(store: &Path) -> Result<(), String> {
-    if !exists(store) {
-        return Ok(());
-    }
-    let aside = aside_path(store);
-    remove_any(&aside)?;
-    rename(store, &aside)
-}
-
-/// Copies the store aside, replacing an older aside store. The copy gets its
-/// name only once it is whole, so a Pickaxe that is stopped meanwhile leaves
-/// no half of one to go back to. The older one goes only then too.
-fn store_copy(store: &Path) -> Result<(), String> {
-    let (aside, partial) = (aside_path(store), partial_path(store));
-    remove_any(&partial)?;
-    if let Err(error) = copy_store(store, &partial) {
-        // A full disk gets its space back.
-        let _ = remove_any(&partial);
-        return Err(error);
-    }
-    remove_any(&aside)?;
-    rename(&partial, &aside)
-}
-
-/// What: `from` copied to the new folder `to`, its `.sst` and `.blob` files
-/// as hard links where the file system has them.
-/// Why: these files hold nearly the whole store, and RocksDB never changes
-/// one once it is written, so a link takes neither time nor space; RocksDB's
-/// own checkpoints are made the same way. The files beside them (`MANIFEST`,
-/// `CURRENT`, the log) do change and need a copy of their own.
-/// Look here if: an update takes long while P2Pool is down, or a store that
-/// was put back does not open.
-fn copy_store(from: &Path, to: &Path) -> Result<(), String> {
-    let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
-    std::fs::create_dir(to).map_err(|error| failed(to, error))?;
-    for entry in std::fs::read_dir(from).map_err(|error| failed(from, error))? {
-        let entry = entry.map_err(|error| failed(from, error))?;
-        let (path, copy) = (entry.path(), to.join(entry.file_name()));
-        if path.is_dir() {
-            copy_store(&path, &copy)?;
-            continue;
-        }
-        let never_changes = path
-            .extension()
-            .is_some_and(|ending| ending == "sst" || ending == "blob");
-        if never_changes && std::fs::hard_link(&path, &copy).is_ok() {
-            continue;
-        }
-        std::fs::copy(&path, &copy)
-            .and_then(|_| std::fs::OpenOptions::new().append(true).open(&copy))
-            .and_then(|file| file.sync_all())
-            .map_err(|error| failed(&copy, error))?;
-    }
-    Ok(())
-}
-
-/// The store and the one that lies aside change places. False when there was
-/// no store, so nothing lies aside any more. When it fails, the store is where
-/// it was.
-pub fn store_exchange(store: &Path) -> Result<bool, String> {
-    let (aside, partial) = (aside_path(store), partial_path(store));
-    let had = exists(store);
-    if had {
-        remove_any(&partial)?;
-        rename(store, &partial)?;
-    }
-    if let Err(error) = rename(&aside, store) {
-        if had {
-            let _ = rename(&partial, store);
-        }
-        return Err(error);
-    }
-    if had {
-        rename(&partial, &aside)?;
-    }
-    Ok(had)
-}
-
-/// Puts the aside store back in place of the store. With no aside store it
-/// fails and leaves the store alone. The store is removed before the rename,
-/// so when the rename fails there is no store, and the aside store is still
-/// there to restore by hand.
-pub fn store_restore(store: &Path) -> Result<(), String> {
-    let aside = aside_path(store);
-    if !exists(&aside) {
-        return Err(format!("{}: no store was set aside", aside.display()));
-    }
-    remove_any(store)?;
-    rename(&aside, store)
 }
 
 #[cfg(test)]
@@ -523,7 +299,7 @@ mod tests {
         }
     }
 
-    fn swapping(aside: bool) -> UpdateState {
+    fn swapping() -> UpdateState {
         UpdateState {
             swap: Some(Swap {
                 from: Build {
@@ -535,7 +311,6 @@ mod tests {
                     sha256: B.into(),
                 },
                 started_at: 1000,
-                aside,
             }),
             ..UpdateState::default()
         }
@@ -573,7 +348,6 @@ mod tests {
                     sha256: B.into()
                 },
                 started_at: 77,
-                aside: true,
             })
         );
         assert_eq!(next.failed, None);
@@ -596,7 +370,7 @@ mod tests {
             true,
             1,
         );
-        assert_eq!(next.swap.map(|swap| swap.aside), Some(false));
+        assert!(next.swap.is_some());
         assert!(matches!(
             actions.as_slice(),
             [Action::Install {
@@ -635,7 +409,7 @@ mod tests {
 
     #[test]
     fn an_open_swap_starts_and_changes_nothing() {
-        let state = swapping(true);
+        let state = swapping();
         let current = installed("v0.0.2", B, Some(14));
         let unsigned = Offer::Unsigned(feed_release(Some([0xcc; 32]), false));
         let needs = Offer::NeedsPickaxe {
@@ -745,32 +519,24 @@ mod tests {
     }
 
     #[test]
-    fn health_inside_the_window_settles_and_remembers_when_the_store_went_aside() {
-        let (next, actions) = health(&swapping(true), true, 1050);
+    fn health_inside_the_window_settles() {
+        let (next, actions) = health(&swapping(), true, 1050);
         assert!(actions.is_empty());
-        assert_eq!(next.swap, None);
-        assert_eq!(next.aside_since, Some(1050));
+        assert_eq!((next.swap, next.failed), (None, None));
         assert_eq!(
             next.last_update.as_deref(),
             Some("Updated P2Pool v0.0.1 to v0.0.2")
         );
-        let (next, _) = health(&swapping(false), true, 1050);
-        assert_eq!(next.aside_since, None);
     }
 
     #[test]
     fn no_answer_for_120_seconds_rolls_back_and_remembers_the_failed_build() {
-        let state = swapping(true);
+        let state = swapping();
         let (next, actions) = health(&state, false, 1000 + 119);
         assert_eq!(next, state);
         assert!(actions.is_empty());
         let (next, actions) = health(&state, false, 1000 + 120);
-        assert_eq!(
-            actions,
-            vec![Action::Rollback {
-                restore_store: true
-            }]
-        );
+        assert_eq!(actions, vec![Action::Rollback]);
         assert_eq!(next.swap, None);
         assert_eq!(
             next.failed,
@@ -783,13 +549,6 @@ mod tests {
             next.last_update.as_deref(),
             Some("v0.0.2 did not start; back on v0.0.1")
         );
-        let (_, actions) = health(&swapping(false), false, 1200);
-        assert_eq!(
-            actions,
-            vec![Action::Rollback {
-                restore_store: false
-            }]
-        );
         // A clock that stepped back is not a panic, and not a rollback.
         let (next, actions) = health(&state, false, 10);
         assert_eq!(next, state);
@@ -797,24 +556,8 @@ mod tests {
     }
 
     #[test]
-    fn the_aside_store_is_deleted_after_a_day_healthy() {
-        let state = UpdateState {
-            aside_since: Some(500),
-            ..UpdateState::default()
-        };
-        let (next, actions) = housekeeping(&state, 500 + 86_399);
-        assert_eq!(next, state);
-        assert!(actions.is_empty());
-        let (next, actions) = housekeeping(&state, 500 + 86_400);
-        assert_eq!(actions, vec![Action::DeleteAside]);
-        assert_eq!(next.aside_since, None);
-        let (_, actions) = housekeeping(&UpdateState::default(), u64::MAX);
-        assert!(actions.is_empty());
-    }
-
-    #[test]
     fn a_swap_interrupted_by_a_crash_restarts_its_health_window() {
-        let resumed = resume(swapping(true), 5000);
+        let resumed = resume(swapping(), 5000);
         assert_eq!(
             resumed.swap.as_ref().map(|swap| swap.started_at),
             Some(5000)
@@ -827,153 +570,10 @@ mod tests {
     }
 
     #[test]
-    fn store_aside_and_restore_round_trip_and_a_new_aside_replaces_the_old_one() {
-        let home = test_dir("autoupdate-store");
-        let store = home.join("store-chipnet-mini.db");
-        let aside = aside_path(&store);
-        assert_eq!(aside, home.join("store-chipnet-mini.db.previous"));
-        // Nothing to set aside is fine; nothing to restore is an error.
-        store_aside(&store).unwrap();
-        let error = store_restore(&store).unwrap_err();
-        assert!(error.contains("store-chipnet-mini.db.previous"), "{error}");
-        std::fs::create_dir_all(store.join("sub")).unwrap();
-        std::fs::write(store.join("sub/one"), b"one").unwrap();
-        store_aside(&store).unwrap();
-        assert!(!store.exists());
-        assert_eq!(std::fs::read(aside.join("sub/one")).unwrap(), b"one");
-        // A new store goes aside over the old aside one.
-        std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(store.join("two"), b"two").unwrap();
-        store_aside(&store).unwrap();
-        assert!(!aside.join("sub").exists());
-        assert_eq!(std::fs::read(aside.join("two")).unwrap(), b"two");
-        // Restore replaces whatever the new build left in the store.
-        std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(store.join("junk"), b"junk").unwrap();
-        store_restore(&store).unwrap();
-        assert_eq!(std::fs::read(store.join("two")).unwrap(), b"two");
-        assert!(!store.join("junk").exists());
-        assert!(!aside.exists());
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    // What: a copy keeps what the store held, whatever the next build does to
-    // the store, and holds the big files without a second copy.
-    // Why: RocksDB writes new files and removes old ones, but goes on writing
-    // in MANIFEST and the log; a link to one of those would change with it.
-    // Look here if: the copy shows what the new build wrote.
-    #[test]
-    fn a_copy_of_the_store_stays_as_it_was_while_the_next_build_writes() {
-        let home = test_dir("autoupdate-copy");
-        let store = home.join("store-chipnet-mini.db");
-        let aside = aside_path(&store);
-        assert_eq!(put_aside(&store, false), Ok(Aside::Nothing));
-        assert_eq!(put_aside(&store, true), Ok(Aside::Nothing));
-        std::fs::create_dir_all(store.join("archive")).unwrap();
-        let files = [
-            ("000007.sst", "shares"),
-            ("000009.blob", "blocks"),
-            ("MANIFEST-000005", "15 tables"),
-            ("CURRENT", "MANIFEST-000005"),
-            ("000012.log", "newest share"),
-            ("archive/000003.log", "older share"),
-        ];
-        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
-        for (name, text) in files {
-            std::fs::write(store.join(name), text).unwrap();
-        }
-        assert_eq!(put_aside(&store, false), Ok(Aside::Copy));
-        // Both are there, and the big files are one file with two names.
-        for (name, text) in files {
-            assert_eq!(read(store.join(name)), text);
-            assert_eq!(read(aside.join(name)), text);
-        }
-        #[cfg(unix)]
-        for (name, _) in files {
-            use std::os::unix::fs::MetadataExt;
-            let links = std::fs::metadata(store.join(name)).unwrap().nlink();
-            let shared = name.ends_with(".sst") || name.ends_with(".blob");
-            assert_eq!(links, if shared { 2 } else { 1 }, "{name}");
-        }
-        // The next build adds a table and drops a file it no longer needs.
-        for name in ["MANIFEST-000005", "000012.log"] {
-            use std::io::Write as _;
-            let mut file = std::fs::OpenOptions::new()
-                .append(true)
-                .open(store.join(name))
-                .unwrap();
-            file.write_all(b", mined_payloads").unwrap();
-        }
-        std::fs::remove_file(store.join("000007.sst")).unwrap();
-        std::fs::write(store.join("000020.sst"), b"new table").unwrap();
-        for (name, text) in files {
-            assert_eq!(read(aside.join(name)), text);
-        }
-        // Changing places loses neither store, and twice is as before.
-        assert_eq!(store_exchange(&store), Ok(true));
-        assert_eq!(read(store.join("MANIFEST-000005")), "15 tables");
-        assert_eq!(read(aside.join("000020.sst")), "new table");
-        assert_eq!(store_exchange(&store), Ok(true));
-        assert!(store.join("000020.sst").exists());
-        store_restore(&store).unwrap();
-        for (name, text) in files {
-            assert_eq!(read(store.join(name)), text);
-        }
-        assert!(!store.join("000020.sst").exists());
-        assert!(!aside.exists());
-        // Nothing aside: the store stays. No store: the aside one takes its
-        // place.
-        assert!(store_exchange(&store).is_err());
-        assert_eq!(read(store.join("CURRENT")), "MANIFEST-000005");
-        store_aside(&store).unwrap();
-        assert_eq!(store_exchange(&store), Ok(false));
-        assert_eq!(read(store.join("CURRENT")), "MANIFEST-000005");
-        assert!(!aside.exists());
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    // What: a copy that was cut short, and one that cannot be made.
-    // Why: half a store must never be there to go back to, and a full disk
-    // must get its space back.
-    // Look here if: `.previous` is half a store, or `.partial` stays.
-    #[test]
-    fn half_a_copy_is_never_there_to_go_back_to() {
-        let home = test_dir("autoupdate-partial");
-        let store = home.join("store-chipnet-mini.db");
-        let (aside, partial) = (aside_path(&store), partial_path(&store));
-        std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(store.join("CURRENT"), b"whole").unwrap();
-        // Pickaxe was stopped in the middle of the last one.
-        std::fs::create_dir_all(&partial).unwrap();
-        std::fs::write(partial.join("000007.sst"), b"half").unwrap();
-        assert_eq!(put_aside(&store, false), Ok(Aside::Copy));
-        assert!(!partial.exists());
-        assert!(!aside.join("000007.sst").exists());
-        assert_eq!(std::fs::read(aside.join("CURRENT")).unwrap(), b"whole");
-        // One that fails leaves the copy before it and the store alone.
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(home.join("gone"), store.join("000008.log")).unwrap();
-            let error = put_aside(&store, false).unwrap_err();
-            assert!(error.contains("000008.log"), "{error}");
-            assert!(!partial.exists());
-            assert_eq!(std::fs::read(aside.join("CURRENT")).unwrap(), b"whole");
-            assert_eq!(std::fs::read(store.join("CURRENT")).unwrap(), b"whole");
-        }
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
     fn update_state_round_trips_and_ignores_unknown_fields() {
         let home = test_dir("autoupdate-state");
         assert_eq!(UpdateState::load(&home), UpdateState::default());
-        let mut state = swapping(true);
-        state.aside_since = Some(7);
-        let store = state.store(&home.join("store-chipnet-mini.db"));
-        store.ran = Some(Build {
-            tag: "v0.0.2".into(),
-            sha256: B.into(),
-        });
+        let mut state = swapping();
         state.last_update = Some("Updated".into());
         state.failed = Some(Build {
             tag: "v0.0.3".into(),
@@ -983,13 +583,13 @@ mod tests {
         assert_eq!(UpdateState::load(&home), state);
         std::fs::write(
             home.join("update-state.json"),
-            r#"{"aside_since": 3, "from_a_newer_pickaxe": {"x": 1}}"#,
+            r#"{"aside_since": 3, "last_update": "Updated"}"#,
         )
         .unwrap();
         assert_eq!(
             UpdateState::load(&home),
             UpdateState {
-                aside_since: Some(3),
+                last_update: Some("Updated".into()),
                 ..UpdateState::default()
             }
         );

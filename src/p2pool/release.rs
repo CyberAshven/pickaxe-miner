@@ -200,6 +200,13 @@ impl Installed {
                 .digest
                 .is_none_or(|digest| self.sha256.eq_ignore_ascii_case(&hex::encode(digest)))
     }
+
+    /// Whether `release` is the build that somebody, or the update worker, went
+    /// back from. It is not put in again by itself.
+    pub fn went_back_from(&self, release: &Release) -> bool {
+        let previous = self.previous.as_ref();
+        previous.is_some_and(|previous| previous.is(release))
+    }
 }
 
 /// `tag build 1a2b3c4d`: the first 8 hex digits of the archive's SHA-256.
@@ -580,7 +587,7 @@ pub fn install_archive(
     Ok(record)
 }
 
-fn save(home: &Path, record: &Installed) -> Result<(), String> {
+pub(super) fn save(home: &Path, record: &Installed) -> Result<(), String> {
     let text = serde_json::to_string_pretty(record).map_err(|error| error.to_string())?;
     super::write_atomically(&record_path(home), text.as_bytes())
 }

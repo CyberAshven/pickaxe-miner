@@ -6,12 +6,12 @@
 //! within the health window. `OwnNode` (the window, `stratum-v2 serve` and
 //! the service) and `pickaxe p2pool run` start P2Pool through `start_live`,
 //! so each of them runs one.
-use super::autoupdate::{self, Action, Aside, Build, Offer, Swap, UpdateState};
+use super::autoupdate::{self, Action, Build, Offer, Swap, UpdateState};
 use super::feed::{Feed, FeedError, GitHub};
 use super::launch::Plan;
 use super::release::{self, Check, Installed, Release, Verified};
 use super::slot::{Slot, Target};
-use super::Settings;
+use super::{store, Settings};
 use crate::update::release::Version;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +40,8 @@ pub struct Report {
 /// What one worker works with.
 pub struct Context {
     pub home: PathBuf,
-    /// P2Pool's share-chain store. Every swap puts it aside, itself or a copy.
+    /// P2Pool's share-chain store. Every swap readies it for the next build
+    /// (`store::hand_over`).
     pub store: PathBuf,
     pub target: Arc<dyn Target>,
     pub feed: Arc<dyn Feed>,
@@ -69,7 +70,7 @@ fn unix_now() -> u64 {
 /// `None` only from a worker stopped during the step, which `tick` never is.
 pub fn tick(ctx: &Context, state: UpdateState, now: u64) -> (UpdateState, Option<Duration>) {
     let running = AtomicBool::new(false);
-    tick_every(ctx, state, now, autoupdate::CHECK_EVERY, &running)
+    tick_every(ctx, state, &|| now, autoupdate::CHECK_EVERY, &running)
 }
 
 /// `tick` with the worker's own interval and its `stop` flag. A worker
@@ -81,10 +82,11 @@ pub fn tick(ctx: &Context, state: UpdateState, now: u64) -> (UpdateState, Option
 fn tick_every(
     ctx: &Context,
     state: UpdateState,
-    now: u64,
+    clock: &dyn Fn() -> u64,
     every: Duration,
     stop: &AtomicBool,
 ) -> (UpdateState, Option<Duration>) {
+    let now = clock();
     // Settings that cannot be read count as auto-update off: nothing
     // installs on a guess.
     let auto_update = Settings::load(&ctx.home).is_ok_and(|settings| settings.auto_update);
@@ -105,14 +107,17 @@ fn tick_every(
         // With no swap open, the store set aside can go once due; during a
         // swap a rollback may still need it.
         None => {
-            let (state, mut actions) = autoupdate::housekeeping(&state, now);
-            let (state, more) = if auto_update {
+            let mut state = state;
+            if let Err(error) = store::tidy(&ctx.store, now) {
+                state.last_update = Some(format!(
+                    "The old share-chain store was not deleted: {error}"
+                ));
+            }
+            if auto_update {
                 autoupdate::decide(&state, &ctx.target.installed(), offer(ctx), true, now)
             } else {
                 (state, Vec::new())
-            };
-            actions.extend(more);
-            (state, actions)
+            }
         }
     };
     let mut wait = every;
@@ -127,13 +132,17 @@ fn tick_every(
                     state.swap = None;
                     return (state, None);
                 }
-            }
-            Action::Rollback { restore_store } => {
-                if let Some(swap) = &swap {
-                    roll_back(ctx, &mut state, swap, restore_store);
+                // The new build gets its whole window, however long the
+                // download and the copy of the store took.
+                if let Some(swap) = state.swap.as_mut() {
+                    swap.started_at = clock();
                 }
             }
-            Action::DeleteAside => delete_aside(ctx, &mut state),
+            Action::Rollback => {
+                if let Some(swap) = &swap {
+                    roll_back(ctx, &mut state, swap);
+                }
+            }
             Action::AskPickaxeUpdate => {
                 if let Some(updater) = crate::update::updater() {
                     updater.check_now();
@@ -164,10 +173,22 @@ fn offer(ctx: &Context) -> Offer {
         Err(FeedError::RateLimited(wait)) => return Offer::RateLimited(wait),
         Err(FeedError::Failed(error)) => return Offer::Failed(error),
     };
-    match (ctx.verify)(&release, ctx.feed.as_ref()) {
-        Ok(verified) => autoupdate::classify(release, verified, Version::running()),
-        Err(error) => Offer::Failed(error),
+    let verified = match (ctx.verify)(&release, ctx.feed.as_ref()) {
+        Ok(verified) => verified,
+        Err(error) => return Offer::Failed(error),
+    };
+    // The verified checksum names the build, also when GitHub gives none.
+    let release = Release {
+        digest: Some(verified.sha256),
+        ..release
+    };
+    // The file, not the running build: `pickaxe p2pool rollback` changes only
+    // that until P2Pool starts again.
+    let installed = release::installed(&ctx.home).ok().flatten();
+    if installed.is_some_and(|installed| installed.went_back_from(&release)) {
+        return Offer::UpToDate;
     }
+    autoupdate::classify(release, verified, Version::running())
 }
 
 /// Downloads and installs the release `decide` chose beside the running
@@ -192,11 +213,17 @@ fn install(
     // Saved before anything changes, so a Pickaxe killed during the install
     // or the swap finds the swap at its next start: judged with a fresh
     // health window when installed.json names the new build, dropped when
-    // it does not. No store is aside yet.
-    if let Some(open) = state.swap.as_mut() {
-        open.aside = false;
-    }
+    // it does not.
     let _ = state.save(&ctx.home);
+    // For a stop before the new build runs: nothing failed and nobody went
+    // back, so the next start finds the record as it was and tries again.
+    let record = release::installed(&ctx.home).ok().flatten();
+    let as_it_was = || {
+        if let Some(record) = &record {
+            let _ = release::save(&ctx.home, record);
+        }
+        false
+    };
     let new = match release::install_verified(&ctx.home, release, verified, ctx.feed.as_ref()) {
         Ok(new) => new,
         Err(error) => {
@@ -206,76 +233,41 @@ fn install(
         }
     };
     if stop.load(Ordering::SeqCst) {
-        // Stopped during the download: installed.json names the running
-        // build again.
-        let _ = release::rollback(&ctx.home);
-        return false;
+        return as_it_was();
     }
     lock(&ctx.report).updating = true;
-    let before = state.clone();
-    let mut aside = Aside::Nothing;
     let swapped = ctx.target.replace(new, &mut || {
-        aside = autoupdate::put_aside(&ctx.store, set_aside)?;
-        // The swap keeps whether a store really went aside: with none, a
-        // rollback has nothing to put back. Saved before the new build
-        // starts, so a rollback after a restart puts this store back.
-        state.taken_over(&ctx.store, &swap, aside != Aside::Nothing);
-        let _ = state.save(&ctx.home);
-        Ok(())
+        store::hand_over(&ctx.store, &swap.from, &swap.to, set_aside)
     });
-    if swapped.is_err() {
-        // The new build never ran, and the one before it goes on.
-        *state = before;
-    }
-    let moved = aside == Aside::Store;
     match swapped {
-        Ok(()) => return true,
-        // Stopped during the swap: the slot started nothing, and no build
-        // failed. installed.json names the running build again; the swap
-        // saved above is dropped at the next start, or judged there when
-        // the new build already ran.
-        Err(_) if stop.load(Ordering::SeqCst) => {
-            if moved {
-                let _ = autoupdate::store_restore(&ctx.store);
-            }
-            let _ = release::rollback(&ctx.home);
-        }
+        Ok(()) => true,
+        // Stopped during the swap: the slot started nothing. The running
+        // build gets its store back at the next start, where the swap saved
+        // above is dropped.
+        Err(_) if stop.load(Ordering::SeqCst) => as_it_was(),
         // The slot started the running build again; its store and
         // installed.json go back to it too.
         Err(error) => {
-            state.last_update = Some(went_back(ctx, &swap, moved, &error));
+            state.last_update = Some(went_back(ctx, &swap, &error));
             state.swap = None;
             state.failed = Some(swap.to.clone());
             lock(&ctx.report).rolled_back = true;
+            true
         }
     }
-    if aside != Aside::Nothing {
-        // What lay aside before is gone. A copy has no use, since the store is
-        // as it was; a store that could not be put back is, at the next start.
-        state.aside_since = None;
-        if !moved {
-            delete_aside(ctx, state);
-        }
-        let left = moved && autoupdate::exists(&autoupdate::aside_path(&ctx.store));
-        state.store(&ctx.store).aside_of = left.then(|| swap.from.clone());
-    }
-    if stop.load(Ordering::SeqCst) {
-        let _ = state.save(&ctx.home);
-        return false;
-    }
-    true
 }
 
-/// After the slot could not start `swap`'s new build: puts the store back
-/// when it went aside, names the running build in installed.json again,
-/// and says so.
-fn went_back(ctx: &Context, swap: &Swap, moved: bool, error: &str) -> String {
+/// After the slot could not start `swap`'s new build: gives the running one
+/// its store back when it was handed over already, names it in installed.json
+/// again, and says so.
+fn went_back(ctx: &Context, swap: &Swap, error: &str) -> String {
     let mut text = format!("{} ({error})", swap.did_not_start());
-    if moved {
-        let running = ctx.target.installed();
-        let restored = ctx
-            .target
-            .replace(running, &mut || autoupdate::store_restore(&ctx.store));
+    let running = ctx.target.installed();
+    let build = Build::of_installed(&running);
+    if !store::belongs(&ctx.store, &build) {
+        let restored = ctx.target.replace(running, &mut || {
+            store::hand_over(&ctx.store, &build, &build, false)
+        });
         if let Err(again) = restored {
             text.push_str(&format!(
                 "; its share-chain store was not put back: {again}"
@@ -288,9 +280,9 @@ fn went_back(ctx: &Context, swap: &Swap, moved: bool, error: &str) -> String {
     text
 }
 
-/// Goes back to the build before `swap`'s new one, which did not answer,
-/// with its store when it went aside. When that fails, the status says why.
-fn roll_back(ctx: &Context, state: &mut UpdateState, swap: &Swap, restore_store: bool) {
+/// Goes back to the build before `swap`'s new one, which did not answer, and
+/// to its store. When that fails, the status says why.
+fn roll_back(ctx: &Context, state: &mut UpdateState, swap: &Swap) {
     // installed.json steps back only while it names the new build; changed
     // meanwhile (a rollback or an install by hand), what it names now runs.
     let previous = match release::installed(&ctx.home) {
@@ -304,12 +296,7 @@ fn roll_back(ctx: &Context, state: &mut UpdateState, swap: &Swap, restore_store:
     let back = previous.and_then(|previous| {
         let build = Build::of_installed(&previous);
         ctx.target.replace(previous, &mut || {
-            if restore_store {
-                autoupdate::store_restore(&ctx.store)?;
-                state.store(&ctx.store).aside_of = None;
-            }
-            state.store(&ctx.store).ran = Some(build.clone());
-            Ok(())
+            store::hand_over(&ctx.store, &swap.to, &build, false)
         })
     });
     match back {
@@ -318,21 +305,6 @@ fn roll_back(ctx: &Context, state: &mut UpdateState, swap: &Swap, restore_store:
             state.last_update = Some(format!(
                 "{} did not start, and going back to {} failed: {error}",
                 swap.to.tag, swap.from.tag
-            ));
-        }
-    }
-}
-
-/// Deletes the store set aside a day ago by an update that stayed healthy.
-fn delete_aside(ctx: &Context, state: &mut UpdateState) {
-    let aside = autoupdate::aside_path(&ctx.store);
-    match std::fs::remove_dir_all(&aside) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            state.last_update = Some(format!(
-                "The old share-chain store {} was not deleted: {error}",
-                aside.display()
             ));
         }
     }
@@ -408,7 +380,7 @@ fn run(ctx: &Context, every: Duration, stop: &AtomicBool, woken: &Receiver<()>) 
     }
     let mut wait = Duration::ZERO;
     while let Err(RecvTimeoutError::Timeout) = woken.recv_timeout(wait) {
-        let (next, after) = tick_every(ctx, state, unix_now(), every, stop);
+        let (next, after) = tick_every(ctx, state, &unix_now, every, stop);
         let Some(after) = after else {
             return;
         };
@@ -428,93 +400,44 @@ fn resumed(home: &Path, now: u64) -> UpdateState {
         _ => false,
     };
     if superseded {
-        // A store it set aside goes after a day, as after a healthy update.
-        if state.swap.as_ref().is_some_and(|swap| swap.aside) {
-            state.aside_since.get_or_insert(now);
-        }
         state.swap = None;
         let _ = state.save(home);
     }
     state
 }
 
-/// Readies the share-chain store for `installed`, before it starts and with
-/// no P2Pool running.
+/// Readies the share-chain store for `installed`, before it starts.
 ///
-/// What: when the store of this very build lies aside, the two change places.
-/// Otherwise, when another build ran on the store last, a copy goes aside
-/// first, as in a swap.
+/// What: what a swap does, for a build that came in another way.
 /// Why: somebody went back by hand or installed a release by hand, or Pickaxe
 /// was stopped in the middle of a swap or a rollback. A P2Pool does not start
 /// on a store that a newer one has added a table to.
 /// Look here if: P2Pool ends with "Column families not opened" after `pickaxe
 /// p2pool rollback`, or shares are missing after it.
-///
-/// Without an update worker nobody else deletes what lies aside for more than
-/// a day, so that happens here too. What fails is said in the status, and
-/// P2Pool starts all the same.
-fn ready_store(home: &Path, store: &Path, installed: &Installed, now: u64) {
-    let mut state = UpdateState::load(home);
-    let saved = state.clone();
+fn ready_store(home: &Path, store: &Path, installed: &Installed) -> Result<(), String> {
     let build = Build::of_installed(installed);
-    let aside = autoupdate::aside_path(store);
-    let swap = state.swap.take().filter(|swap| swap.to.same(&build));
-    state.swap = swap.clone();
-    let used = state.store(store).clone();
-    let is_this = |other: &Option<Build>| other.as_ref().is_some_and(|other| other.same(&build));
-    let ran_before = used.ran.clone().filter(|ran| !ran.same(&build));
-    let mut failed = None;
-    if is_this(&used.aside_of) && autoupdate::exists(&aside) {
-        match autoupdate::store_exchange(store) {
-            Ok(lies_aside) => {
-                let used = state.store(store);
-                used.aside_of = ran_before.filter(|_| lies_aside);
-                used.ran = Some(build);
-                state.aside_since = Some(now);
-                state.last_update = Some(format!(
-                    "P2Pool {} runs on its own share-chain store again",
-                    installed.tag
-                ));
-            }
-            // It still belongs to this build, so the next start tries again.
-            Err(error) => failed = Some(error),
+    store::wait_until_closed(store, &build)?;
+    let swap = UpdateState::load(home).swap;
+    let swap = swap.filter(|swap| swap.to.same(&build));
+    let before = installed.previous.as_deref();
+    if let Some(before) = before {
+        // Of the two, the one that was installed later ran last: whoever goes
+        // back by hand with v0.0.9 has not started P2Pool since, or it did not
+        // open the store.
+        let other = Build::of_installed(before);
+        if before.installed_at > installed.installed_at {
+            store::label_both(store, &other, &build)?;
+        } else {
+            store::label_both(store, &build, &other)?;
         }
-    } else if let Some(from) = ran_before {
-        let previous = installed.previous.as_deref();
-        let had = previous.filter(|previous| Build::of_installed(previous).same(&from));
-        let had = had.and_then(|previous| previous.store_format);
-        let needs_empty = swap.is_some() && autoupdate::other_format(had, installed.store_format);
-        let kept = autoupdate::put_aside(store, needs_empty);
-        // Moved aside already, and Pickaxe was stopped before it wrote so.
-        let moved = swap.is_some() && !autoupdate::exists(store) && autoupdate::exists(&aside);
-        let lies_aside = moved || matches!(kept, Ok(Aside::Copy | Aside::Store));
-        failed = kept.err();
-        let swap = swap.unwrap_or(Swap {
-            from,
-            to: build,
-            ..Swap::default()
-        });
-        state.taken_over(store, &swap, lies_aside);
-    } else {
-        state.store(store).ran = Some(build);
     }
-    if state.swap.is_none() && autoupdate::exists(&aside) {
-        state.aside_since.get_or_insert(now);
-        let (next, due) = autoupdate::housekeeping(&state, now);
-        if !due.is_empty() {
-            failed = autoupdate::remove_any(&aside).err().or(failed);
-        }
-        state = next;
-    }
-    if let Some(error) = failed {
-        state.last_update = Some(format!(
-            "P2Pool {} started, but the share-chain store from before was not kept or put back: {error}",
-            installed.tag
-        ));
-    }
-    if state != saved {
-        let _ = state.save(home);
-    }
+    let empty = swap.is_some()
+        && autoupdate::other_format(
+            before.and_then(|before| before.store_format),
+            installed.store_format,
+        );
+    let ran = swap.map_or(build.clone(), |swap| swap.from);
+    store::hand_over(store, &ran, &build, empty)
 }
 
 /// Where a worker reads releases, how it checks them, and how often.
@@ -553,7 +476,9 @@ impl Drop for Live {
 /// Starts `installed` from `plan` in a slot whose API is on `api_port` and,
 /// with `updates`, the worker that updates it while it runs (the worker
 /// itself reads `auto_update` at each check). `OwnNode` and `pickaxe p2pool
-/// run` both start P2Pool here; `--no-update` passes no `updates`.
+/// run` both start P2Pool here; `--no-update` passes no `updates`. Nothing
+/// starts when the store cannot be readied: on the store of another build
+/// there is no way back.
 pub fn start_live(
     plan: Plan,
     installed: Installed,
@@ -561,7 +486,12 @@ pub fn start_live(
     updates: Option<Updates>,
 ) -> Result<Live, String> {
     let (home, store) = (plan.home.clone(), plan.store_path());
-    ready_store(&home, &store, &installed, unix_now());
+    ready_store(&home, &store, &installed).map_err(|error| {
+        format!(
+            "P2Pool {} did not start, its share-chain store is not ready: {error}",
+            installed.tag
+        )
+    })?;
     let slot = Slot::start(plan, installed, api_port)?;
     // The sentence about the last update, kept across restarts.
     let report = Arc::new(Mutex::new(Report {
@@ -588,13 +518,15 @@ pub fn start_live(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::super::autoupdate::{aside_path, Build, Swap, CHECK_EVERY};
+    use super::super::autoupdate::{Build, Swap, CHECK_EVERY};
     use super::super::feed::tests::FakeFeed;
     use super::super::feed::FeedError;
     use super::super::launch::State;
     use super::super::release::tests::archive;
     use super::super::release::{self, ReleaseInfo, BINARY};
     use super::super::screen::tests::unsigned_feed;
+    use super::super::store::tests::run as p2pool;
+    use super::super::store::{aside_path, belongs};
     use super::super::{test_dir, Settings};
     use super::*;
     use crate::update::trust::Trust;
@@ -788,8 +720,9 @@ pub(crate) mod tests {
             ("v0.0.1", "v0.0.2")
         );
         assert_eq!(swap.started_at, 1000);
-        // No store yet, so none went aside and a rollback restores none.
-        assert!(!swap.aside);
+        // No store yet, so none went aside; the new build has its own.
+        assert!(belongs(&s.ctx.store, &swap.to));
+        assert!(!aside_path(&s.ctx.store).exists());
         assert_eq!(UpdateState::load(&s.home), state);
         // While the swap is open, the next tick is a health poll.
         assert_eq!(wait, Some(Duration::from_secs(5)));
@@ -856,13 +789,11 @@ pub(crate) mod tests {
         s.target.answered.store(false, Ordering::SeqCst);
         // The running build's store format is unknown: the store went aside
         // and the new build starts an empty one.
-        assert_eq!(state.swap.as_ref().map(|swap| swap.aside), Some(true));
-        assert!(!store.exists());
+        assert!(!store.join("shares").exists());
         assert_eq!(
             std::fs::read(aside_path(&store).join("shares")).unwrap(),
             b"old chain"
         );
-        std::fs::create_dir_all(&store).unwrap();
         std::fs::write(store.join("shares"), b"new chain").unwrap();
         let (state, wait) = tick(&s.ctx, state, t + 119);
         assert_eq!(s.target.replaced().len(), 1);
@@ -875,7 +806,15 @@ pub(crate) mod tests {
         assert_eq!(replaced[1].0.binary, s.running.binary);
         assert_eq!(s.target.installed().tag, "v0.0.1");
         assert_eq!(std::fs::read(store.join("shares")).unwrap(), b"old chain");
-        assert!(!aside_path(&store).exists());
+        // The new build's store lies aside for a day, as any other.
+        assert!(!belongs(
+            &store,
+            &Build::of_installed(&s.target.replaced()[0].0)
+        ));
+        assert!(belongs(
+            &aside_path(&store),
+            &Build::of_installed(&s.target.replaced()[0].0)
+        ));
         assert_eq!(release::installed(&s.home).unwrap().unwrap().tag, "v0.0.1");
         assert_eq!(
             state.failed.as_ref().map(|build| build.tag.as_str()),
@@ -921,7 +860,15 @@ pub(crate) mod tests {
         assert_eq!(tags, ["v0.0.2", "v0.0.1"]);
         assert_eq!(s.target.installed().tag, "v0.0.1");
         assert_eq!(std::fs::read(store.join("shares")).unwrap(), b"old chain");
-        assert!(!aside_path(&store).exists());
+        // The new build's store lies aside for a day, as any other.
+        assert!(!belongs(
+            &store,
+            &Build::of_installed(&s.target.replaced()[0].0)
+        ));
+        assert!(belongs(
+            &aside_path(&store),
+            &Build::of_installed(&s.target.replaced()[0].0)
+        ));
         assert_eq!(release::installed(&s.home).unwrap().unwrap().tag, "v0.0.1");
         assert_eq!(
             state.failed.as_ref().map(|build| build.tag.as_str()),
@@ -941,27 +888,22 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&s.home).unwrap();
     }
 
-    /// `setup` with a running build that names the store format of the new
-    /// one, on a store.
-    fn same_format(name: &str) -> Setup {
+    /// `setup` with a running build that names `format` as its store format,
+    /// on a store that it ran on once. `p2pool("a", ..)` is the running one
+    /// from here on and `p2pool("b", ..)` the new one, which adds a table.
+    fn on_a_store(name: &str, format: u32) -> Setup {
         let mut s = setup(name, |feed| feed);
-        s.running.store_format = Some(STORE_FORMAT);
-        let text = serde_json::to_string(&s.running).unwrap();
-        std::fs::write(s.home.join("installed.json"), text).unwrap();
+        s.running.store_format = Some(format);
+        write_installed(&s.home, &s.running);
         s.target.set_installed(s.running.clone());
-        std::fs::create_dir_all(&s.ctx.store).unwrap();
-        std::fs::write(s.ctx.store.join("MANIFEST-000005"), b"15 tables").unwrap();
+        ready_store(&s.home, &s.ctx.store, &s.running).unwrap();
+        assert_eq!(p2pool("a", &s.ctx.store).as_deref(), Ok("a"));
         s
     }
 
-    /// The new program adds a table, as the P2Pool of 31 December 2026 did.
-    fn add_a_table(store: &Path) {
-        std::fs::write(store.join("MANIFEST-000005"), b"16 tables").unwrap();
-        std::fs::write(store.join("000020.sst"), b"mined_payloads").unwrap();
-    }
-
-    fn tables(store: &Path) -> String {
-        std::fs::read_to_string(store.join("MANIFEST-000005")).unwrap()
+    fn write_installed(home: &Path, installed: &Installed) {
+        let text = serde_json::to_string(installed).unwrap();
+        std::fs::write(home.join("installed.json"), text).unwrap();
     }
 
     fn installed_now(s: &Setup) -> Installed {
@@ -969,61 +911,39 @@ pub(crate) mod tests {
     }
 
     // What: a new build with the store format of the running one adds a table
-    // to the store and then does not answer.
+    // to the store, and then does not answer, or the slot cannot start it.
     // Why: the program before it does not open that store, so going back
     // needs the store from before the swap.
     // Look here if: P2Pool stays down after a rollback.
     #[test]
-    fn a_rollback_gets_the_store_from_before_also_with_the_same_format() {
+    fn going_back_gets_the_store_from_before_also_with_the_same_format() {
         if !release::tests::p2pool_ships_here() {
             return;
         }
-        let s = same_format("worker-same-format");
-        let store = s.ctx.store.clone();
-        let (state, _) = tick(&s.ctx, UpdateState::default(), 1000);
-        // The new build goes on with the store, and a copy lies aside.
-        assert_eq!(state.swap.as_ref().map(|swap| swap.aside), Some(true));
-        assert_eq!(UpdateState::load(&s.home), state);
-        assert_eq!(tables(&store), "15 tables");
-        assert_eq!(tables(&aside_path(&store)), "15 tables");
-        add_a_table(&store);
-        s.target.answered.store(false, Ordering::SeqCst);
-        let (mut state, _) = tick(&s.ctx, state, 1120);
-        assert_eq!(s.target.installed().tag, "v0.0.1");
-        assert_eq!(tables(&store), "15 tables");
-        assert!(!store.join("000020.sst").exists());
-        assert!(!aside_path(&store).exists());
-        let used = state.store(&store).clone();
-        assert_eq!(used.ran, Some(Build::of_installed(&s.running)));
-        assert_eq!(used.aside_of, None);
-        std::fs::remove_dir_all(&s.home).unwrap();
-    }
-
-    // What: the slot cannot start a new build with the same store format.
-    // Why: the running build is back on its store, unchanged, so it needs no
-    // second restart, and a copy left there would be put back later.
-    // Look here if: the copy stays, or P2Pool restarts twice.
-    #[test]
-    fn a_new_build_the_slot_cannot_start_leaves_no_copy() {
-        if !release::tests::p2pool_ships_here() {
-            return;
+        for starts in [true, false] {
+            let s = on_a_store("worker-same-format", STORE_FORMAT);
+            let store = s.ctx.store.clone();
+            if !starts {
+                *s.target.fail_next.lock().unwrap() = Some("chipnet.toml: disk full".into());
+            }
+            let (state, _) = tick(&s.ctx, UpdateState::default(), 1000);
+            if starts {
+                // The new build goes on with the store.
+                assert_eq!(p2pool("b", &store).as_deref(), Ok("ab"));
+                s.target.answered.store(false, Ordering::SeqCst);
+                let (state, _) = tick(&s.ctx, state, 1120);
+                assert!(state.failed.is_some());
+            }
+            assert_eq!(s.target.installed().tag, "v0.0.1");
+            assert_eq!(installed_now(&s).tag, "v0.0.1");
+            assert!(belongs(&store, &Build::of_installed(&s.running)));
+            assert_eq!(p2pool("a", &store).as_deref(), Ok("aa"));
+            std::fs::remove_dir_all(&s.home).unwrap();
         }
-        let s = same_format("worker-same-format-fails");
-        let store = s.ctx.store.clone();
-        *s.target.fail_next.lock().unwrap() = Some("chipnet.toml: disk full".into());
-        let (mut state, _) = tick(&s.ctx, UpdateState::default(), 1000);
-        assert_eq!(s.target.replaced().len(), 1);
-        assert_eq!(s.target.installed().tag, "v0.0.1");
-        assert_eq!(tables(&store), "15 tables");
-        assert!(!aside_path(&store).exists());
-        assert_eq!(installed_now(&s).tag, "v0.0.1");
-        assert_eq!((state.swap.clone(), state.aside_since), (None, None));
-        assert_eq!(state.store(&store).aside_of, None);
-        std::fs::remove_dir_all(&s.home).unwrap();
     }
 
-    // What: Pickaxe is stopped in the middle of a swap: after the store went
-    // aside, or before, when installed.json names the new build already.
+    // What: Pickaxe is stopped in the middle of a swap: after the store was
+    // handed over, or before, when installed.json names the new build already.
     // Why: the new build starts on the store at the next start of Pickaxe, and
     // may add a table to it just the same.
     // Look here if: P2Pool stays down after an update that a power cut hit.
@@ -1032,39 +952,27 @@ pub(crate) mod tests {
         if !release::tests::p2pool_ships_here() {
             return;
         }
-        for (cut, set_aside) in [("after", false), ("before", false), ("moved", true)] {
-            let s = same_format(&format!("worker-cut-{cut}"));
+        for (format, before) in [(14, false), (14, true), (13, false), (13, true)] {
+            let s = on_a_store("worker-cut", format);
             let store = s.ctx.store.clone();
-            ready_store(&s.home, &store, &s.running, 900);
-            let begun = UpdateState::load(&s.home);
-            assert!(!aside_path(&store).exists());
-            let (state, _) = tick(&s.ctx, begun.clone(), 1000);
-            if cut != "after" {
-                // Nothing of the store was written down yet.
-                let mut state = begun;
-                state.swap = UpdateState::load(&s.home).swap;
-                state.swap.as_mut().unwrap().aside = false;
-                state.save(&s.home).unwrap();
-                std::fs::remove_dir_all(aside_path(&store)).unwrap();
-            }
-            if set_aside {
-                autoupdate::store_aside(&store).unwrap();
-            }
-            // Pickaxe starts again, with the build installed.json names.
+            let (_, _) = tick(&s.ctx, UpdateState::default(), 1000);
             let new = installed_now(&s);
             assert_eq!(new.tag, "v0.0.2");
-            ready_store(&s.home, &store, &new, 2000);
+            let (from, to) = (Build::of_installed(&s.running), Build::of_installed(&new));
+            if before {
+                store::hand_over(&store, &to, &from, false).unwrap();
+                std::fs::remove_dir_all(aside_path(&store)).unwrap();
+            }
+            // Pickaxe starts again, with the build installed.json names.
+            ready_store(&s.home, &store, &new).unwrap();
             let again = resumed(&s.home, 2000);
-            let aside = |state: &UpdateState| state.swap.as_ref().map(|swap| swap.aside);
-            assert_eq!((aside(&state), aside(&again)), (Some(true), Some(true)));
-            assert_eq!(tables(&aside_path(&store)), "15 tables", "{cut}");
-            assert_eq!(store.exists(), !set_aside, "{cut}");
-            std::fs::create_dir_all(&store).unwrap();
-            add_a_table(&store);
+            assert!(again.swap.is_some());
+            let own = if format == STORE_FORMAT { "ab" } else { "b" };
+            assert_eq!(p2pool("b", &store).as_deref(), Ok(own), "{format} {before}");
             s.target.answered.store(false, Ordering::SeqCst);
             let (_, _) = tick(&s.ctx, again, 2120);
             assert_eq!(s.target.installed().tag, "v0.0.1");
-            assert_eq!(tables(&store), "15 tables", "{cut}");
+            assert_eq!(p2pool("a", &store).as_deref(), Ok("aa"));
             std::fs::remove_dir_all(&s.home).unwrap();
         }
     }
@@ -1074,82 +982,154 @@ pub(crate) mod tests {
     // Why: they change only installed.json, and the program from before does
     // not open a store with a table more.
     // Look here if: P2Pool does not start after a rollback by hand, or the
-    // store of the other build does not come back or never goes.
+    // store of the other build does not come back.
     #[test]
     fn each_build_gets_its_own_store_back_when_somebody_goes_back_by_hand() {
         if !release::tests::p2pool_ships_here() {
             return;
         }
-        let s = same_format("worker-by-hand");
+        let s = on_a_store("worker-by-hand", STORE_FORMAT);
         let store = s.ctx.store.clone();
-        let aside = aside_path(&store);
-        let start = |now| ready_store(&s.home, &store, &installed_now(&s), now);
-        start(1000);
-        start(1100);
-        assert!(!aside.exists(), "the same build again needs no copy");
+        let start = || ready_store(&s.home, &store, &installed_now(&s)).unwrap();
+        start();
+        assert!(
+            !aside_path(&store).exists(),
+            "the same build again needs no copy"
+        );
         let new = archive(&[(BINARY, b"node two")]);
         release::install_archive(&s.home, "v0.0.2", asset(), &new, release::sha256(&new)).unwrap();
-        start(2000);
-        assert_eq!((tables(&store), tables(&aside)), {
-            let both = "15 tables".to_owned();
-            (both.clone(), both)
-        });
-        add_a_table(&store);
-        // Back by hand, forward by hand: each on its own store.
-        for (tag, own, other) in [
-            ("v0.0.1", "15 tables", "16 tables"),
-            ("v0.0.2", "16 tables", "15 tables"),
-            ("v0.0.1", "15 tables", "16 tables"),
-        ] {
+        start();
+        assert_eq!(p2pool("b", &store).as_deref(), Ok("ab"));
+        // Back by hand, forward by hand: each goes on with its own store.
+        for (name, shares) in [("a", "aa"), ("b", "abb"), ("a", "aaa")] {
             release::rollback(&s.home).unwrap();
-            assert_eq!(installed_now(&s).tag, tag);
-            start(3000);
-            assert_eq!(
-                (tables(&store).as_str(), tables(&aside).as_str()),
-                (own, other)
-            );
-            // The same build again stays where it is.
-            start(3001);
-            assert_eq!(tables(&store), own);
-            let note = UpdateState::load(&s.home).last_update.unwrap();
-            assert!(note.starts_with(&format!("P2Pool {tag} runs on")), "{note}");
+            start();
+            start();
+            assert_eq!(p2pool(name, &store).as_deref(), Ok(shares));
         }
         // The store of another network has nothing to do with it.
         let other = s.home.join("store-mainnet-main.db");
-        ready_store(&s.home, &other, &installed_now(&s), 3002);
-        assert!(!aside_path(&other).exists());
-        // After a day it goes, also without a worker.
-        start(3000 + 86_399);
-        assert!(aside.exists());
-        start(3000 + 86_400);
-        assert!(!aside.exists());
-        assert_eq!(tables(&store), "15 tables");
+        ready_store(&s.home, &other, &installed_now(&s)).unwrap();
+        assert!(other.exists() && !aside_path(&other).exists());
+        assert_eq!(p2pool("b", &aside_path(&store)).as_deref(), Ok("abbb"));
         std::fs::remove_dir_all(&s.home).unwrap();
     }
 
-    // What: the store cannot be kept before another build starts.
-    // Why: P2Pool must come up all the same, and the user has to know that
-    // there is no way back.
-    // Look here if: P2Pool does not start on a full disk, or nothing says so.
-    #[cfg(unix)]
+    // What: somebody goes back by hand, while the newer build still runs or
+    // before the next start, with auto-update on.
+    // Why: the worker put the newer one in again ten minutes later.
+    // Look here if: a rollback by hand does not last, or a rebuilt release is
+    // not installed after one.
     #[test]
-    fn a_store_that_cannot_be_kept_is_said_and_p2pool_starts() {
+    fn the_worker_does_not_undo_a_rollback_by_hand() {
         if !release::tests::p2pool_ships_here() {
             return;
         }
-        let s = same_format("worker-not-kept");
+        let s = on_a_store("worker-not-undone", STORE_FORMAT);
+        let (state, _) = tick(&s.ctx, UpdateState::default(), 1000);
+        let (state, _) = tick(&s.ctx, state, 1005);
+        assert_eq!((s.target.replaced().len(), &state.swap), (1, &None));
+        release::rollback(&s.home).unwrap();
+        let (state, _) = tick(&s.ctx, state, 1605);
+        s.target.set_installed(installed_now(&s));
+        let (state, _) = tick(&s.ctx, state, 2205);
+        assert_eq!(s.target.replaced().len(), 1);
+        assert_eq!(installed_now(&s).tag, "v0.0.1");
+        // The same tag rebuilt is another build.
+        let rebuilt = archive(&[(BINARY, b"node three")]);
+        let feed = Arc::new(unsigned_feed("v0.0.2", &rebuilt));
+        let ctx = context(&s.home, s.target.clone(), feed);
+        let (_, _) = tick(&ctx, state, 2805);
+        assert_eq!(s.target.replaced().len(), 2);
+        std::fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    // What: the stores that an update by Pickaxe v0.0.9 left, with somebody
+    // going back by hand after it: before this Pickaxe starts, or later.
+    // Why: v0.0.9 wrote nothing down about them, and the older build's store
+    // must neither be given to the newer one nor deleted.
+    // Look here if: shares are lost at the first start after an update of
+    // Pickaxe.
+    #[test]
+    fn stores_that_an_older_pickaxe_left_go_to_their_builds() {
+        for (tag, back_later) in [("v0.0.1", false), ("v0.0.2", true)] {
+            let home = test_dir("worker-v009");
+            let store = home.join("store-chipnet-mini.db");
+            p2pool("a", &aside_path(&store)).unwrap();
+            p2pool("b", &store).unwrap();
+            let record = |tag: &str, installed_at, previous| Installed {
+                tag: tag.into(),
+                binary: home.join("installed.json"),
+                sha256: tag.into(),
+                installed_at,
+                signed: true,
+                store_format: None,
+                previous,
+            };
+            let (old, new) = (record("v0.0.1", 10, None), record("v0.0.2", 20, None));
+            let mut installed = match tag {
+                "v0.0.1" => record(tag, 10, Some(Box::new(new))),
+                _ => record(tag, 20, Some(Box::new(old))),
+            };
+            write_installed(&home, &installed);
+            ready_store(&home, &store, &installed).unwrap();
+            if back_later {
+                assert_eq!(p2pool("b", &store).as_deref(), Ok("bb"));
+                installed = release::rollback(&home).unwrap();
+                ready_store(&home, &store, &installed).unwrap();
+            }
+            assert_eq!(p2pool("a", &store).as_deref(), Ok("aa"), "{tag}");
+            assert!(p2pool("b", &aside_path(&store)).unwrap().starts_with('b'));
+            std::fs::remove_dir_all(&home).unwrap();
+        }
+    }
+
+    // What: the store cannot be kept before another build starts.
+    // Why: the other build would change the only store there is, and the user
+    // has to know why P2Pool does not run.
+    // Look here if: P2Pool starts all the same, or nothing says why not.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_starts_on_a_store_that_cannot_be_kept() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
+        let s = on_a_store("worker-not-kept", STORE_FORMAT);
         let store = s.ctx.store.clone();
-        ready_store(&s.home, &store, &s.running, 1000);
         std::os::unix::fs::symlink(s.home.join("gone"), store.join("000008.log")).unwrap();
         let new = archive(&[(BINARY, b"node two")]);
         release::install_archive(&s.home, "v0.0.2", asset(), &new, release::sha256(&new)).unwrap();
-        ready_store(&s.home, &store, &installed_now(&s), 2000);
-        let mut state = UpdateState::load(&s.home);
-        let note = state.last_update.clone().unwrap();
-        assert!(note.contains("not kept or put back"), "{note}");
-        assert!(note.contains("000008.log"), "{note}");
-        assert_eq!(state.store(&store).aside_of, None);
-        assert_eq!(tables(&store), "15 tables");
+        let error = ready_store(&s.home, &store, &installed_now(&s)).unwrap_err();
+        assert!(error.contains("000008.log"), "{error}");
+        release::rollback(&s.home).unwrap();
+        ready_store(&s.home, &store, &installed_now(&s)).unwrap();
+        assert_eq!(p2pool("a", &store).as_deref(), Ok("aa"));
+        std::fs::remove_dir_all(&s.home).unwrap();
+    }
+
+    // What: the download takes longer than a new build has to answer.
+    // Why: the window began at the check, so after a slow download a good
+    // build was taken back at the first look.
+    // Look here if: an update over Tor is rolled back at once.
+    #[test]
+    fn the_new_build_has_its_whole_window_after_a_slow_download() {
+        if !release::tests::p2pool_ships_here() {
+            return;
+        }
+        let s = setup("worker-slow", |feed| feed);
+        let time = Arc::new(std::sync::atomic::AtomicU64::new(1000));
+        let clock = time.clone();
+        let feed = Arc::new(HookFeed {
+            inner: s.feed.clone(),
+            url: url(asset()),
+            hook: Box::new(move || {
+                clock.fetch_add(300, Ordering::SeqCst);
+            }),
+        });
+        let ctx = context(&s.home, s.target.clone(), feed);
+        let (now, stop) = (|| time.load(Ordering::SeqCst), AtomicBool::new(false));
+        let (state, _) = tick_every(&ctx, UpdateState::default(), &now, CHECK_EVERY, &stop);
+        assert_eq!(state.swap.as_ref().map(|swap| swap.started_at), Some(1300));
         std::fs::remove_dir_all(&s.home).unwrap();
     }
 
@@ -1254,7 +1234,6 @@ pub(crate) mod tests {
                 },
                 to: Build::of_installed(&s.running),
                 started_at: 5,
-                aside: false,
             }),
             ..UpdateState::default()
         }
@@ -1304,13 +1283,14 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&s.home).unwrap();
     }
 
-    // What: the store set aside is deleted a day after a healthy update,
-    // never while a swap is open, and a failed delete is reported.
-    // Why: a rollback may still need the store during a swap; after a day
-    // it only takes disk.
+    // What: the store aside is deleted a day after the running build first
+    // answered, never while a swap is open or P2Pool does not answer, and a
+    // failed delete is reported.
+    // Why: somebody may still need to go back to it; after a day it only
+    // takes disk.
     // Look here if: the aside store goes during a swap or stays after a day.
     #[test]
-    fn the_store_set_aside_goes_after_a_day_but_never_during_a_swap() {
+    fn the_store_aside_goes_after_a_day_but_never_during_a_swap() {
         let s = setup("worker-aside", |feed| feed);
         Settings {
             auto_update: false,
@@ -1319,30 +1299,31 @@ pub(crate) mod tests {
         .save(&s.home)
         .unwrap();
         let aside = aside_path(&s.ctx.store);
-        std::fs::create_dir_all(aside.join("sub")).unwrap();
-        let healthy = UpdateState {
-            aside_since: Some(500),
-            ..UpdateState::default()
-        };
+        p2pool("a", &aside).unwrap();
+        let healthy = UpdateState::default();
         let swapping = UpdateState {
-            swap: Some(Swap::default()),
+            swap: Some(Swap {
+                started_at: 500 + 86_400,
+                ..Swap::default()
+            }),
             ..healthy.clone()
         };
-        let (state, _) = tick(&s.ctx, swapping, 500 + 86_400);
+        let (_, _) = tick(&s.ctx, healthy.clone(), 500);
+        s.target.answered.store(false, Ordering::SeqCst);
+        let (_, _) = tick(&s.ctx, healthy.clone(), 500 + 86_400);
+        let (_, _) = tick(&s.ctx, swapping, 500 + 86_400);
+        s.target.answered.store(true, Ordering::SeqCst);
+        let (_, _) = tick(&s.ctx, healthy.clone(), 500 + 86_399);
         assert!(aside.exists());
-        assert_eq!(state.aside_since, Some(500));
-        let (state, _) = tick(&s.ctx, healthy.clone(), 500 + 86_399);
-        assert!(aside.exists());
-        assert_eq!(state.aside_since, Some(500));
         let (state, _) = tick(&s.ctx, healthy.clone(), 500 + 86_400);
         assert!(!aside.exists());
-        assert_eq!(state.aside_since, None);
         assert_eq!(state.last_update, None);
         // Something there that is not a store directory is not removed.
         std::fs::write(&aside, b"a file").unwrap();
         let (state, _) = tick(&s.ctx, healthy, 500 + 86_400);
         let note = state.last_update.unwrap();
         assert!(note.starts_with("The old share-chain store "), "{note}");
+        assert!(aside.exists());
         assert!(s.feed.requests().is_empty());
         std::fs::remove_dir_all(&s.home).unwrap();
     }
@@ -1431,7 +1412,6 @@ pub(crate) mod tests {
                 },
                 to,
                 started_at: 5,
-                aside: true,
             }),
             ..UpdateState::default()
         };
@@ -1440,14 +1420,8 @@ pub(crate) mod tests {
             sha256: "bb".repeat(32),
         });
         replaced.save(&s.home).unwrap();
-        // Its store set aside goes a day later, as after a healthy update.
-        let dropped = UpdateState {
-            aside_since: Some(5000),
-            ..UpdateState::default()
-        };
-        let state = resumed(&s.home, 5000);
-        assert_eq!(state, dropped);
-        assert_eq!(UpdateState::load(&s.home), dropped);
+        assert_eq!(resumed(&s.home, 5000), UpdateState::default());
+        assert_eq!(UpdateState::load(&s.home), UpdateState::default());
         // The same tag rebuilt is another build too.
         let rebuilt = open(Build {
             tag: "v0.0.1".into(),
@@ -1496,7 +1470,13 @@ pub(crate) mod tests {
         let s = setup("worker-stopped", |feed| feed);
         let before = std::fs::read(s.home.join("installed.json")).unwrap();
         let stopped = AtomicBool::new(true);
-        let (_, wait) = tick_every(&s.ctx, UpdateState::default(), 1000, CHECK_EVERY, &stopped);
+        let (_, wait) = tick_every(
+            &s.ctx,
+            UpdateState::default(),
+            &|| 1000,
+            CHECK_EVERY,
+            &stopped,
+        );
         assert_eq!(wait, None);
         assert!(s.feed.requests().contains(&release::RELEASES.to_string()));
         assert!(!s.feed.requests().contains(&url(asset())));
@@ -1509,7 +1489,7 @@ pub(crate) mod tests {
             hook: Box::new(move || flag.store(true, Ordering::SeqCst)),
         });
         let ctx = context(&s.home, s.target.clone(), feed);
-        let (_, wait) = tick_every(&ctx, UpdateState::default(), 1000, CHECK_EVERY, &stop);
+        let (_, wait) = tick_every(&ctx, UpdateState::default(), &|| 1000, CHECK_EVERY, &stop);
         assert_eq!(wait, None);
         assert!(s.feed.requests().contains(&url(asset())));
         assert!(s.target.replaced().is_empty());
@@ -1523,13 +1503,15 @@ pub(crate) mod tests {
             Some("v0.0.2")
         );
         let next = resumed(&s.home, 2000);
-        assert_eq!((next.swap, next.failed), (None, None));
+        assert_eq!((&next.swap, &next.failed), (&None, &None));
         assert_eq!(report(&ctx), Report::default());
-        assert_ne!(std::fs::read(s.home.join("installed.json")).unwrap(), b"");
         assert_eq!(
-            release::installed(&s.home).unwrap().unwrap().binary,
-            serde_json::from_slice::<Installed>(&before).unwrap().binary
+            installed_now(&s),
+            serde_json::from_slice::<Installed>(&before).unwrap()
         );
+        // And the next start installs it: nobody went back from it.
+        let (_, _) = tick(&s.ctx, next, 2000);
+        assert_eq!(installed_now(&s).tag, "v0.0.2");
         std::fs::remove_dir_all(&s.home).unwrap();
     }
 

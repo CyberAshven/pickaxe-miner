@@ -1,6 +1,6 @@
 //! The P2Pool child in a slot that can be swapped: the update worker stops
-//! the running P2Pool gracefully, moves the share-chain store when the new
-//! version needs it, and starts the new binary, all behind one call.
+//! the running P2Pool gracefully, readies the share-chain store for the new
+//! version, and starts the new binary, all behind one call.
 use super::launch::{Plan, State, Supervisor};
 use super::release::Installed;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -12,8 +12,8 @@ pub trait Target: Send + Sync {
     /// True once the P2Pool API answered since the last start.
     fn api_answered(&self) -> bool;
     fn state(&self) -> State;
-    /// Stops the current child gracefully, runs `between` (the store
-    /// move), then starts `installed`. When `between` or writing the new
+    /// Stops the current child gracefully, runs `between` (which readies the
+    /// store), then starts `installed`. When `between` or writing the new
     /// configuration fails, the previous version is started again and the
     /// error returned. A new binary that cannot run is not caught here: the
     /// supervisor keeps retrying it, and the caller's health check
