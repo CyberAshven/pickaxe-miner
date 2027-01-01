@@ -1552,14 +1552,11 @@ impl WgpuPhotonEngine {
         let mapping = Mapping::default();
         let callback = mapping.clone();
         slice.map_async(wgpu::MapMode::Read, move |result| callback.answer(result));
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self._instance.poll_all(true);
-            mapping.after_the_wait()?;
-        }
         mapping
-            .await
-            .map_err(|error| format!("map WGPU bounded result: {error}"))?;
+            .answer_after(|| {
+                self._instance.poll_all(true);
+            })
+            .await?;
 
         let view = slice
             .get_mapped_range()
@@ -1663,21 +1660,25 @@ impl Mapping {
         }
     }
 
-    /// What: an error when the wait for the GPU is over and wgpu has not
-    /// answered.
-    /// Why: when the driver loses the GPU (a reset, an unplugged eGPU),
-    /// `poll_all` returns without running the callback and without a word, and
-    /// whoever waits for the answer then waits for ever. `Device::poll` is no
-    /// way out: wgpu 31 panics in it for a lost GPU, and only a timeout comes
-    /// back as an error.
+    /// What: runs `wait`, the wait for the GPU, and gives wgpu's answer, or an
+    /// error when there is none by then. In a browser nobody waits, and the
+    /// answer comes later.
+    /// Why: when the driver loses the GPU (a reset, an unplugged eGPU), wgpu's
+    /// `poll_all` returns without running the callback and without a word, as
+    /// seen with Vulkan, and whoever waits for the answer then waits for ever.
+    /// `Device::poll` is no way out: wgpu 31 panics in it for a lost GPU, and
+    /// only a timeout comes back as an error.
     /// Look here if: a search never stops after a driver reset, or this error
     /// shows on a GPU that works.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn after_the_wait(&self) -> Result<(), String> {
-        if self.state().result.is_some() {
-            return Ok(());
+    async fn answer_after(self, wait: impl FnOnce()) -> Result<(), String> {
+        if cfg!(not(target_arch = "wasm32")) {
+            wait();
+            if self.state().result.is_none() {
+                return Err("the GPU was lost during a batch (driver reset or unplugged)".into());
+            }
         }
-        Err("the GPU was lost during a batch (driver reset or unplugged)".into())
+        self.await
+            .map_err(|error| format!("map WGPU bounded result: {error}"))
     }
 }
 
@@ -1901,26 +1902,21 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_batch_that_the_gpu_never_answers_ends_with_an_error() {
-        let read = |mapping: Mapping| {
-            mapping.after_the_wait()?;
-            crate::block_on::block_on(mapping).map_err(|error| error.to_string())
+        let read = |answer: Option<Result<(), wgpu::BufferAsyncError>>| {
+            let mapping = Mapping::default();
+            // Held until the end, as wgpu holds it: nothing will wake.
+            let callback = mapping.clone();
+            crate::block_on::block_on(mapping.answer_after(|| {
+                if let Some(answer) = answer {
+                    callback.answer(answer);
+                }
+            }))
         };
-        // The callback is still held, as wgpu holds it: nothing will wake.
-        let lost = Mapping::default();
-        let callback = lost.clone();
-        let error = read(lost).unwrap_err();
+        let error = read(None).unwrap_err();
         assert!(error.contains("the GPU was lost"), "{error}");
-        drop(callback);
-        let answered = Mapping::default();
-        answered.clone().answer(Ok(()));
-        assert_eq!(read(answered), Ok(()));
-        let failed = Mapping::default();
-        failed.clone().answer(Err(wgpu::BufferAsyncError));
-        assert_eq!(
-            read(failed),
-            Err(wgpu::BufferAsyncError.to_string()),
-            "what wgpu says is passed on"
-        );
+        assert_eq!(read(Some(Ok(()))), Ok(()));
+        let error = read(Some(Err(wgpu::BufferAsyncError))).unwrap_err();
+        assert!(error.contains("map WGPU bounded result"), "{error}");
     }
 
     // What: an answer that comes while somebody waits for it.

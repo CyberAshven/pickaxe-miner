@@ -2929,8 +2929,10 @@ mod tests {
     #[cfg(feature = "portable-wgpu")]
     #[test]
     fn several_gpus_share_job_changes_pauses_and_stop_if_wgpu_present() {
-        let devices: Vec<(BackendKind, usize)> = std::env::var("PICKAXE_TEST_MULTI_GPU")
-            .unwrap_or_else(|_| "wgpu:0,wgpu:1".into())
+        let named = std::env::var("PICKAXE_TEST_MULTI_GPU").ok();
+        let devices: Vec<(BackendKind, usize)> = named
+            .as_deref()
+            .unwrap_or("wgpu:0,wgpu:1")
             .split(',')
             .map(|entry| {
                 let (backend, ordinal) = entry.trim().split_once(':').expect("backend:ordinal");
@@ -2946,7 +2948,7 @@ mod tests {
         };
         let handle = match SearchHandle::start_inner(&devices, 100, control_job(1), false, None) {
             Ok(handle) => handle,
-            Err(error) if not_there(&error) => {
+            Err(error) if named.is_none() && not_there(&error) => {
                 eprintln!("skip multi-GPU search test: {error}");
                 return;
             }
@@ -2976,6 +2978,8 @@ mod tests {
             },
         );
         if let Some(error) = missing(&handle.snapshot()) {
+            // Whoever names the GPUs wants to see each of them mine.
+            assert_eq!(named, None, "{error}");
             eprintln!("skip multi-GPU search test: {error}");
             return;
         }
